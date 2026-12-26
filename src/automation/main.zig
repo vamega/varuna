@@ -1,4 +1,5 @@
 const std = @import("std");
+const printReport = @import("logging").report;
 const Shell = @import("shell.zig");
 const harness = @import("harness.zig");
 const swarm_scenarios = @import("swarm_scenarios.zig");
@@ -226,13 +227,13 @@ const ConformanceReport = struct {
     }
 
     fn pass(self: *ConformanceReport, label: []const u8) !void {
-        std.debug.print("[conformance] PASS: {s}\n", .{label});
+        printReport("[conformance] PASS: {s}\n", .{label});
         self.pass_count += 1;
         try self.tests.append(self.shell.allocator, try self.shell.fmt("PASS: {s}", .{label}));
     }
 
     fn fail(self: *ConformanceReport, label: []const u8) !void {
-        std.debug.print("[conformance] FAIL: {s}\n", .{label});
+        printReport("[conformance] FAIL: {s}\n", .{label});
         self.fail_count += 1;
         try self.tests.append(self.shell.allocator, try self.shell.fmt("FAIL: {s}", .{label}));
     }
@@ -258,7 +259,7 @@ pub fn main(init: std.process.Init) !void {
         const config = try parseSwarmConfig(&shell, args[2..]);
         defer allocator.free(config.build_extra_args);
         const result = try runSwarm(&shell, config);
-        std.debug.print(
+        printReport(
             \\swarm demo succeeded
             \\backend: {s}
             \\transport_mode: {s}
@@ -323,7 +324,7 @@ pub fn main(init: std.process.Init) !void {
     } else if (std.mem.eql(u8, args[1], "mutants")) {
         try mutants.run(&shell, args[2..]);
     } else {
-        std.debug.print("unknown automation command: {s}\n", .{args[1]});
+        printReport("unknown automation command: {s}\n", .{args[1]});
         printUsage();
         return error.InvalidArgument;
     }
@@ -340,7 +341,7 @@ fn allocArgs(allocator: std.mem.Allocator, init: std.process.Init.Minimal) ![]co
 }
 
 fn printUsage() void {
-    std.debug.print(
+    printReport(
         \\usage: varuna-automation <command> [options]
         \\
         \\commands:
@@ -454,7 +455,7 @@ fn parseSwarmConfig(shell: *Shell, args: []const []const u8) !SwarmConfig {
             i += 1;
             config.zig_exe = args[i];
         } else {
-            std.debug.print("unknown swarm option: {s}\n", .{args[i]});
+            printReport("unknown swarm option: {s}\n", .{args[i]});
             return error.InvalidArgument;
         }
     }
@@ -500,7 +501,7 @@ fn runBackendSwarmMatrix(shell: *Shell, args: []const []const u8) !void {
             i += 1;
             zig_exe = args[i];
         } else {
-            std.debug.print("unknown backend-swarm option: {s}\n", .{args[i]});
+            printReport("unknown backend-swarm option: {s}\n", .{args[i]});
             return error.InvalidArgument;
         }
     }
@@ -602,7 +603,7 @@ fn runBackendSwarmMatrix(shell: *Shell, args: []const []const u8) !void {
 
     const summary = try fs.cwd().readFileAlloc(shell.allocator, summary_path, 1024 * 1024);
     defer shell.allocator.free(summary);
-    std.debug.print("{s}", .{summary});
+    printReport("{s}", .{summary});
 }
 
 fn runSwarm(shell: *Shell, config: SwarmConfig) !SwarmResult {
@@ -714,7 +715,7 @@ fn runSwarm(shell: *Shell, config: SwarmConfig) !SwarmResult {
     }
 
     if (!completed) {
-        std.debug.print("download timed out after {d}s at progress {d:.4}; work_dir={s}\n", .{
+        printReport("download timed out after {d}s at progress {d:.4}; work_dir={s}\n", .{
             config.timeout_seconds,
             progress,
             work_dir,
@@ -725,7 +726,7 @@ fn runSwarm(shell: *Shell, config: SwarmConfig) !SwarmResult {
     }
 
     const transfer_seconds = Shell.nowSeconds() - transfer_start;
-    std.debug.print("{d} seeder(s): {d:.1} MiB/s\n", .{ config.seeders, @as(f64, @floatFromInt(payload_size)) / (1024 * 1024) / transfer_seconds });
+    printReport("{d} seeder(s): {d:.1} MiB/s\n", .{ config.seeders, @as(f64, @floatFromInt(payload_size)) / (1024 * 1024) / transfer_seconds });
     try expectReceivedOnce(shell, download_ports.api, download_sid, "swarm", config.seeders);
     try shell.exec(&.{ "cmp", payload_path, try shell.path(&.{ download_root, "fixture.bin" }) }, .{});
 
@@ -749,7 +750,7 @@ fn expectReceivedOnce(shell: *Shell, port: u16, sid: []const u8, label: []const 
     defer freeSnapshots(shell.allocator, snapshots);
     if (snapshots.len != 1) return error.UnexpectedJson;
     const got = snapshots[0];
-    std.debug.print("{s}: downloaded {d} + wasted {d} of {d} bytes\n", .{ label, got.downloaded, got.wasted, got.total_size });
+    printReport("{s}: downloaded {d} + wasted {d} of {d} bytes\n", .{ label, got.downloaded, got.wasted, got.total_size });
     const allowed = if (sources > 1) got.total_size / 10 else 0;
     if (got.downloaded != got.total_size or got.wasted > allowed) return error.WrongByteCount;
 }
@@ -809,7 +810,7 @@ fn parseRealConfig(shell: *Shell, args: []const []const u8) !ParsedRealConfig {
             i += 1;
             config.zig_exe = args[i];
         } else {
-            std.debug.print("unknown real-torrents option: {s}\n", .{args[i]});
+            printReport("unknown real-torrents option: {s}\n", .{args[i]});
             return error.InvalidArgument;
         }
     }
@@ -873,7 +874,7 @@ fn runVarunaRealTorrents(shell: *Shell, config: RealConfig) !RealRunSummary {
     while (Shell.nowSeconds() - start < @as(f64, @floatFromInt(config.duration_seconds))) {
         const next_snapshots = apiTorrentSnapshots(shell, api_port, sid) catch |err| {
             snapshot_failures += 1;
-            std.debug.print(
+            printReport(
                 "warning: torrent snapshot poll failed ({d}/10): {s}\n",
                 .{ snapshot_failures, @errorName(err) },
             );
@@ -922,10 +923,10 @@ fn runVarunaRealTorrents(shell: *Shell, config: RealConfig) !RealRunSummary {
         try shell.appendFile(summary_path, line);
     }
 
-    std.debug.print("real torrent run output: {s}\n", .{out_dir});
+    printReport("real torrent run output: {s}\n", .{out_dir});
     const summary = try fs.cwd().readFileAlloc(shell.allocator, summary_path, 1024 * 1024);
     defer shell.allocator.free(summary);
-    std.debug.print("{s}", .{summary});
+    printReport("{s}", .{summary});
 
     return .{
         .client = "varuna",
@@ -1011,7 +1012,7 @@ fn parseRealTorrentParityConfig(shell: *Shell, args: []const []const u8) !Parsed
             i += 1;
             base.zig_exe = args[i];
         } else {
-            std.debug.print("unknown real-torrent-parity option: {s}\n", .{args[i]});
+            printReport("unknown real-torrent-parity option: {s}\n", .{args[i]});
             return error.InvalidArgument;
         }
     }
@@ -1042,7 +1043,7 @@ fn appendClientKind(shell: *Shell, clients: *std.ArrayList(ClientKind), raw: []c
     } else if (std.mem.eql(u8, raw, "qbittorrent") or std.mem.eql(u8, raw, "qbt")) {
         try clients.append(shell.allocator, .qbittorrent);
     } else {
-        std.debug.print("unknown parity client: {s}\n", .{raw});
+        printReport("unknown parity client: {s}\n", .{raw});
         return error.InvalidArgument;
     }
 }
@@ -1099,15 +1100,15 @@ fn runRealTorrentParity(shell: *Shell, args: []const []const u8) !void {
         }
     }
 
-    std.debug.print("real torrent parity output: {s}\n", .{base_out_dir});
+    printReport("real torrent parity output: {s}\n", .{base_out_dir});
     const summary = try fs.cwd().readFileAlloc(shell.allocator, aggregate_path, 1024 * 1024);
     defer shell.allocator.free(summary);
-    std.debug.print("{s}", .{summary});
+    printReport("{s}", .{summary});
 }
 
 fn runQbittorrentRealTorrents(shell: *Shell, config: RealConfig) !RealRunSummary {
     const qbt_bin = (try findExecutable(shell, "qbittorrent-nox")) orelse {
-        std.debug.print("qbittorrent-nox not found; use nix develop .#performance-tools or install qBittorrent-nox\n", .{});
+        printReport("qbittorrent-nox not found; use nix develop .#performance-tools or install qBittorrent-nox\n", .{});
         return error.MissingQbittorrent;
     };
 
@@ -1157,7 +1158,7 @@ fn runQbittorrentRealTorrents(shell: *Shell, config: RealConfig) !RealRunSummary
     while (Shell.nowSeconds() - start < @as(f64, @floatFromInt(config.duration_seconds))) {
         const next_snapshots = apiTorrentSnapshots(shell, api_port, sid) catch |err| {
             snapshot_failures += 1;
-            std.debug.print(
+            printReport(
                 "warning: torrent snapshot poll failed ({d}/10): {s}\n",
                 .{ snapshot_failures, @errorName(err) },
             );
@@ -1206,10 +1207,10 @@ fn runQbittorrentRealTorrents(shell: *Shell, config: RealConfig) !RealRunSummary
         try shell.appendFile(summary_path, line);
     }
 
-    std.debug.print("qBittorrent real torrent run output: {s}\n", .{out_dir});
+    printReport("qBittorrent real torrent run output: {s}\n", .{out_dir});
     const summary = try fs.cwd().readFileAlloc(shell.allocator, summary_path, 1024 * 1024);
     defer shell.allocator.free(summary);
-    std.debug.print("{s}", .{summary});
+    printReport("{s}", .{summary});
 
     return .{
         .client = "qbittorrent",
@@ -1322,7 +1323,7 @@ fn runTrackerCommand(shell: *Shell, args: []const []const u8) !void {
             i += 1;
             try hashes.append(shell.allocator, args[i]);
         } else {
-            std.debug.print("unexpected tracker argument: {s}\n", .{args[i]});
+            printReport("unexpected tracker argument: {s}\n", .{args[i]});
             return error.InvalidArgument;
         }
     }
@@ -1331,18 +1332,18 @@ fn runTrackerCommand(shell: *Shell, args: []const []const u8) !void {
     try shell.makePath(runtime_dir);
     const config_path = try writeTrackerConfig(shell, runtime_dir, host, port, hashes.items);
     const argv = try opentrackerArgv(shell, config_path);
-    std.debug.print("HTTP tracker: http://{s}:{d}/announce\n", .{ host, port });
+    printReport("HTTP tracker: http://{s}:{d}/announce\n", .{ host, port });
     if (hashes.items.len > 0) {
-        std.debug.print("whitelist hashes: {d}\n", .{hashes.items.len});
+        printReport("whitelist hashes: {d}\n", .{hashes.items.len});
     } else {
-        std.debug.print("warning: no whitelist hashes configured; this opentracker build may reject announces\n", .{});
+        printReport("warning: no whitelist hashes configured; this opentracker build may reject announces\n", .{});
     }
     try shell.exec(argv, .{ .cwd = runtime_dir });
 }
 
 fn runSetupWorktree(shell: *Shell, args: []const []const u8) !void {
     if (args.len != 1) {
-        std.debug.print("usage: varuna-automation setup-worktree <worktree-path>\n", .{});
+        printReport("usage: varuna-automation setup-worktree <worktree-path>\n", .{});
         return error.InvalidArgument;
     }
 
@@ -1395,7 +1396,7 @@ fn runSetupWorktree(shell: *Shell, args: []const []const u8) !void {
     try ensureFileContainsLine(shell, exclude_path, "/reference-codebases");
     try ensureFileContainsLine(shell, exclude_path, "/.zig-cache");
 
-    std.debug.print("worktree ready: {s}\n", .{worktree_abs});
+    printReport("worktree ready: {s}\n", .{worktree_abs});
 }
 
 /// Traces a daemon of the swarm when `VARUNA_STRACE_DIR` is set.
@@ -1407,7 +1408,7 @@ fn syscallTrace(shell: *Shell, dir: ?[]const u8, label: []const u8) ![]const []c
 
 fn runValidateStrace(shell: *Shell, args: []const []const u8) !void {
     if (args.len != 1) {
-        std.debug.print("Usage: varuna-automation validate-strace <strace-summary-file | directory of VARUNA_STRACE_DIR>\n", .{});
+        printReport("Usage: varuna-automation validate-strace <strace-summary-file | directory of VARUNA_STRACE_DIR>\n", .{});
         return error.InvalidArgument;
     }
     if (fs.cwd().openDir(args[0], .{})) |opened| {
@@ -1420,7 +1421,7 @@ fn runValidateStrace(shell: *Shell, args: []const []const u8) !void {
 
     // A raw trace has the syscall in another column, so it would always pass.
     if (std.mem.indexOf(u8, bytes, "% time") == null) {
-        std.debug.print("{s} is not an `strace -c` summary\n", .{args[0]});
+        printReport("{s} is not an `strace -c` summary\n", .{args[0]});
         return error.InvalidArgument;
     }
 
@@ -1446,16 +1447,16 @@ fn runValidateStrace(shell: *Shell, args: []const []const u8) !void {
             if (std.mem.eql(u8, syscall, bad)) {
                 violations += 1;
                 const calls = if (count >= 4) fields[3] else "?";
-                std.debug.print("  - {s} ({s} calls)\n", .{ syscall, calls });
+                printReport("  - {s} ({s} calls)\n", .{ syscall, calls });
             }
         }
     }
 
-    std.debug.print("=== io_uring Policy Validation ===\n\nStrace file: {s}\nSyscalls found: {d}\n\n", .{ args[0], syscall_count });
+    printReport("=== io_uring Policy Validation ===\n\nStrace file: {s}\nSyscalls found: {d}\n\n", .{ args[0], syscall_count });
     if (violations == 0) {
-        std.debug.print("PASS: No forbidden direct I/O syscalls detected.\n", .{});
+        printReport("PASS: No forbidden direct I/O syscalls detected.\n", .{});
     } else {
-        std.debug.print("FAIL: Found {d} forbidden syscall(s) that should use io_uring.\n", .{violations});
+        printReport("FAIL: Found {d} forbidden syscall(s) that should use io_uring.\n", .{violations});
         return error.IoPolicyViolation;
     }
 }
@@ -1480,7 +1481,7 @@ fn runLargeTransfer(shell: *Shell, args: []const []const u8) !void {
 
     var pass: usize = 0;
     for (tests, 0..) |case, idx| {
-        std.debug.print("--- large-transfer {s} ---\n", .{case.label});
+        printReport("--- large-transfer {s} ---\n", .{case.label});
         const config = SwarmConfig{
             .payload_bytes = case.bytes,
             .piece_length = case.piece,
@@ -1494,7 +1495,7 @@ fn runLargeTransfer(shell: *Shell, args: []const []const u8) !void {
         _ = try runSwarm(shell, config);
         pass += 1;
     }
-    std.debug.print("large-transfer passed: {d}/{d}\n", .{ pass, tests.len });
+    printReport("large-transfer passed: {d}/{d}\n", .{ pass, tests.len });
 }
 
 fn runDaemonSwarm(shell: *Shell, args: []const []const u8) !void {
@@ -1503,7 +1504,7 @@ fn runDaemonSwarm(shell: *Shell, args: []const []const u8) !void {
     config.payload_bytes = if (config.payload_bytes == 0) 100 * 1024 else config.payload_bytes;
     config.timeout_seconds = if (config.timeout_seconds == 60) 30 else config.timeout_seconds;
     _ = try runSwarm(shell, config);
-    std.debug.print("daemon swarm demo succeeded\n", .{});
+    printReport("daemon swarm demo succeeded\n", .{});
 }
 
 fn runDaemonSeed(shell: *Shell, args: []const []const u8) !void {
@@ -1583,7 +1584,7 @@ fn runDaemonSeed(shell: *Shell, args: []const []const u8) !void {
     try apiPostTorrent(shell, dl2_api_port, dl2_sid, torrent, try urlEncode(shell, dl2_root));
     try waitForFirstTorrentComplete(shell, dl2_api_port, dl2_sid, 30);
     try shell.exec(&.{ "cmp", payload, try shell.path(&.{ dl2_root, "payload.bin" }) }, .{});
-    std.debug.print("daemon seeding test PASSED\n", .{});
+    printReport("daemon seeding test PASSED\n", .{});
 }
 
 /// Adds a magnet link to a client that knows nothing else, brings up a seeder
@@ -1600,11 +1601,11 @@ fn runMagnets(shell: *Shell) !void {
     for (cases) |case| {
         const name = try shell.fmt("{t} seeder, {t} client", .{ case.seeder, case.client });
         if (!has_qbittorrent and (case.seeder == .qbittorrent or case.client == .qbittorrent)) {
-            std.debug.print("SKIPPED magnet link, {s}: qbittorrent-nox was not found. Run it in `nix develop .#performance-tools`.\n", .{name});
+            printReport("SKIPPED magnet link, {s}: qbittorrent-nox was not found. Run it in `nix develop .#performance-tools`.\n", .{name});
             continue;
         }
         const work_dir = try shell.createTempDir("varuna-magnet");
-        errdefer std.debug.print("magnet link, {s}: FAILED, see {s}\n", .{ name, work_dir });
+        errdefer printReport("magnet link, {s}: FAILED, see {s}\n", .{ name, work_dir });
         const seed_dir = try shell.path(&.{ work_dir, "seed" });
         const client_dir = try shell.path(&.{ work_dir, "client" });
         // Two files, and metadata of more than one 16 KiB piece.
@@ -1660,21 +1661,21 @@ fn runMagnets(shell: *Shell) !void {
                 break;
             }
             if (wallTimestamp() > deadline) {
-                std.debug.print("last state of the client: {s}\n", .{now.object.get("state").?.string});
+                printReport("last state of the client: {s}\n", .{now.object.get("state").?.string});
                 return error.Timeout;
             }
         }
         const files = try apiGet(shell, client.api_port, sid, try shell.fmt("/api/v2/torrents/files?hash={s}", .{info_hash}));
         if (files.array.items.len != 2) return error.WrongFiles;
         try shell.exec(&.{ "diff", "-r", content, try shell.path(&.{ client_dir, "content" }) }, .{});
-        std.debug.print("magnet link, {s}: succeeded after {d} s, the files are equal\n", .{ name, wallTimestamp() - start });
+        printReport("magnet link, {s}: succeeded after {d} s, the files are equal\n", .{ name, wallTimestamp() - start });
         client.process.stop();
         seeder.?.process.stop();
         tracker.stop();
         shell.removeTree(work_dir);
         ran += 1;
     }
-    std.debug.print("magnet links: {d} of {d} cases ran and succeeded\n", .{ ran, cases.len });
+    printReport("magnet links: {d} of {d} cases ran and succeeded\n", .{ ran, cases.len });
 }
 
 const MagnetProgram = enum { varuna, qbittorrent };
@@ -1714,7 +1715,7 @@ fn waitForState(shell: *Shell, port: u16, sid: []const u8, info_path: []const u8
         const got = if (torrents.len > 0) torrents[0].object.get("state").?.string else "no torrent";
         if (std.mem.eql(u8, got, state)) return torrents[0];
         if (wallTimestamp() > deadline) {
-            std.debug.print("expected state {s}, got {s}\n", .{ state, got });
+            printReport("expected state {s}, got {s}\n", .{ state, got });
             return error.Timeout;
         }
         thread.sleep(200 * std.time.ns_per_ms);
@@ -1830,7 +1831,7 @@ fn runWebSeed(shell: *Shell, args: []const []const u8) !void {
         tracker.stop();
         try deleteAllTorrents(shell, api_port, sid);
     }
-    std.debug.print("web seed scenarios PASSED\n", .{});
+    printReport("web seed scenarios PASSED\n", .{});
 }
 
 /// Values with `&`, `+` and `%` must reach the daemon whole, and a refused
@@ -1886,7 +1887,7 @@ fn runCtl(shell: *Shell) !void {
     }
     try ctlExpect(shell, work_dir, &.{ "shutdown", "--timeout", "0" }, "Shutdown initiated");
     daemon.asked_to_end = true;
-    std.debug.print("varuna-ctl scenarios PASSED\n", .{});
+    printReport("varuna-ctl scenarios PASSED\n", .{});
 }
 
 fn ctlExpect(shell: *Shell, config_dir: []const u8, args: []const []const u8, needle: []const u8) !void {
@@ -1896,7 +1897,7 @@ fn ctlExpect(shell: *Shell, config_dir: []const u8, args: []const []const u8, ne
     const result = try shell.execCapture(argv, .{ .cwd = config_dir });
     defer result.deinit(shell.allocator);
     if (std.mem.indexOf(u8, result.stdout, needle) != null) return;
-    std.debug.print("expected {s} in: {s}\n", .{ needle, result.stdout });
+    printReport("expected {s} in: {s}\n", .{ needle, result.stdout });
     return error.UnexpectedCtlOutput;
 }
 
@@ -1964,7 +1965,7 @@ fn runSelectiveDownload(shell: *Shell, args: []const []const u8) !void {
         try shell.path(&.{ download_root, torrent_name, "file_medium.bin" }),
         120,
     );
-    std.debug.print("selective file download test PASSED\n", .{});
+    printReport("selective file download test PASSED\n", .{});
 }
 
 fn runE2eDownloads(shell: *Shell, args: []const []const u8) !void {
@@ -2022,7 +2023,7 @@ fn parseDockerConformanceConfig(shell: *Shell, args: []const []const u8) !Docker
             i += 1;
             config.zig_exe = args[i];
         } else {
-            std.debug.print("unknown docker-conformance option: {s}\n", .{args[i]});
+            printReport("unknown docker-conformance option: {s}\n", .{args[i]});
             return error.InvalidArgument;
         }
     }
@@ -2037,11 +2038,11 @@ fn runDockerConformance(shell: *Shell, args: []const []const u8) !void {
     defer report.deinit();
 
     if (!config.skip_build) {
-        std.debug.print("[conformance] building varuna\n", .{});
+        printReport("[conformance] building varuna\n", .{});
         try shell.exec(&.{ config.zig_exe, "build" }, .{});
     }
 
-    std.debug.print("[conformance] starting Docker Compose services\n", .{});
+    printReport("[conformance] starting Docker Compose services\n", .{});
     try shell.exec(&.{ "docker", "compose", "-f", compose_file, "build" }, .{});
     try shell.exec(&.{ "docker", "compose", "-f", compose_file, "up", "-d" }, .{});
     defer dockerComposeDown(shell, compose_file);
@@ -2051,19 +2052,19 @@ fn runDockerConformance(shell: *Shell, args: []const []const u8) !void {
     const torrent_file = try shell.fmt("/tmp/conformance-{d}.torrent", .{wallNanoTimestamp()});
     defer fs.cwd().deleteFile(torrent_file) catch {};
     try shell.exec(&.{ "docker", "compose", "-f", compose_file, "cp", "setup:/shared/torrents/testfile.torrent", torrent_file }, .{});
-    std.debug.print("[conformance] extracted torrent file to {s}\n", .{torrent_file});
+    printReport("[conformance] extracted torrent file to {s}\n", .{torrent_file});
 
-    std.debug.print("[conformance] === Test A: qBittorrent -> varuna ===\n", .{});
+    printReport("[conformance] === Test A: qBittorrent -> varuna ===\n", .{});
     const qbt_seed_sid = qbtLogin(shell, compose_file, "127.0.0.1", 8080, "qbittorrent-seed") catch null;
     if (qbt_seed_sid) |sid| {
         try apiPostTorrentMultipart(shell, "127.0.0.1", 8080, sid, torrent_file, "/downloads");
-        std.debug.print("[conformance] torrent added to qBittorrent seeder\n", .{});
+        printReport("[conformance] torrent added to qBittorrent seeder\n", .{});
         thread.sleep(5 * std.time.ns_per_s);
 
         const varuna_dl_sid = apiLoginHostRequired(shell, "127.0.0.1", 8081, "admin", "adminadmin") catch null;
         if (varuna_dl_sid) |varuna_sid| {
             try apiPostTorrentMultipart(shell, "127.0.0.1", 8081, varuna_sid, torrent_file, "/data");
-            std.debug.print("[conformance] torrent added to varuna downloader\n", .{});
+            printReport("[conformance] torrent added to varuna downloader\n", .{});
             if (try waitForApiCompletion(shell, "varuna-download", 8081, varuna_sid, config.timeout_seconds, config.poll_interval_seconds)) {
                 const orig_hash = try composeSha256(shell, compose_file, "qbittorrent-seed", "/downloads/testfile.bin");
                 const dl_hash = try composeSha256(shell, compose_file, "varuna-download", "/data/testfile.bin");
@@ -2082,17 +2083,17 @@ fn runDockerConformance(shell: *Shell, args: []const []const u8) !void {
         try report.fail("qBittorrent seeder login");
     }
 
-    std.debug.print("[conformance] === Test B: varuna -> qBittorrent ===\n", .{});
+    printReport("[conformance] === Test B: varuna -> qBittorrent ===\n", .{});
     const varuna_seed_sid = apiLoginHostRequired(shell, "127.0.0.1", 8082, "admin", "adminadmin") catch null;
     if (varuna_seed_sid) |sid| {
         try apiPostTorrentMultipart(shell, "127.0.0.1", 8082, sid, torrent_file, "/data");
-        std.debug.print("[conformance] torrent added to varuna seeder\n", .{});
+        printReport("[conformance] torrent added to varuna seeder\n", .{});
         thread.sleep(5 * std.time.ns_per_s);
 
         const qbt_dl_sid = qbtLogin(shell, compose_file, "127.0.0.1", 8083, "qbittorrent-download") catch null;
         if (qbt_dl_sid) |qbt_sid| {
             try apiPostTorrentMultipart(shell, "127.0.0.1", 8083, qbt_sid, torrent_file, "/downloads");
-            std.debug.print("[conformance] torrent added to qBittorrent downloader\n", .{});
+            printReport("[conformance] torrent added to qBittorrent downloader\n", .{});
             if (try waitForApiCompletion(shell, "qbittorrent-download", 8083, qbt_sid, config.timeout_seconds, config.poll_interval_seconds)) {
                 const orig_hash = try composeSha256(shell, compose_file, "varuna-seed", "/data/testfile.bin");
                 const dl_hash = try composeSha256(shell, compose_file, "qbittorrent-download", "/downloads/testfile.bin");
@@ -2111,15 +2112,15 @@ fn runDockerConformance(shell: *Shell, args: []const []const u8) !void {
         try report.fail("varuna seeder login");
     }
 
-    std.debug.print(
+    printReport(
         \\[conformance]
         \\[conformance] ========================================
         \\[conformance]   Conformance Test Results
         \\[conformance] ========================================
         \\
     , .{});
-    for (report.tests.items) |test_result| std.debug.print("[conformance]   {s}\n", .{test_result});
-    std.debug.print(
+    for (report.tests.items) |test_result| printReport("[conformance]   {s}\n", .{test_result});
+    printReport(
         \\[conformance] ----------------------------------------
         \\[conformance]   Total: {d}  Pass: {d}  Fail: {d}
         \\[conformance] ========================================
@@ -2131,11 +2132,11 @@ fn runDockerConformance(shell: *Shell, args: []const []const u8) !void {
         return error.CommandFailed;
     }
 
-    std.debug.print("[conformance] all conformance tests passed\n", .{});
+    printReport("[conformance] all conformance tests passed\n", .{});
 }
 
 fn dockerComposeDown(shell: *Shell, compose_file: []const u8) void {
-    std.debug.print("[conformance] cleaning up containers\n", .{});
+    printReport("[conformance] cleaning up containers\n", .{});
     shell.exec(&.{ "docker", "compose", "-f", compose_file, "down", "-v", "--remove-orphans" }, .{}) catch {};
 }
 
@@ -2143,7 +2144,7 @@ fn waitForComposeHealth(shell: *Shell, compose_file: []const u8, poll_interval_s
     const services = [_][]const u8{ "qbittorrent-seed", "varuna-download", "varuna-seed", "qbittorrent-download" };
     const timeout_seconds: i64 = 120;
     const deadline = wallTimestamp() + timeout_seconds;
-    std.debug.print("[conformance] waiting for services to become healthy\n", .{});
+    printReport("[conformance] waiting for services to become healthy\n", .{});
     while (wallTimestamp() < deadline) {
         var all_healthy = true;
         for (services) |service| {
@@ -2153,13 +2154,13 @@ fn waitForComposeHealth(shell: *Shell, compose_file: []const u8, poll_interval_s
             }
         }
         if (all_healthy) {
-            std.debug.print("[conformance] all services healthy\n", .{});
+            printReport("[conformance] all services healthy\n", .{});
             return;
         }
         thread.sleep(poll_interval_seconds * std.time.ns_per_s);
     }
 
-    std.debug.print("[conformance] services did not become healthy within {d}s\n", .{timeout_seconds});
+    printReport("[conformance] services did not become healthy within {d}s\n", .{timeout_seconds});
     shell.exec(&.{ "docker", "compose", "-f", compose_file, "ps" }, .{}) catch {};
     dumpComposeLogs(shell, compose_file, "30");
     return error.Timeout;
@@ -2184,7 +2185,7 @@ fn qbtLogin(shell: *Shell, compose_file: []const u8, host: []const u8, port: u16
 
 fn waitForApiCompletion(shell: *Shell, label: []const u8, port: u16, sid: []const u8, timeout_seconds: u64, poll_interval_seconds: u64) !bool {
     const deadline = wallTimestamp() + @as(i64, @intCast(timeout_seconds));
-    std.debug.print("[conformance] waiting for {s} to complete (timeout: {d}s)\n", .{ label, timeout_seconds });
+    printReport("[conformance] waiting for {s} to complete (timeout: {d}s)\n", .{ label, timeout_seconds });
     var last_progress: f64 = -1;
     while (wallTimestamp() < deadline) {
         const snapshots = apiTorrentSnapshots(shell, port, sid) catch {
@@ -2195,16 +2196,16 @@ fn waitForApiCompletion(shell: *Shell, label: []const u8, port: u16, sid: []cons
         if (snapshots.len > 0) {
             last_progress = snapshots[0].progress;
             if (snapshots[0].progress >= 1.0) {
-                std.debug.print("[conformance] {s} complete (progress={d:.3})\n", .{ label, snapshots[0].progress });
+                printReport("[conformance] {s} complete (progress={d:.3})\n", .{ label, snapshots[0].progress });
                 return true;
             }
         }
         thread.sleep(poll_interval_seconds * std.time.ns_per_s);
     }
     if (last_progress >= 0) {
-        std.debug.print("[conformance] {s} timed out after {d}s (progress={d:.3})\n", .{ label, timeout_seconds, last_progress });
+        printReport("[conformance] {s} timed out after {d}s (progress={d:.3})\n", .{ label, timeout_seconds, last_progress });
     } else {
-        std.debug.print("[conformance] {s} timed out after {d}s (progress=unknown)\n", .{ label, timeout_seconds });
+        printReport("[conformance] {s} timed out after {d}s (progress=unknown)\n", .{ label, timeout_seconds });
     }
     return false;
 }
@@ -2219,8 +2220,8 @@ fn composeSha256(shell: *Shell, compose_file: []const u8, service: []const u8, p
 fn dumpComposeLogs(shell: *Shell, compose_file: []const u8, tail: []const u8) void {
     const result = shell.execCapture(&.{ "docker", "compose", "-f", compose_file, "logs", "--tail", tail }, .{ .max_output_bytes = 16 * 1024 * 1024 }) catch return;
     defer result.deinit(shell.allocator);
-    if (result.stdout.len > 0) std.debug.print("{s}\n", .{result.stdout});
-    if (result.stderr.len > 0) std.debug.print("{s}\n", .{result.stderr});
+    if (result.stdout.len > 0) printReport("{s}\n", .{result.stdout});
+    if (result.stderr.len > 0) printReport("{s}\n", .{result.stderr});
 }
 
 fn waitForFileEqual(expected_path: []const u8, actual_path: []const u8, timeout_seconds: u64) !void {

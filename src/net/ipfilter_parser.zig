@@ -1,7 +1,6 @@
 const std = @import("std");
 const net = @import("net_compat");
 const BanList = @import("ban_list.zig").BanList;
-const log = std.log.scoped(.ipfilter_parser);
 
 /// Result from parsing an IP filter file.
 pub const ParseResult = struct {

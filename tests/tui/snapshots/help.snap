@@ -2,27 +2,27 @@ size 120x36
 --- text
  ◆ varuna  ● online  127.0.0.1:8080   DHT 384   free 812 GiB                   ↓ 15.3 MiB/s of 20.0 MiB/s  ↑ 3.4 MiB/s
 ╭ 1 Filters ─────────╮╭ 2 Torrents · 12 ───────────────────────────────────────────────────────────────────────────────╮
-│ STATUS             ┃│   Name ▲                                    Progress     Done        Down          Up     Left │
-│  All            12 ┃│ ↑ ╭ Keys ────────────────────────────────────────────────────────────╮                         │
-│  Downloading     6 ┃│ ↑ │ Move                                                             │     31.0 KiB/s          │
-│  Seeding         3 ┃│ ! │   j k ↑ ↓         one row                                        │                         │
-│  Completed       4 ┃│ ↑ │   g G home end    first, last row                                │      2.0 MiB/s          │
-│  Active          4 ┃│ ◇ │   ctrl-d ctrl-u   half a page                                    │                         │
-│  Stalled         2 ┃│ ‖ │   tab h l 1 2 3   change the pane                                │                         │
-│  Paused          2 ┃│ ✓ │   [ ]             change the details tab                         │                         │
-│  Checking        1 ┃│ ◌ │ List                                                             │                         │
-│  Errored         1 ┃│ ↓ │   /               search in name, category, tags, tracker, state │B/s   1.0 MiB/s    2h 7m │
-│                    ┃│ ↓ │   s S             next sort order, reverse                       │B/s   400 KiB/s   5m 12s │
-│ CATEGORIES         ┃│ ≡ │   m M             mark, mark all shown                           │                         │
-│  no category     1 ┃│ ↓ │   esc             drop the marks, then the filter                │                       ∞ │
-│  archive         2 ┃│   │   x               actions for the selected torrent               │                         │
-│  audio           1 ┃│   │ Torrent, or all marked ones                                      │                         │
-│  linux           5 ┃│   │   space           pause or resume, or try again after an error   │                         │
-│  video           3 ┃│   │   d               remove, with or without the files              │                         │
-│                    ┃│   │   r               recheck the data                               │                         │
-│ TAGS               ││   │   R               ask the trackers for peers                     │                         │
-│  untagged        5 │╰───│   c t             category, tags                                 │─────────────────────────╯
-│  books           1 │╭ 3 │   b               speed limits                                   │─────────────────────────╮
+│ STATUS             ┃│   ╭ Keys ────────────────────────────────────────────────────────────╮own          Up     Left │
+│  All            12 ┃│ ↑ │ Move                                                             │                         │
+│  Downloading     6 ┃│ ↑ │   j k ↑ ↓         one row                                        │     31.0 KiB/s          │
+│  Seeding         3 ┃│ ! │   g G home end    first, last row                                │                         │
+│  Completed       4 ┃│ ↑ │   ctrl-d ctrl-u   half a page                                    │      2.0 MiB/s          │
+│  Active          4 ┃│ ◇ │   tab h l 1 2 3   change the pane                                │                         │
+│  Stalled         2 ┃│ ‖ │   [ ]             change the details tab                         │                         │
+│  Paused          2 ┃│ ✓ │ List                                                             │                         │
+│  Checking        1 ┃│ ◌ │   /               search in name, category, tags, tracker, state │                         │
+│  Errored         1 ┃│ ↓ │   s S             next sort order, reverse                       │B/s   1.0 MiB/s    2h 7m │
+│                    ┃│ ↓ │   m M             mark, mark all shown                           │B/s   400 KiB/s   5m 12s │
+│ CATEGORIES         ┃│ ≡ │   esc             drop the marks, then the filter                │                         │
+│  no category     1 ┃│ ↓ │   x               actions for the selected torrent               │                       ∞ │
+│  archive         2 ┃│   │ Torrent, or all marked ones                                      │                         │
+│  audio           1 ┃│   │   space           pause or resume, or try again after an error   │                         │
+│  linux           5 ┃│   │   d               remove, with or without the files              │                         │
+│  video           3 ┃│   │   r               recheck the data                               │                         │
+│                    ┃│   │   R               ask the trackers for peers                     │                         │
+│ TAGS               ││   │   c t             category, tags                                 │                         │
+│  untagged        5 │╰───│   b               speed limits                                   │─────────────────────────╯
+│  books           1 │╭ 3 │   Q               queue and seeding controls                     │─────────────────────────╮
 │  cc              2 ││ ar│ Files tab                                                        │                         │
 │  iso             4 ││ Se│   space           skip the file, or want it again                │100%  1.2 GiB of 1.2 GiB │
 │  lts             1 ││   │   + -             priority: skip, normal, high, max              │                         │
@@ -39,36 +39,36 @@ size 120x36
 --- styles
 .aaaaaaaa..bbcccccc..cccccccccccccc...cccccccccccccccccccccc...................d.ddddddddddcccccccccccccc..e.eeeeeeeee
 ffcccccccccfffffffffffggaaaaaaaaaaaaaaaggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
-f.cccccc.............fg...aaaa.g....................................cccccccc.....cccc........cccc..........cc.....cccc.g
-fhhhhhhhhhhhhhhhhhiihfgjkjggaaaaggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggjjjjjjjjjjjjjjjjjjjjjjjjjg
-f..................c.fg.e.g.aaaa.............................................................g.....bbbbbbbbbb..........g
-f..................c.fg.l.g...mmmmmmm.........ccccccc........................................g.........................g
-f..................c.fg.e.g...mmmmmmmmmmmm....ccccccccccccccc................................g......bbbbbbbbb..........g
-f..................c.fg.n.g...mmmmmmmmmmmmm...ccccccccccc....................................g.........................g
-f..................c.fg.o.g...mmmmmmmmmmmmm...ccccccccccccccc................................g.........................g
-f..................c.fg.p.g...mmm.............cccccccccccccccccccccc.........................g.........................g
-f..................c.fg.q.g.aaaa.............................................................g.........................g
-f..rrrrrrr.........c.fg.d.g...m...............cccccccccccccccccccccccccccccccccccccccccccccc.gsss...bbbbbbbbb..........g
-f....................fg.d.g...mmm.............cccccccccccccccccccccccc.......................gsss...bbbbbbbbb..........g
-f.cccccccccc.........fg.n.g...mmm.............cccccccccccccccccccc...........................g.........................g
-f..ccccccccccc.....c.fg.q.g...mmm.............ccccccccccccccccccccccccccccccc................g.........................g
-f..................c.fg...g...m...............cccccccccccccccccccccccccccccccc...............g.........................g
+f.cccccc.............fg...ggaaaaggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggccc..........cc.....cccc.g
+fhhhhhhhhhhhhhhhhhiihfgjkjg.aaaa.............................................................gjjjjjjjjjjjjjjjjjjjjjjjjjg
+f..................c.fg.e.g...lllllll.........ccccccc........................................g.....bbbbbbbbbb..........g
+f..................c.fg.m.g...llllllllllll....ccccccccccccccc................................g.........................g
+f..................c.fg.e.g...lllllllllllll...ccccccccccc....................................g......bbbbbbbbb..........g
+f..................c.fg.n.g...lllllllllllll...ccccccccccccccc................................g.........................g
+f..................c.fg.o.g...lll.............cccccccccccccccccccccc.........................g.........................g
+f..................c.fg.p.g.aaaa.............................................................g.........................g
+f..................c.fg.q.g...l...............cccccccccccccccccccccccccccccccccccccccccccccc.g.........................g
+f..rrrrrrr.........c.fg.d.g...lll.............cccccccccccccccccccccccc.......................gsss...bbbbbbbbb..........g
+f....................fg.d.g...lll.............cccccccccccccccccccc...........................gsss...bbbbbbbbb..........g
+f.cccccccccc.........fg.n.g...lll.............ccccccccccccccccccccccccccccccc................g.........................g
+f..ccccccccccc.....c.fg.q.g...l...............cccccccccccccccccccccccccccccccc...............g.........................g
 f..................c.fg...g.aaaaaaaaaaaaaaaaaaaaaaaaaaa......................................g.........................g
-f..................c.fg...g...mmmmm...........cccccccccccccccccccccccccccccccccccccccccccc...g.........................g
-f..................c.fg...g...m...............ccccccccccccccccccccccccccccccccc..............g.........................g
-f....................fg...g...m...............cccccccccccccccc...............................g.........................g
-f.cccc...............fg...g...m...............cccccccccccccccccccccccccc.....................g.........................g
-f..cccccccc........c.fggggg...mmm.............cccccccccccccc.................................ggggggggggggggggggggggggggg
-f..................c.fffcmg...m...............cccccccccccc...................................gffffffffffffffffffffffffff
-f..................c.ff.mmg.aaaaaaaaa........................................................g.........................f
-f..................c.ff.qqg...mmmmm...........ccccccccccccccccccccccccccccccc................g.........................f
-f..................c.ff...g...mmm.............ccccccccccccccccccccccccccccccccc..............g.........................f
+f..................c.fg...g...lllll...........cccccccccccccccccccccccccccccccccccccccccccc...g.........................g
+f..................c.fg...g...l...............ccccccccccccccccccccccccccccccccc..............g.........................g
+f..................c.fg...g...l...............cccccccccccccccc...............................g.........................g
+f....................fg...g...l...............cccccccccccccccccccccccccc.....................g.........................g
+f.cccc...............fg...g...lll.............cccccccccccccc.................................g.........................g
+f..cccccccc........c.fggggg...l...............cccccccccccc...................................ggggggggggggggggggggggggggg
+f..................c.fffclg...l...............cccccccccccccccccccccccccc.....................gffffffffffffffffffffffffff
+f..................c.ff.llg.aaaaaaaaa........................................................g.........................f
+f..................c.ff.qqg...lllll...........ccccccccccccccccccccccccccccccc................g.........................f
+f..................c.ff...g...lll.............ccccccccccccccccccccccccccccccccc..............g.........................f
 fffffffffffffffffffffff.ccg.aaaaaaa..........................................................g.........................f
-ffcccccffffffffffffffff.ccg...m...............ccccccccccccccccccccccccccccccccccccccccccccc..g.........................f
-f.d.dddddddddd.......ff.ccg...m...............cccccccccccccccccccccccccc.....................g.........................f
-f..................s.ff.ccg...m...............cccccccccccccccccc.............................g.........................f
-f..................s.ff.ccg...mmmmmmmmmmmmm...cccccccccccccccccccc...........................g.........................f
-f.e.eeeeeeeee........ff.ccg...m...............cccc...........................................g.........................f
+ffcccccffffffffffffffff.ccg...l...............ccccccccccccccccccccccccccccccccccccccccccccc..g.........................f
+f.d.dddddddddd.......ff.ccg...l...............cccccccccccccccccccccccccc.....................g.........................f
+f..................s.ff.ccg...l...............cccccccccccccccccc.............................g.........................f
+f..................s.ff.ccg...lllllllllllll...cccccccccccccccccccc...........................g.........................f
+f.e.eeeeeeeee........ff.ccg...l...............cccc...........................................g.........................f
 f..................b.ff.ccgggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg.........................f
 f..................b.ff.ccccccccc.......................................ccccccc........................................f
 ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
@@ -85,8 +85,8 @@ h fg=#e4e9ff bg=#24283b
 i fg=#7982a9 bg=#24283b
 j fg=#e4e9ff bg=#2f3f6b bold
 k fg=#7982a9 bg=#2f3f6b bold
-l fg=#f7768e bold
-m bold
+l bold
+m fg=#f7768e bold
 n fg=#bb9af7 bold
 o fg=#e0af68 bold
 p fg=#73daca bold

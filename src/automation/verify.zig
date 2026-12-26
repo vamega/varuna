@@ -5,6 +5,7 @@
 //! be forgotten.
 
 const std = @import("std");
+const printReport = @import("logging").report;
 const builtin = @import("builtin");
 const fs = @import("fs_compat");
 const Shell = @import("shell.zig");
@@ -124,7 +125,7 @@ pub fn run(shell: *Shell, args: []const []const u8) !void {
         } else if (std.mem.eql(u8, args[i], "--check-steps")) {
             return try checkSteps(shell, zig_exe);
         } else {
-            std.debug.print("unknown argument: {s}\nusage: zig build verify [-- --small | --quick | --full]\n", .{args[i]});
+            printReport("unknown argument: {s}\nusage: zig build verify [-- --small | --quick | --full]\n", .{args[i]});
             return error.InvalidArgument;
         }
     }
@@ -246,12 +247,12 @@ fn checkSteps(shell: *Shell, zig_exe: []const u8) !void {
     for (steps.items) |name| {
         if (isDecided(name, full)) continue;
         mistakes += 1;
-        std.debug.print("error: `zig build {s}` is neither run by verify nor left out with a reason (src/automation/verify.zig)\n", .{name});
+        printReport("error: `zig build {s}` is neither run by verify nor left out with a reason (src/automation/verify.zig)\n", .{name});
     }
     for (left_out) |group| for (group.steps) |name| {
         if (!group.exist_here or harness.argsContain(steps.items, name)) continue;
         mistakes += 1;
-        std.debug.print("error: verify leaves out `zig build {s}`, which does not exist\n", .{name});
+        printReport("error: verify leaves out `zig build {s}`, which does not exist\n", .{name});
     };
 
     const all = try fs.cwd().readFileAlloc(arena, "tests/all.zig", 1024 * 1024);
@@ -265,7 +266,7 @@ fn checkSteps(shell: *Shell, zig_exe: []const u8) !void {
         if (!has_tests or std.mem.eql(u8, file.name, "all.zig")) continue;
         if (std.mem.indexOf(u8, all, try shell.fmt("\"{s}\"", .{file.name})) != null) continue;
         mistakes += 1;
-        std.debug.print("error: tests/{s} is not in tests/all.zig, so `zig build test` does not run it\n", .{file.name});
+        printReport("error: tests/{s} is not in tests/all.zig, so `zig build test` does not run it\n", .{file.name});
     }
     if (mistakes > 0) return error.StepsForgotten;
 }

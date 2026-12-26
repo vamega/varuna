@@ -3,6 +3,7 @@
 //! from the sample. In the three-client case all requests go out before we
 //! read the first reply. The time is for the whole group.
 const std = @import("std");
+const printReport = @import("logging").report;
 const Shell = @import("shell.zig");
 const Node = @import("Node.zig");
 const Client = @import("large_install.zig").Client;
@@ -71,7 +72,7 @@ pub fn measure(shell: *Shell, node: *const Node, client: *Client, polls: usize, 
     defer gpa.free(cpu);
     var clients: [3]Client = @splat(.{ .port = client.port, .cookie = client.cookie });
     defer for (&clients) |*c| c.deinit();
-    std.debug.print("polls={d} torrents={d} trackers={d} full_bytes={d}\n", .{ polls, torrents, trackers, client.body.items.len });
+    printReport("polls={d} torrents={d} trackers={d} full_bytes={d}\n", .{ polls, torrents, trackers, client.body.items.len });
     var rid: [3]u64 = @splat(full.rid);
     for (std.enums.values(Case)) |case| {
         const count: usize = if (case == .three_clients) clients.len else 1;
@@ -106,7 +107,7 @@ pub fn measure(shell: *Shell, node: *const Node, client: *Client, polls: usize, 
         }
         std.mem.sort(f64, ms, {}, std.sort.asc(f64));
         std.mem.sort(f64, cpu, {}, std.sort.asc(f64));
-        std.debug.print("  {s}: median {d:.3} ms, p95 {d:.3} ms, median CPU {d:.3} ms, {d} bytes/client\n", .{
+        printReport("  {s}: median {d:.3} ms, p95 {d:.3} ms, median CPU {d:.3} ms, {d} bytes/client\n", .{
             @tagName(case), ms[polls / 2], ms[(95 * polls - 1) / 100], cpu[polls / 2], clients[0].body.items.len,
         });
     }

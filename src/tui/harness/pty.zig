@@ -5,6 +5,7 @@
 //! Nothing here waits for a fixed time. `waitFor` ends when a text is on the
 //! screen, and `send` returns when the program has read the keys.
 const std = @import("std");
+const printReport = @import("logging").report;
 const vt = @import("ghostty-vt");
 const tui = @import("tui");
 const vaxis = @import("vaxis");
@@ -203,7 +204,7 @@ pub const Program = struct {
             if (self.ended() or self.now() >= deadline) {
                 var out: std.Io.Writer.Allocating = .init(arena.allocator());
                 try g.writeText(arena.allocator(), &out.writer);
-                std.debug.print("{s} \"{s}\" {s}. The screen:\n{s}\n", .{
+                printReport("{s} \"{s}\" {s}. The screen:\n{s}\n", .{
                     if (self.status != null) "The program ended while waiting for" else "Timed out waiting for",
                     text,
                     if (present) "to appear" else "to go away",
@@ -327,7 +328,7 @@ fn check(result: usize) !usize {
     return switch (linux.errno(result)) {
         .SUCCESS => result,
         else => |e| {
-            std.debug.print("pty: system call failed: {t}\n", .{e});
+            printReport("pty: system call failed: {t}\n", .{e});
             return error.SystemCallFailed;
         },
     };

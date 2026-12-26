@@ -3,6 +3,7 @@
 //! The tracker and the peers are sockets on loopback that the test answers.
 
 const std = @import("std");
+const printReport = @import("logging").report;
 const fs = @import("fs_compat");
 const net = @import("net_compat");
 const posix = @import("posix_compat");
@@ -116,7 +117,7 @@ const World = struct {
     /// The last announce has this event.
     fn expectEvent(self: *const World, comptime event: []const u8) !void {
         const request = self.tracker.request();
-        errdefer std.debug.print("the last of {d} announces: {s}\n", .{ self.tracker.announces, request });
+        errdefer printReport("the last of {d} announces: {s}\n", .{ self.tracker.announces, request });
         try testing.expect(std.mem.indexOf(u8, request, "event=" ++ event) != null);
     }
 
@@ -159,7 +160,7 @@ const World = struct {
             const now = try self.stats();
             if (now.state == state) return;
             if (now.state == .@"error") {
-                std.debug.print("torrent stopped: {s}\n", .{now.error_msg orelse "?"});
+                printReport("torrent stopped: {s}\n", .{now.error_msg orelse "?"});
                 return error.TorrentFailed;
             }
             try self.tick();
@@ -309,7 +310,7 @@ const TwoTrackers = struct {
 
     /// Wait for exactly this many, and see that there are no more.
     fn waitForAnnounces(self: *TwoTrackers, first: u32, second: u32) !void {
-        errdefer std.debug.print("announces: {d} and {d}, expected {d} and {d}\n", .{ self.w.tracker.announces, self.second.announces, first, second });
+        errdefer printReport("announces: {d} and {d}, expected {d} and {d}\n", .{ self.w.tracker.announces, self.second.announces, first, second });
         for (0..patience) |_| {
             if (self.w.tracker.announces >= first and self.second.announces >= second) break;
             try self.tick(1);
@@ -320,7 +321,7 @@ const TwoTrackers = struct {
     }
 
     fn expectLast(tracker: *const Tracker, comptime event: []const u8) !void {
-        errdefer std.debug.print("the last of {d} announces: {s}\n", .{ tracker.announces, tracker.request() });
+        errdefer printReport("the last of {d} announces: {s}\n", .{ tracker.announces, tracker.request() });
         try testing.expect(std.mem.indexOf(u8, tracker.request(), "event=" ++ event) != null);
     }
 };
@@ -457,7 +458,7 @@ test "a new tracker that fails does not change when the others are asked" {
 test "an idle daemon that stops says goodbye to its tracker, but not for long" {
     const signal = varuna.io.signal;
     for ([_]bool{ true, false }) |tracker_answers| {
-        errdefer std.debug.print("tracker answers: {}\n", .{tracker_answers});
+        errdefer printReport("tracker answers: {}\n", .{tracker_answers});
         const w = try World.create(.{});
         defer w.destroy();
         try w.add();
@@ -896,7 +897,7 @@ test "crafted metadata stops only its own magnet link" {
             "e4:name4:real12:piece lengthi4e6:pieces20:xxxxxxxxxxxxxxxxxxxxe",
     };
     for (crafted, 0..) |info, i| {
-        errdefer std.debug.print("crafted metadata {d}\n", .{i});
+        errdefer printReport("crafted metadata {d}\n", .{i});
         w.peers[1].info = info;
         var digest: [20]u8 = undefined;
         std.crypto.hash.Sha1.hash(info, &digest, .{});

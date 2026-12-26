@@ -1,7 +1,7 @@
 const proxy_mod = @import("proxy.zig");
 const std = @import("std");
 const net = @import("net_compat");
-const log = std.log.scoped(.event_loop);
+const log = @import("logging").scoped(.dht_handler);
 const DhtEngine = @import("../dht/dht.zig").DhtEngine;
 const EventLoop = @import("event_loop.zig").EventLoop;
 const utp_handler = @import("utp_handler.zig");
@@ -52,7 +52,7 @@ fn askBootstrapNodes(self: anytype, engine: *DhtEngine, now: i64) void {
             var buf: [512]u8 = undefined;
             const len = engine.makeProxiedBootstrapPing(node.port, &buf) catch continue;
             utp_handler.submitDatagram(self, buf[0..len], target) catch |err|
-                log.debug("DHT: cannot send a proxied bootstrap ping to {s}: {t}", .{ node.host, err });
+                log.debug("cannot send a proxied bootstrap ping", .{ .host = node.host, .reason = err });
         }
         return;
     }
@@ -65,7 +65,7 @@ fn askBootstrapNodes(self: anytype, engine: *DhtEngine, now: i64) void {
             .port = node.port,
         };
         job.setHost(node.host) catch continue;
-        _ = executor.submit(job) catch |err| log.warn("DHT: cannot resolve {s}: {s}", .{ node.host, @errorName(err) });
+        _ = executor.submit(job) catch |err| log.warn("cannot resolve DHT bootstrap node", .{ .host = node.host, .reason = err });
     }
 }
 
@@ -75,7 +75,7 @@ fn bootstrapNodeResolved(comptime EL: type) EL.UdpTrackerExecutor.CompletionFn {
             const self: *EL = @ptrCast(@alignCast(context));
             const engine = self.dht_engine orelse return;
             const address = result.address orelse {
-                log.info("DHT: a bootstrap node has no address: {s}", .{@errorName(result.err orelse error.DnsResolutionFailed)});
+                log.info("DHT: a bootstrap node has no address", .{ .reason = result.err orelse error.DnsResolutionFailed });
                 return;
             };
             engine.addBootstrapNodes(&.{address});
@@ -119,9 +119,9 @@ fn drainDhtPeerResults(self: anytype) void {
             _ = self.enqueuePeerCandidateWithSwarmHash(peer_addr, tid, result.info_hash, .dht) catch continue;
         }
 
-        log.info("DHT: fed {d} peers for torrent {x}", .{
-            result.peers.len,
-            result.info_hash[0..4].*,
+        log.info("received DHT peers", .{
+            .peers = result.peers.len,
+            .hash_prefix = std.fmt.bytesToHex(result.info_hash[0..4].*, .lower),
         });
     }
 }

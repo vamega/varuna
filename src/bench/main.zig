@@ -44,6 +44,23 @@ fn printResult(
     try stdout.flush();
 }
 
+fn benchLogEncoding(stdout: *std.Io.Writer, comptime format: varuna.logging.Format) !void {
+    const iterations = 100_000;
+    var buffer: [varuna.logging.line_size]u8 = undefined;
+    var timer = try BenchTimer.start();
+    var bytes: u64 = 0;
+    for (0..iterations) |i| {
+        const line = varuna.logging.encode(&buffer, format, 1_798_000_000_000, .warn, "tracker", "announce failed", .{
+            .host = "tracker.example.org",
+            .torrent_id = i,
+            .reason = error.Timeout,
+        });
+        std.mem.doNotOptimizeAway(line);
+        bytes += line.len;
+    }
+    try printResult(stdout, "log_" ++ @tagName(format), iterations, timer.read(), bytes, bytes);
+}
+
 fn benchKernelParser(stdout: *std.Io.Writer) !void {
     var timer = try BenchTimer.start();
     const iterations: usize = 100_000;
@@ -406,6 +423,8 @@ pub fn main() !void {
     const stdout = &writer.interface;
 
     try benchKernelParser(stdout);
+    try benchLogEncoding(stdout, .logfmt);
+    try benchLogEncoding(stdout, .json);
     try benchBencodeParse(stdout);
     try benchSha1(stdout);
     try benchPieceCheck(stdout);

@@ -2,7 +2,7 @@ const std = @import("std");
 const posix = @import("posix_compat");
 const net = @import("net_compat");
 const linux = std.os.linux;
-const log = std.log.scoped(.event_loop);
+const log = @import("logging").scoped(.peer_handler);
 const pw = @import("../net/peer_wire.zig");
 const mse = @import("../crypto/mse.zig");
 const EventLoop = @import("event_loop.zig").EventLoop;
@@ -54,9 +54,9 @@ pub fn peerAcceptCompleteFor(comptime EL: type) io_interface.Callback {
                     closeAcceptedFd(self, accepted.fd);
                 }
             } else |err| {
-                if (fd == self.listen_fd and err != error.OperationCanceled) log.warn("accept failed: {t}", .{err});
+                if (fd == self.listen_fd and err != error.OperationCanceled) log.warn("accept failed", .{ .reason = err });
             }
-            self.submitAccept() catch |err| log.err("failed to submit peer accept: {t}", .{err});
+            self.submitAccept() catch |err| log.err("failed to submit peer accept", .{ .reason = err });
             return .disarm;
         }
     }.cb;
@@ -91,10 +91,7 @@ fn handleAccepted(self: anytype, new_fd: posix.fd_t, peer_address: net.Address) 
 
     // Enforce global connection limit on inbound connections
     if (!self.hasRoomForConnection()) {
-        log.warn("rejecting inbound connection: global limit reached ({d}/{d})", .{
-            self.peer_count,
-            self.max_connections,
-        });
+        log.warn("rejecting inbound connection at global limit", .{ .peers = self.peer_count, .limit = self.max_connections });
         closeAcceptedFd(self, new_fd);
         return;
     }
@@ -228,10 +225,7 @@ fn handlePeerSocketSetupResult(self: anytype, slot: u16, result: io_interface.Re
 
     if (failed) |err| {
         switch (stage) {
-            .tcp_nodelay, .rcvbuf, .sndbuf => log.debug(
-                "peer socket tuning {s} failed: {s}",
-                .{ @tagName(stage), @errorName(err) },
-            ),
+            .tcp_nodelay, .rcvbuf, .sndbuf => log.debug("peer socket tuning failed", .{ .stage = @tagName(stage), .reason = err }),
             .none => {},
         }
     }
@@ -352,9 +346,7 @@ fn handleSocketResult(self: anytype, slot: u16, result: anyerror!posix.fd_t) voi
 
     if (peer.state != .connecting) {
         peer.connect_pending = false;
-        log.debug("slot {d}: ignoring stale socket CQE (state={s})", .{
-            slot, @tagName(peer.state),
-        });
+        log.debug("ignoring stale socket completion", .{ .slot = slot, .state = @tagName(peer.state) });
         if (res >= 0) self.io.closeSocket(res);
         return;
     }
@@ -362,7 +354,7 @@ fn handleSocketResult(self: anytype, slot: u16, result: anyerror!posix.fd_t) voi
     peer.connect_pending = false;
     if (res < 0) {
         // `bound_socket` has logged what is wrong with the settings.
-        if (result) |_| unreachable else |err| if (!bound_socket.isOurSide(err)) log.warn("no socket for slot {d}: {t}", .{ slot, err });
+        if (result) |_| unreachable else |err| if (!bound_socket.isOurSide(err)) log.warn("no peer socket", .{ .slot = slot, .reason = err });
         self.removePeer(slot);
         return;
     }
@@ -417,7 +409,7 @@ fn advanceProxy(self: anytype, slot: u16, result: io_interface.Result) void {
     const callback = peerConnectCompleteFor(@TypeOf(self.*));
     if (proxy.mode == .https and peer.proxy_tls == null) {
         proxy_tls.startTunnel(self.allocator, &self.io, &peer.proxy_tls, peer.fd, proxy, &peer.connect_completion, self, callback, result) catch |err| {
-            log.debug("TLS to peer proxy failed: {t}", .{err});
+            log.debug("TLS to peer proxy failed", .{ .reason = err });
             handleConnectResult(self, slot, -1);
         };
         return;
@@ -433,7 +425,7 @@ fn advanceProxy(self: anytype, slot: u16, result: io_interface.Result) void {
         callback,
         result,
     ) catch |err| {
-        log.debug("proxy connect to peer {f} failed: {t}", .{ peer.address, err });
+        log.debug("proxy connect to peer failed", .{ .peer = peer.address, .reason = err });
         handleConnectResult(self, slot, -1);
         return;
     };
@@ -470,9 +462,7 @@ fn handleConnectResult(self: anytype, slot: u16, res: i32) void {
     // after the slot has been freed and reallocated for a new connection. Ignoring
     // the stale CQE prevents corrupting the new connection's MSE handshake state.
     if (peer.state != .connecting) {
-        log.debug("slot {d}: ignoring stale connect CQE (state={s})", .{
-            slot, @tagName(peer.state),
-        });
+        log.debug("ignoring stale connect completion", .{ .slot = slot, .state = @tagName(peer.state) });
         return;
     }
 
@@ -632,13 +622,13 @@ fn handleSendResult(self: anytype, slot: u16, send_id: u32, send_res: i32) void 
         // Guard: if the peer is reconnecting (connecting state), this is a stale
         // send CQE from the previous connection's fd. Ignore it.
         if (peer.state == .connecting) {
-            log.debug("slot {d}: ignoring stale send error during reconnect", .{slot});
+            log.debug("ignoring stale send error during reconnect", .{ .slot = slot });
             return;
         }
         // MSE fallback: if send failed during MSE handshake and mode is "preferred",
         // try reconnecting without MSE
         if (peer.state == .mse_handshake_send and self.encryption_mode == .preferred and !peer.mse_fallback) {
-            log.debug("slot {d}: MSE send failed (res={}), attempting plaintext fallback", .{ slot, send_res });
+            log.debug("MSE send failed, attempting plaintext fallback", .{ .slot = slot, .result = send_res });
             attemptMseFallback(self, slot);
             return;
         }
@@ -753,14 +743,14 @@ fn handleRecvResult(self: anytype, slot: u16, recv_res: i32) void {
         // Guard: if the peer is reconnecting (connecting state), this is a stale
         // recv CQE from the previous connection's fd. Ignore it.
         if (peer.state == .connecting) {
-            log.debug("slot {d}: ignoring stale recv error during reconnect", .{slot});
+            log.debug("ignoring stale receive error during reconnect", .{ .slot = slot });
             return;
         }
         // MSE fallback: if MSE handshake recv failed and mode is "preferred",
         // reconnect without MSE
         if (peer.state == .mse_handshake_recv or peer.state == .mse_resp_recv) {
             if (self.encryption_mode == .preferred and !peer.mse_fallback) {
-                log.debug("slot {d}: MSE recv failed (state={s} res={}), attempting plaintext fallback", .{ slot, @tagName(peer.state), recv_res });
+                log.debug("MSE receive failed, attempting plaintext fallback", .{ .slot = slot, .state = @tagName(peer.state), .result = recv_res });
                 attemptMseFallback(self, slot);
                 return;
             }
@@ -823,9 +813,9 @@ fn executeMseAction(self: anytype, slot: u16, action: mse.MseAction, is_initiato
                     peer.crypto = mi.result();
                     self.allocator.destroy(mi);
                     peer.mse_initiator = null;
-                    log.info("slot {d}: MSE handshake complete (initiator, method={s})", .{
-                        slot,
-                        if (peer.crypto.crypto_method == mse.crypto_rc4) "RC4" else "plaintext",
+                    log.info("initiator MSE handshake complete", .{
+                        .slot = slot,
+                        .method = if (peer.crypto.crypto_method == mse.crypto_rc4) "RC4" else "plaintext",
                     });
                     // Proceed to BT handshake
                     peer_steps.sendOutboundHandshake(self, slot);
@@ -848,9 +838,9 @@ fn executeMseAction(self: anytype, slot: u16, action: mse.MseAction, is_initiato
                     peer.handshake_offset = payload.len;
                     self.allocator.destroy(mr);
                     peer.mse_responder = null;
-                    log.info("slot {d}: MSE handshake complete (responder, method={s})", .{
-                        slot,
-                        if (peer.crypto.crypto_method == mse.crypto_rc4) "RC4" else "plaintext",
+                    log.info("responder MSE handshake complete", .{
+                        .slot = slot,
+                        .method = if (peer.crypto.crypto_method == mse.crypto_rc4) "RC4" else "plaintext",
                     });
                     // Now receive the BT handshake (which follows MSE)
                     peer.state = .inbound_handshake_recv;
@@ -861,9 +851,7 @@ fn executeMseAction(self: anytype, slot: u16, action: mse.MseAction, is_initiato
             }
         },
         .failed => |err| {
-            log.debug("slot {d}: MSE handshake failed: {s}", .{
-                slot, @tagName(err),
-            });
+            log.debug("MSE handshake failed", .{ .slot = slot, .reason = @tagName(err) });
             handleMseFailure(self, slot, is_initiator);
         },
     }
@@ -908,7 +896,7 @@ fn handleMseFailure(self: anytype, slot: u16, is_initiator: bool) void {
 /// Attempt to reconnect to a peer without MSE (plaintext fallback).
 fn attemptMseFallback(self: anytype, slot: u16) void {
     const peer = &self.peers[slot];
-    log.info("slot {d}: MSE failed, attempting plaintext fallback", .{slot});
+    log.info("MSE failed, attempting plaintext fallback", .{ .slot = slot });
 
     // Mark that this peer rejected MSE so we don't retry
     // We need to remember this across the reconnect

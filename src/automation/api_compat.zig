@@ -7,6 +7,7 @@
 //! only a tracker inside the script, and DHT, PEX and LSD are off.
 
 const std = @import("std");
+const printReport = @import("logging").report;
 const Shell = @import("shell.zig");
 
 const Difference = enum {
@@ -139,7 +140,7 @@ pub fn run(shell: *Shell, args: []const []const u8) !void {
         if (std.mem.eql(u8, arg, "--keep")) {
             keep = true;
         } else {
-            std.debug.print("unknown api-compat option: {s}\n", .{arg});
+            printReport("unknown api-compat option: {s}\n", .{arg});
             return error.InvalidArgument;
         }
     }
@@ -150,7 +151,7 @@ pub fn run(shell: *Shell, args: []const []const u8) !void {
         return skip("the Python library qbittorrent-api was not found");
 
     const work_dir = try shell.createTempDir("varuna-api-compat");
-    std.debug.print("comparing with {s}, using qbittorrent-api {s}, in {s}\n", .{ version, library, work_dir });
+    printReport("comparing with {s}, using qbittorrent-api {s}, in {s}\n", .{ version, library, work_dir });
 
     var varuna = try startVaruna(shell, work_dir);
     defer varuna.process.stop();
@@ -175,16 +176,16 @@ pub fn run(shell: *Shell, args: []const []const u8) !void {
     );
     comparison.printAccepted();
     if (comparison.failures > 0) {
-        std.debug.print("{d} differences from qBittorrent; records are in {s}\n", .{ comparison.failures, work_dir });
+        printReport("{d} differences from qBittorrent; records are in {s}\n", .{ comparison.failures, work_dir });
         varuna.process.printLogs();
         return error.ApiDiffers;
     }
     if (keep) shell.temp_dirs.clearRetainingCapacity();
-    std.debug.print("api compatibility check passed: {d} values are equal\n", .{comparison.equal});
+    printReport("api compatibility check passed: {d} values are equal\n", .{comparison.equal});
 }
 
 fn skip(reason: []const u8) void {
-    std.debug.print(
+    printReport(
         "SKIPPED the api compatibility check: {s}. Run it in `nix develop .#performance-tools`.\n",
         .{reason},
     );
@@ -381,7 +382,7 @@ const Comparison = struct {
             }
         }
         self.failures += 1;
-        std.debug.print("DIFFERS {s}\n  varuna:      {s}\n  qBittorrent: {s}\n", .{
+        printReport("DIFFERS {s}\n  varuna:      {s}\n  qBittorrent: {s}\n", .{
             path,
             if (varuna) |value| try self.excerpt(value) else "(missing)",
             try self.excerpt(qbittorrent),
@@ -395,7 +396,7 @@ const Comparison = struct {
 
     fn printAccepted(self: *const Comparison) void {
         for (&accepted, &self.accepted_counts) |entry, count| {
-            if (count > 0) std.debug.print("accepted {d} times: {s}\n", .{ count, entry.why });
+            if (count > 0) printReport("accepted {d} times: {s}\n", .{ count, entry.why });
         }
     }
 };

@@ -1,5 +1,6 @@
 //! What the client does with keys and answers. Screens are in snapshot_test.zig.
 const std = @import("std");
+const printReport = @import("logging").report;
 const api = @import("api.zig");
 const fixture = @import("fixture.zig");
 const model = @import("model.zig");
@@ -68,7 +69,7 @@ fn expectText(s: *Session, text: []const u8) !void {
     if (try g.contains(s.arena.allocator(), text)) return;
     var out: std.Io.Writer.Allocating = .init(s.arena.allocator());
     try g.writeText(s.arena.allocator(), &out.writer);
-    std.debug.print("not on the screen: {s}\n{s}", .{ text, out.written() });
+    printReport("not on the screen: {s}\n{s}", .{ text, out.written() });
     return error.TextNotFound;
 }
 
@@ -97,6 +98,72 @@ test "recheck, reannounce, category, tags and limits" {
     try expectActions("b ctrl-u \"100\" tab ctrl-u \"5\" enter", "torrents/setDownloadLimit hashes=" ++ first ++ "&limit=102400\n" ++
         "torrents/setUploadLimit hashes=" ++ first ++ "&limit=5120\n");
     try expectActions("B ctrl-u tab ctrl-u \"1\" enter", "transfer/setDownloadLimit limit=0\ntransfer/setUploadLimit limit=1024\n");
+}
+
+test "queue moves send every marked hash in the order that preserves their positions" {
+    try expectActions("m m Q u Q d Q t Q b", "torrents/increasePrio hashes=" ++ first ++ "%7C" ++ second ++ "\n" ++
+        "torrents/decreasePrio hashes=" ++ second ++ "%7C" ++ first ++ "\n" ++
+        "torrents/topPrio hashes=" ++ second ++ "%7C" ++ first ++ "\n" ++
+        "torrents/bottomPrio hashes=" ++ first ++ "%7C" ++ second ++ "\n");
+}
+
+test "marked queue moves keep a selected block pinned at the edge" {
+    var s = try start(.{});
+    defer s.deinit();
+    try s.run("m m Q");
+    const first_torrent = s.state.store.get(first.*).?;
+    first_torrent.priority = 1;
+    s.state.store.get(second.*).?.priority = 2;
+    try s.run("u");
+    try testing.expectEqualStrings("", s.daemon.log.items);
+    try expectText(&s, "No selected torrent can move in that direction.");
+}
+
+test "queue order is available while queueing is enabled" {
+    var s = try start(.{ .daemon = .{ .queueing = false } });
+    defer s.deinit();
+    try s.run("Q t");
+    try expectText(&s, "Enable queueing in server preferences");
+    try testing.expectEqualStrings("", s.daemon.log.items);
+    try s.run("f");
+    try testing.expectEqualStrings("torrents/setForceStart hashes=" ++ first ++ "&value=true\n", s.daemon.log.items);
+}
+
+test "force start and super-seeding use explicit enables and disables" {
+    try expectActions("Q f Q n Q s j Q s", "torrents/setForceStart hashes=" ++ first ++ "&value=true\n" ++
+        "torrents/setForceStart hashes=" ++ first ++ "&value=false\n" ++
+        "torrents/setSuperSeeding hashes=" ++ first ++ "&value=true\n" ++
+        "torrents/setSuperSeeding hashes=" ++ second ++ "&value=false\n");
+}
+
+test "share limits prefill current values and accept global and unlimited sentinels" {
+    var s = try start(.{});
+    defer s.deinit();
+    try s.run("Q l");
+    try expectText(&s, "2.5");
+    try expectText(&s, "90");
+    try s.run("ctrl-u \"-2\" tab ctrl-u \"-1\" enter");
+    try testing.expectEqualStrings(
+        "torrents/setShareLimits hashes=" ++ first ++ "&ratioLimit=-2&seedingTimeLimit=-1\n",
+        s.daemon.log.items,
+    );
+}
+
+test "mixed share limits require explicit values and reject invalid limits" {
+    var s = try start(.{});
+    defer s.deinit();
+    try s.run("m m Q l enter");
+    try expectText(&s, "Ratio must be");
+    try s.run("\"nan\" enter");
+    try expectText(&s, "Ratio must be");
+    try s.run("ctrl-u \"3.75\" tab \"-3\" enter");
+    try expectText(&s, "Seeding time must be");
+    try testing.expectEqualStrings("", s.daemon.log.items);
+    try s.run("ctrl-u \"60\" enter");
+    try testing.expectEqualStrings(
+        "torrents/setShareLimits hashes=" ++ first ++ "%7C" ++ second ++ "&ratioLimit=3.75&seedingTimeLimit=60\n",
+        s.daemon.log.items,
+    );
 }
 
 test "rename targets the selected torrent even when another is marked" {
@@ -368,7 +435,7 @@ test "no screen contains control characters" {
                     while (it.nextCodepoint()) |cp| {
                         const control = cp < 0x20 or (cp >= 0x7f and cp < 0xa0) or (cp >= 0x202a and cp <= 0x202e) or (cp >= 0x2066 and cp <= 0x2069);
                         if (control) {
-                            std.debug.print("U+{x:0>4} at {d}x{d} after \"{s}\"\n", .{ cp, cols, rows, script });
+                            printReport("U+{x:0>4} at {d}x{d} after \"{s}\"\n", .{ cp, cols, rows, script });
                             return error.ControlCharacter;
                         }
                     }
@@ -392,7 +459,7 @@ test "ten thousand torrents" {
     const each = @divTrunc(begin.untilNow(io, .awake).toMilliseconds(), 20);
     // Generous, for debug builds on a busy machine. This finds quadratic code.
     if (each > 500) {
-        std.debug.print("one refresh and frame took {d} ms\n", .{each});
+        printReport("one refresh and frame took {d} ms\n", .{each});
         return error.TooSlow;
     }
 }

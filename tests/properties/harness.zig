@@ -5,6 +5,7 @@
 //! it fails do they run again here, and if it crashed each case gets a child.
 
 const std = @import("std");
+const printReport = @import("logging").report;
 const hegel = @import("hegel");
 const options = @import("property_options");
 const TestCase = hegel.TestCase;
@@ -43,14 +44,14 @@ fn checkCases(src: std.builtin.SourceLocation, cases: u64, comptime property: an
     isolate = first != .failed;
     defer isolate = false;
     const again = hegel.check(settings, property);
-    std.debug.print("Repeat with: zig build test-properties \"-Dtest-filter={s}\" --seed=0x{x}", .{
+    printReport("Repeat with: zig build test-properties \"-Dtest-filter={s}\" --seed=0x{x}", .{
         if (std.mem.startsWith(u8, src.fn_name, "test.")) src.fn_name["test.".len..] else src.fn_name,
         std.testing.random_seed,
     });
-    if (options.cases_given) std.debug.print(" -Dproperty-cases={d}", .{options.cases});
-    std.debug.print("\n", .{});
+    if (options.cases_given) printReport(" -Dproperty-cases={d}", .{options.cases});
+    printReport("\n", .{});
     try again;
-    std.debug.print("All cases together {t}, but each alone passed.\n", .{first});
+    printReport("All cases together {t}, but each alone passed.\n", .{first});
     return error.FailureNotRepeated;
 }
 

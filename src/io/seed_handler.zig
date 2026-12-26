@@ -1,6 +1,6 @@
 const std = @import("std");
 const posix = @import("posix_compat");
-const log = std.log.scoped(.event_loop);
+const log = @import("logging").scoped(.seed_handler);
 const storage = @import("../storage/root.zig");
 const EventLoop = @import("event_loop.zig").EventLoop;
 const buffer_pools = @import("buffer_pools.zig");
@@ -182,17 +182,7 @@ fn submitUtpPieceBatch(self: anytype, slot: u16, batch: anytype) bool {
         const start: usize = @intCast(resp.block_offset);
         const block_data = resp.piece_buffer.buf[start .. start + block_len];
 
-        // Build PIECE message payload: index(4) + begin(4) + block data
-        const payload_len = 8 + block_len;
-        const send_buf = self.message_buffers.acquire(self.allocator, payload_len) catch return false;
-        defer self.message_buffers.release(self.allocator, send_buf);
-
-        std.mem.writeInt(u32, send_buf[0..4], resp.piece_index, .big);
-        std.mem.writeInt(u32, send_buf[4..8], resp.block_offset, .big);
-        @memcpy(send_buf[8..][0..block_len], block_data);
-
-        // Message ID 7 = piece
-        utp_handler.utpSendMessage(self, slot, 7, send_buf) catch return false;
+        utp_handler.utpSendPiece(self, slot, resp.piece_index, resp.block_offset, block_data) catch return false;
     }
     return true;
 }
@@ -294,7 +284,7 @@ fn serveBlock(self: anytype, slot: u16, request: BlockRequest) void {
         if (cached.torrent_id == peer.torrent_id and cached.piece_index == piece_index) {
             const cached_piece = self.cached_piece_buffer.?;
             queuePieceBlockResponse(self, slot, piece_index, block_offset, block_length, cached_piece) catch |err| {
-                log.warn("queue cached piece response: {s}", .{@errorName(err)});
+                log.warn("queue cached piece response", .{ .reason = err });
             };
             return;
         }
@@ -328,8 +318,11 @@ fn serveBlock(self: anytype, slot: u16, request: BlockRequest) void {
     // waiting for a PIECE that never arrives, the original freePieces bug).
     var span_scratch: [8]LayoutSpan = undefined;
     const plan = storage.verify.planPieceSpansWithScratch(self.allocator, sess, piece_index, span_scratch[0..]) catch |err| {
-        log.warn("seed: planPieceSpans piece={d} torrent={d} slot={d} err={s}; dropping peer", .{
-            piece_index, peer.torrent_id, slot, @errorName(err),
+        log.warn("cannot plan piece spans, dropping peer", .{
+            .piece = piece_index,
+            .torrent_id = peer.torrent_id,
+            .slot = slot,
+            .reason = err,
         });
         self.removePeer(slot);
         return;
@@ -340,9 +333,7 @@ fn serveBlock(self: anytype, slot: u16, request: BlockRequest) void {
         // Buffer pool exhausted / OOM: log so this isn't invisible during
         // a seed-side stall investigation. Still recoverable (peer will
         // re-REQUEST); don't drop the connection for a transient pool miss.
-        log.warn("seed: createPieceBuffer piece={d} size={d} err={s}", .{
-            piece_index, served_size, @errorName(err),
-        });
+        log.warn("cannot create piece buffer", .{ .piece = piece_index, .bytes = served_size, .reason = err });
         return;
     };
     Layout.zeroPadding(plan.spans, piece_buffer.buf[0..served_size]);
@@ -361,7 +352,7 @@ fn serveBlock(self: anytype, slot: u16, request: BlockRequest) void {
         .spans_remaining = 1,
         .slot_generation = self.slot_generations[slot],
     }) catch |err| {
-        log.warn("seed: pending_reads.append err={s}; releasing buffer", .{@errorName(err)});
+        log.warn("cannot queue pending read, releasing buffer", .{ .reason = err });
         self.releasePieceBuffer(piece_buffer);
         return;
     };
@@ -376,7 +367,7 @@ fn serveBlock(self: anytype, slot: u16, request: BlockRequest) void {
             break;
         }
         const op = self.allocator.create(DiskOp) catch |err| {
-            log.warn("seed read op alloc for piece {d}: {s}", .{ piece_index, @errorName(err) });
+            log.warn("cannot allocate seed read", .{ .piece = piece_index, .reason = err });
             ok = false;
             break;
         };

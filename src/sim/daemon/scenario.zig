@@ -6,6 +6,7 @@
 //! `docs/whole-daemon-simulation.md`, with the name that a failure prints.
 
 const std = @import("std");
+const printReport = @import("logging").report;
 const varuna = @import("varuna");
 const net = @import("net_compat");
 const World = @import("world.zig");
@@ -1606,19 +1607,19 @@ pub const Run = struct {
     fn describePeers(d: *Daemon) void {
         const el = d.program.?.event_loop;
         for (el.peers, 0..) |*p, i| if (p.state != .free) {
-            std.debug.print("  slot {d}: torrent {d}, {f}, {s}, {s}choking us, we are {s}interested, piece {?d}, {d} requests open, {d}/{d} blocks, next piece {?d}, last block {d} s ago\n", .{
+            printReport("  slot {d}: torrent {d}, {f}, {s}, {s}choking us, we are {s}interested, piece {?d}, {d} requests open, {d}/{d} blocks, next piece {?d}, last block {d} s ago\n", .{
                 i,                                   p.torrent_id,                                                  p.address,           @tagName(p.state), if (p.peer_choking) "" else "not ",
                 if (p.am_interested) "" else "not ", p.current_piece,                                               p.inflight_requests, p.blocks_received, p.blocks_expected,
                 p.next_piece,                        @as(i64, @intCast(el.clock.now())) - p.last_piece_received_at,
             });
         };
         for (el.torrents.items, 0..) |maybe, i| if (maybe) |tc| if (tc.piece_tracker) |pt| {
-            std.debug.print("  torrent {d}: pieces", .{i});
+            printReport("  torrent {d}: pieces", .{i});
             for (0..pt.piece_count) |k| {
                 const piece: u32 = @intCast(k);
-                std.debug.print("{s}", .{if (pt.isPieceComplete(piece)) " have" else if (pt.in_progress.has(piece)) " BUSY" else " none"});
+                printReport("{s}", .{if (pt.isPieceComplete(piece)) " have" else if (pt.in_progress.has(piece)) " BUSY" else " none"});
             }
-            std.debug.print("\n", .{});
+            printReport("\n", .{});
         };
     }
 
@@ -1713,8 +1714,8 @@ pub const Run = struct {
             for (t.files) |f| {
                 const path = std.fmt.allocPrint(gpa, "{s}/{s}", .{ e.path, f.path }) catch @panic("OOM");
                 const got = d.disk.contents(path) orelse {
-                    std.debug.print("it should have {d} bytes; the files are:\n", .{f.length});
-                    for (d.disk.files.keys(), d.disk.files.values()) |name, inode| std.debug.print("  {s} ({d} bytes)\n", .{ name, inode.data.items.len });
+                    printReport("it should have {d} bytes; the files are:\n", .{f.length});
+                    for (d.disk.files.keys(), d.disk.files.values()) |name, inode| printReport("  {s} ({d} bytes)\n", .{ name, inode.data.items.len });
                     w.fail("file-missing", "{s}: torrent {d} is complete, but {s} does not exist", .{ d.host.name, t.index, path });
                 };
                 if (!std.mem.eql(u8, got, t.data[f.offset..][0..f.length]))
@@ -1798,19 +1799,19 @@ pub const Run = struct {
 
 fn report() void {
     const self = run_state;
-    std.debug.print("\n{d} daemons, {d} trackers, {d} seeds, {d} torrents{s}\n", .{
+    printReport("\n{d} daemons, {d} trackers, {d} seeds, {d} torrents{s}\n", .{
         self.daemons.len, self.trackers.len, self.seeds.len, self.torrents.len, if (self.quiet) ", no faults" else "",
     });
-    for (self.daemons) |d| std.debug.print("{s}: encryption {s}, PEX {}, listens {}, queueing {}, transport {}\n", .{ d.host.name, @tagName(d.settings.encryption), d.settings.pex, d.settings.listen_for_peers, d.settings.queueing, d.settings.transport.toBitfield() });
+    for (self.daemons) |d| printReport("{s}: encryption {s}, PEX {}, listens {}, queueing {}, transport {}\n", .{ d.host.name, @tagName(d.settings.encryption), d.settings.pex, d.settings.listen_for_peers, d.settings.queueing, d.settings.transport.toBitfield() });
     for (self.liars, 0..) |s, i| {
-        std.debug.print("{s}: {s}", .{ s.host.name, @tagName(s.lie) });
-        if (s.wrong_metadata) std.debug.print(", wrong metadata", .{});
-        if (s.lie == .wrong_data) std.debug.print(" in {d}% of the blocks", .{s.wrong});
-        for (self.wrong_blocks) |list| std.debug.print(", {d} wrong", .{list[i]});
-        std.debug.print("\n", .{});
+        printReport("{s}: {s}", .{ s.host.name, @tagName(s.lie) });
+        if (s.wrong_metadata) printReport(", wrong metadata", .{});
+        if (s.lie == .wrong_data) printReport(" in {d}% of the blocks", .{s.wrong});
+        for (self.wrong_blocks) |list| printReport(", {d} wrong", .{list[i]});
+        printReport("\n", .{});
     }
-    if (self.stranger != null) std.debug.print("a peer that no tracker knows{s}\n", .{if (self.dht != null) ", and a DHT" else ""});
-    for (self.torrents) |t| std.debug.print("torrent {d} is {s} {x} {s}{s}\n", .{ t.index, @tagName(t.version), t.hash[0..4], t.name, if (t.private) ", private" else "" });
-    std.debug.print("the operator did:\n", .{});
-    for (self.operations.items) |line| std.debug.print("{s}\n", .{line});
+    if (self.stranger != null) printReport("a peer that no tracker knows{s}\n", .{if (self.dht != null) ", and a DHT" else ""});
+    for (self.torrents) |t| printReport("torrent {d} is {s} {x} {s}{s}\n", .{ t.index, @tagName(t.version), t.hash[0..4], t.name, if (t.private) ", private" else "" });
+    printReport("the operator did:\n", .{});
+    for (self.operations.items) |line| printReport("{s}\n", .{line});
 }

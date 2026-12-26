@@ -21,6 +21,9 @@ const T = struct {
     tags: []const u8 = "",
     tracker: []const u8 = "https://torrent.ubuntu.com/announce",
     dl_limit: i64 = 0,
+    super_seeding: bool = false,
+    ratio_limit: f64 = -2,
+    seeding_time_limit: i64 = -2,
 };
 
 const mib = 1 << 20;
@@ -29,10 +32,10 @@ const gib = 1 << 30;
 const torrents = [_]T{
     .{ .name = "ubuntu-26.10-desktop-amd64.iso", .state = "downloading", .size = 6 * gib, .progress = 0.423, .down = 12 * mib + 300000, .up = 400 * 1024, .seeds = 81, .peers = 12, .eta = 312, .ratio = 0.05, .category = "linux", .tags = "iso, lts" },
     .{ .name = "debian-13.2.0-amd64-netinst.iso", .state = "uploading", .size = 780 * mib, .up = 2 * mib, .seeds = 402, .peers = 7, .ratio = 3.41, .category = "linux", .tags = "iso", .tracker = "http://bttracker.debian.org:6969/announce" },
-    .{ .name = "archlinux-2026.12.01-x86_64.iso", .state = "stalledUP", .size = 1200 * mib, .seeds = 230, .ratio = 12.8, .category = "linux", .tags = "iso" },
+    .{ .name = "archlinux-2026.12.01-x86_64.iso", .state = "stalledUP", .size = 1200 * mib, .seeds = 230, .ratio = 12.8, .category = "linux", .tags = "iso", .ratio_limit = 2.5, .seeding_time_limit = 90 },
     .{ .name = "fedora-workstation-43-x86_64", .state = "pausedDL", .size = 2300 * mib, .progress = 0.12, .seeds = 40, .peers = 3, .category = "linux" },
     .{ .name = "日本語のとても長い名前のファイル第一巻から第十二巻まで完全収録版.mkv", .state = "stalledDL", .size = 4 * gib + 300 * mib, .progress = 0.07, .seeds = 1, .eta = 8640000, .category = "video", .tracker = "udp://tracker.example.jp:1337/announce" },
-    .{ .name = "Big Buck Bunny (2008) [1080p] 🐰 Director's cut", .state = "uploading", .size = 928 * mib, .up = 31 * 1024, .seeds = 65, .peers = 4, .ratio = 1.02, .category = "video", .tags = "cc" },
+    .{ .name = "Big Buck Bunny (2008) [1080p] 🐰 Director's cut", .state = "uploading", .size = 928 * mib, .up = 31 * 1024, .seeds = 65, .peers = 4, .ratio = 1.02, .category = "video", .tags = "cc", .super_seeding = true },
     // A stranger chose this name.
     .{ .name = "evil\x1b[2J\x1b]0;owned\x07\u{9b}31m name \u{202e}gpj.exe", .state = "metaDL", .size = 0, .progress = 0, .tracker = "http://bad.example\x1b[31m/announce" },
     .{ .name = "librivox-war-and-peace-complete-audiobook-64kbps-mp3-all-chapters-with-cover-and-notes", .state = "pausedUP", .size = 1700 * mib, .ratio = 0.98, .seeds = 12, .category = "audio", .tags = "books" },
@@ -90,6 +93,7 @@ pub const Daemon = struct {
     /// More torrents than the fixed ones, for tests with long lists.
     extra: usize = 0,
     empty: bool = false,
+    queueing: bool = true,
     /// The reason that the failed torrent gives. Null leaves the field out, as
     /// qBittorrent does.
     failure: ?[]const u8 = null,
@@ -224,7 +228,11 @@ pub const Daemon = struct {
                 .num_leechs = t.peers,
                 .eta = t.eta,
                 .ratio = t.ratio,
-                .priority = @as(i64, @intCast(i)),
+                .priority = @as(i64, if (self.queueing) @intCast(i + 1) else 0),
+                .force_start = false,
+                .super_seeding = t.super_seeding,
+                .ratio_limit = t.ratio_limit,
+                .seeding_time_limit = t.seeding_time_limit,
                 .added_on = 1796000000 + @as(i64, @intCast(i)) * 3600,
                 .amount_left = @as(i64, @trunc(@as(f64, @floatFromInt(t.size)) * (1 - t.progress))),
                 .downloaded = @as(i64, @trunc(@as(f64, @floatFromInt(t.size)) * t.progress)),
@@ -250,6 +258,7 @@ pub const Daemon = struct {
             .up_rate_limit = 0,
             .dht_nodes = 384,
             .free_space_on_disk = 812 * gib,
+            .queueing = self.queueing,
         });
         try j.endObject();
     }

@@ -68,6 +68,7 @@
 //! bugs the algorithm layer can't see.
 
 const std = @import("std");
+const printReport = @import("logging").report;
 const testing = std.testing;
 const varuna = @import("varuna");
 const Bitfield = varuna.bitfield.Bitfield;
@@ -273,7 +274,7 @@ test "32 seeds: cross-product of pre-recheck + recheck preserves A1+A2 safety in
 
     for (seeds) |seed| {
         const outcome = runOneSeed(seed) catch |err| {
-            std.debug.print(
+            printReport(
                 "\n  RECHECK BUGGIFY SEED 0x{x} FAILED: {any}\n",
                 .{ seed, err },
             );
@@ -288,7 +289,7 @@ test "32 seeds: cross-product of pre-recheck + recheck preserves A1+A2 safety in
         total_preserved += outcome.in_progress_preserved;
     }
 
-    std.debug.print(
+    printReport(
         "\n  RECHECK BUGGIFY summary: {d} seeds, piece_count [{d}, {d}], A2 preserved in {d}/{d}, A2 race-dropped in {d}/{d}, A1 pruned in {d}/{d}; total {d} preserved blocks, {d} stale rows pruned\n",
         .{
             seeds.len,
@@ -472,7 +473,7 @@ test "BUGGIFY: replaceCompletePieces commit failures don't corrupt PieceTracker 
 
     // We expect *some* commit failures across 8 seeds at 50% rate;
     // pin at >= 1 to detect a knob that's secretly silent.
-    std.debug.print(
+    printReport(
         "\n  RECHECK BUGGIFY (commit fail) summary: {d}/{d} seeds saw a commit failure (knob fired)\n",
         .{ commit_failures_seen, seeds.len },
     );

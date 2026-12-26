@@ -5,6 +5,10 @@ Update it whenever a milestone lands, the near-term backlog changes, or a new op
 
 ## Done
 
+### Structured logging on 2026-12-26
+
+- [Daemon logging](docs/logging.md) supports logfmt and JSON, a minimum level, stderr and an append file. Each destination has a bounded queue. Overflows, truncated records and output failures have explicit signals. The authenticated main log reports loss of all outputs. See [tests and follow-up](progress-reports/2026-12-26-structured-logging.md).
+
 ### Storage and WebAPI changes on 2026-12-25
 
 - [WebAPI polling](progress-reports/2026-12-25-webapi-polling.md) combines small sync writes, requests TCP_NODELAY, reads transfer counters directly, caches availability, computes selected bytes from piece counts and skips unnecessary list work. [Incremental sync](progress-reports/2026-12-25-incremental-sync.md) reuses tracker membership and skips full stats for unchanged idle torrents. Each poll still visits the sessions to sample revisions and sum transfer counters.
@@ -147,7 +151,7 @@ Update it whenever a milestone lands, the near-term backlog changes, or a new op
 - **Multipart form-data**: zero-copy parser for Flood/WebUI torrent uploads.
 - **Tracker editing**: add, remove, and edit tracker URLs per-torrent via API and CLI. User overrides persisted to SQLite `tracker_overrides` table, loaded on startup. Overrides applied on top of metainfo announce-list. Re-announce triggered on add/edit. qBittorrent-compatible endpoints: `addTrackers`, `removeTrackers`, `editTracker`.
 - **varuna-ctl**: list, add (--save-path), pause, resume, delete (--delete-files), move, conn-diag, add-tracker, remove-tracker, edit-tracker, version, stats, speed limits (set/get), --username/--password auth.
-- **varuna-tui**: terminal client on libvaxis. Live list through `sync/maindata` deltas, filters, sorting, search, details (general, files, trackers, peers), add by file, magnet or URL, pause, resume, remove with or without files, recheck, reannounce, file priority, limits, categories, tags. It keeps the list while the daemon is away and signs in again after a restart. `zig build tui-screen` shows its screen to an agent; `test-tui` and `test-tui-pty` test it. It shows the daemon's `error_msg` for a failed torrent, and `space` resumes such a torrent. Limits: http only, no mouse, and an answer of the daemon can have at most 256 MiB (10,000 torrents need 17.4 MiB). `zig build measure-tui` measures long lists. Details: `progress-reports/2026-12-23-terminal-client.md`. Press `P` to view effective [server preferences](progress-reports/2026-12-25-tui-server-preferences.md) and apply any preference Varuna accepts through the WebAPI. Press `x` for [torrent actions](progress-reports/2026-12-25-tui-torrent-actions.md) to rename the selected torrent, move its data, save its metainfo locally, or copy its magnet link.
+- **varuna-tui**: terminal client on libvaxis. Live list through `sync/maindata` deltas, filters, sorting, search, details (general, files, trackers, peers), add by file, magnet or URL, pause, resume, remove with or without files, recheck, reannounce, file priority, limits, categories, tags. It keeps the list while the daemon is away and signs in again after a restart. `zig build tui-screen` shows its screen to an agent; `test-tui` and `test-tui-pty` test it. It shows the daemon's `error_msg` for a failed torrent, and `space` resumes such a torrent. Limits: http only, no mouse, and an answer of the daemon can have at most 256 MiB (10,000 torrents need 17.4 MiB). `zig build measure-tui` measures long lists. Details: `progress-reports/2026-12-23-terminal-client.md`. Press `P` to view effective [server preferences](progress-reports/2026-12-25-tui-server-preferences.md) and apply any preference Varuna accepts through the WebAPI. Press `x` for [torrent actions](progress-reports/2026-12-25-tui-torrent-actions.md) to rename the selected torrent, move its data, save its metainfo locally, or copy its magnet link. Press `Q` for [queue and seeding controls](progress-reports/2026-12-25-tui-queue-seeding.md).
 
 ### Daemon Features
 - Graceful SIGINT/SIGTERM shutdown with in-flight transfer draining: on signal, stops new work, drains pending disk writes/hashes/downloads, sends tracker stopped announces and waits at most 3 s for the answers (a paused, failed or removed torrent also says `stopped`, and a later `started` for the same swarm waits for it), flushes resume DB, configurable timeout (default 10s), double-signal escape hatch for forced exit.
@@ -304,12 +308,9 @@ See `progress-reports/2026-04-25-stage2-event-loop-migration.md` for the Stage 2
 
 ### Memory and locality
 
-- The [December 26 evaluation](perf/memory-locality.md) measured the cost of
-  the initial uTP packet pool, duplicate v1 metainfo and the scan of all peer
-  slots on piece completion. Test smaller initial pools under sustained load,
-  give loaded v1 sessions one immutable source and bound live transfer bytes.
-  The [experiments](progress-reports/2026-12-26-memory-locality.md) used
-  isolated prototypes. See [implementation results](progress-reports/2026-12-26-locality-implementation.md) for the changes that landed.
+- The [evaluation](perf/memory-locality.md) led to [measured changes](progress-reports/2026-12-26-locality-implementation.md) to packet slabs, metainfo ownership, WebAPI spills, piece tracking, file lookup, peer timers and send queues. The default uTP payload allocation starts at 8 MiB and can grow to 256 MiB. Upload and download admission use separate soft budgets.
+- [Libc call measurements](perf/libc-allocations.md) favor keeping the current backing allocator. Next measure bounded completion pools and shared storage for per-piece metadata. Stress the byte budgets with slow readers, slow writes and sustained packet loss.
+- Repeat the [flagged CPU and throughput comparisons](progress-reports/2026-12-26-locality-implementation.md#runs-to-repeat-on-a-quiet-host) when the build host is quiet. Several results changed direction under load.
 
 ### Protocol
 - ~~**uTP outbound connections**~~: (DONE) outbound uTP connections, retransmission buffer, RTO retransmission.

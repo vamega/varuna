@@ -3,6 +3,7 @@
 //! responsiveness during setup and stops before the timed polling cases.
 
 const std = @import("std");
+const printReport = @import("logging").report;
 const Shell = @import("shell.zig");
 const Node = @import("Node.zig");
 const Fixture = @import("fixture.zig");
@@ -75,7 +76,7 @@ pub fn run(shell: *Shell, args: []const []const u8) !void {
             i += 1;
             options.wait_seconds = try std.fmt.parseInt(u32, args[i], 10);
         } else {
-            std.debug.print("unknown argument: {s}\n{s}", .{ args[i], usage_text });
+            printReport("unknown argument: {s}\n{s}", .{ args[i], usage_text });
             return error.InvalidArgument;
         }
     }
@@ -87,7 +88,7 @@ pub fn run(shell: *Shell, args: []const []const u8) !void {
     if (options.existing and (options.stopped or options.queueing or dataSize(options) > 1 << 30)) return error.InvalidArgument;
 
     const dir = try shell.createTempDir("varuna-large-install");
-    errdefer std.debug.print("logs: {s}\n", .{dir});
+    errdefer printReport("logs: {s}\n", .{dir});
     try measure(shell, dir, options);
     try shell.checkFaults();
     shell.removeTree(dir);
@@ -127,7 +128,7 @@ fn measure(shell: *Shell, dir: []const u8, options: Options) !void {
         added += count;
     }
     phase.end("add", 0);
-    std.debug.print("  slowest request: {d:.1} ms\n", .{slowest_add * 1000});
+    printReport("  slowest request: {d:.1} ms\n", .{slowest_add * 1000});
 
     phase = .begin(&prober);
     try waitForTorrents(shell.allocator, &client, options, true);
@@ -154,7 +155,7 @@ fn measure(shell: *Shell, dir: []const u8, options: Options) !void {
         "/api/v2/transfer/info",
     }) |path| {
         phase = .begin(&prober);
-        client.send("GET", path, "", "") catch |err| std.debug.print("  {s}: {t}\n", .{ path, err });
+        client.send("GET", path, "", "") catch |err| printReport("  {s}: {t}\n", .{ path, err });
         phase.end(path, client.body.items.len);
     }
 
@@ -163,14 +164,14 @@ fn measure(shell: *Shell, dir: []const u8, options: Options) !void {
     // Long enough for everything that the daemon does from time to time.
     thread.sleep(35 * std.time.ns_per_s);
     phase.end("35 s without a request", 0);
-    std.debug.print("  CPU: {d:.1} % of a core\n", .{(try perf_history.cpuSeconds(shell, &node) - cpu_before) / 35 * 100});
-    std.debug.print("memory: {d:.0} MiB, at most {d:.0} MiB\n", .{ try perf_history.statusMib(shell, &node, "VmRSS:"), try perf_history.statusMib(shell, &node, "VmHWM:") });
+    printReport("  CPU: {d:.1} % of a core\n", .{(try perf_history.cpuSeconds(shell, &node) - cpu_before) / 35 * 100});
+    printReport("memory: {d:.0} MiB, at most {d:.0} MiB\n", .{ try perf_history.statusMib(shell, &node, "VmRSS:"), try perf_history.statusMib(shell, &node, "VmHWM:") });
     try waitForTorrents(shell.allocator, &client, options, false);
     printFdUsage(&node, "after the idle measurement");
 
     const begin = Shell.nowSeconds();
     node.stop();
-    std.debug.print("exit: {d:.2} s\n", .{Shell.nowSeconds() - begin});
+    printReport("exit: {d:.2} s\n", .{Shell.nowSeconds() - begin});
 }
 
 const TorrentState = enum {
@@ -245,17 +246,17 @@ const TorrentCounts = struct {
     }
 
     fn print(counts: TorrentCounts, options: Options) void {
-        std.debug.print("torrents: {d}/{d} listed, {d} ready, {d} failed", .{
+        printReport("torrents: {d}/{d} listed, {d} ready, {d} failed", .{
             counts.total, options.torrents, counts.ready, counts.failures,
         });
         var states = counts.states;
         var state_iterator = states.iterator();
         while (state_iterator.next()) |entry| {
-            if (entry.value.* != 0) std.debug.print(", {s}={d}", .{ @tagName(entry.key), entry.value.* });
+            if (entry.value.* != 0) printReport(", {s}={d}", .{ @tagName(entry.key), entry.value.* });
         }
-        std.debug.print("\n", .{});
+        printReport("\n", .{});
         if (counts.first_failure) |failure| {
-            std.debug.print("  first failure: {s}, {s}: {s}\n", .{ failure.name, @tagName(failure.state), failure.error_msg });
+            printReport("  first failure: {s}, {s}: {s}\n", .{ failure.name, @tagName(failure.state), failure.error_msg });
         }
     }
 };
@@ -302,14 +303,14 @@ fn printFdUsage(node: *const Node, when: []const u8) void {
     if (@import("builtin").os.tag != .linux) return;
     const pid = node.process.?.child.id orelse return;
     const count = fdCount(pid) catch |err| {
-        std.debug.print("file descriptors ({s}): unavailable ({t})\n", .{ when, err });
+        printReport("file descriptors ({s}): unavailable ({t})\n", .{ when, err });
         return;
     };
     var buf: [4096]u8 = undefined;
     if (fdLimits(pid, &buf)) |limits| {
-        std.debug.print("file descriptors ({s}): {d} open, limits {s} soft / {s} hard\n", .{ when, count, limits.soft, limits.hard });
+        printReport("file descriptors ({s}): {d} open, limits {s} soft / {s} hard\n", .{ when, count, limits.soft, limits.hard });
     } else |err| {
-        std.debug.print("file descriptors ({s}): {d} open, limits unavailable ({t})\n", .{ when, count, err });
+        printReport("file descriptors ({s}): {d} open, limits unavailable ({t})\n", .{ when, count, err });
     }
 }
 
@@ -348,7 +349,7 @@ const Phase = struct {
         // The longest pause may still be going on.
         thread.sleep(20 * std.time.ns_per_ms);
         const result = self.prober.reset();
-        std.debug.print("{s}: {d:.3} s, {d:.1} MiB, longest pause {d:.1} ms, average {d:.2} ms, {d} of {d} above {d} ms\n", .{
+        printReport("{s}: {d:.3} s, {d:.1} MiB, longest pause {d:.1} ms, average {d:.2} ms, {d} of {d} above {d} ms\n", .{
             name,        seconds,      @as(f64, @floatFromInt(bytes)) / (1024 * 1024), result.slowest * 1000, result.sum / @as(f64, @floatFromInt(@max(result.count, 1))) * 1000,
             result.long, result.count, long_pause * 1000,
         });
@@ -369,7 +370,7 @@ const Prober = struct {
         while (!self.stop.load(.acquire)) {
             const begin = Shell.nowSeconds();
             self.client.send("GET", "/api/v2/app/version", "", "") catch |err| {
-                if (!self.stop.load(.acquire)) std.debug.print("  the prober got no answer: {t}\n", .{err});
+                if (!self.stop.load(.acquire)) printReport("  the prober got no answer: {t}\n", .{err});
                 thread.sleep(100 * std.time.ns_per_ms);
                 continue;
             };
@@ -455,7 +456,7 @@ pub const Client = struct {
             try self.takeBody(try std.fmt.parseInt(usize, std.mem.sliceTo(headers[start..], '\r'), 10));
         }
         if (!std.mem.startsWith(u8, headers, "HTTP/1.1 200")) {
-            std.debug.print("  {s} {s}\n", .{ headers[0..@min(headers.len, 30)], self.body.items[0..@min(self.body.items.len, 200)] });
+            printReport("  {s} {s}\n", .{ headers[0..@min(headers.len, 30)], self.body.items[0..@min(self.body.items.len, 200)] });
             return error.RequestFailed;
         }
     }

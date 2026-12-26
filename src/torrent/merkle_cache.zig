@@ -7,8 +7,6 @@ const Bitfield = @import("../bitfield.zig").Bitfield;
 const Sha256 = @import("../crypto/root.zig").Sha256;
 const Hasher = @import("../io/hasher.zig").Hasher;
 
-const log = std.log.scoped(.merkle_cache);
-
 /// Per-torrent Merkle tree cache for BEP 52 hash serving.
 ///
 /// Caches per-file Merkle trees built from verified piece hashes. Trees are

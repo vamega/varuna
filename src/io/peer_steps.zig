@@ -8,7 +8,7 @@
 //!   stream (`sentAtOnce`).
 
 const std = @import("std");
-const log = std.log.scoped(.event_loop);
+const log = @import("logging").scoped(.peer_steps);
 const pw = @import("../net/peer_wire.zig");
 const ext = @import("../net/extensions.zig");
 const mse = @import("../crypto/mse.zig");
@@ -53,7 +53,7 @@ pub fn received(self: anytype, slot: u16, n: usize) void {
             },
             .undecided => {},
             .plaintext => if (self.encryption_mode == .forced) {
-                log.debug("slot {d}: rejecting plaintext inbound (encryption=forced)", .{slot});
+                log.debug("rejecting plaintext inbound connection with forced encryption", .{ .slot = slot });
                 self.removePeer(slot);
                 return;
             },
@@ -178,7 +178,7 @@ fn rememberHandshake(peer: *Peer) void {
 pub fn redialForNewKey(self: anytype, slot: u16) bool {
     const peer = &self.peers[slot];
     if (peer.mse_has_new_key or !peer.mse_initiator.?.needsNewKey()) return false;
-    log.debug("slot {d}: dialing again for another MSE key", .{slot});
+    log.debug("redialing for another MSE key", .{ .slot = slot });
     peer.mse_has_new_key = true;
     switch (peer.transport) {
         .tcp => peer_handler.redial(self, slot),

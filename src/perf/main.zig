@@ -54,7 +54,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
             continue;
         }
         scenario = workloads.Scenario.parse(arg) orelse {
-            std.debug.print("unknown scenario: {s}\n", .{arg});
+            @import("logging").scoped(.perf).err("unknown scenario", .{ .scenario = arg });
             try printScenarioList();
             return error.InvalidArgument;
         };

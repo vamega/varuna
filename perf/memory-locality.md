@@ -8,8 +8,9 @@ memory, account for buffers between allocation and the last send or disk
 completion. The SIMD work with the best evidence is updating piece
 availability when peers join.
 
-This is an evaluation. All experimental changes ran in scratch copies.
-The checkout still uses the original algorithms and defaults.
+This evaluation describes the original algorithms and defaults at the
+commit above. See the [subsequent changes and benchmarks](../progress-reports/2026-12-26-locality-implementation.md)
+and [libc allocation census](libc-allocations.md) for the implementation.
 
 | Order | Change to try | What would justify shipping it |
 |---|---|---|

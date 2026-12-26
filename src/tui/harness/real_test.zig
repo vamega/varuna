@@ -4,6 +4,7 @@
 //!
 //! Arguments: varuna-tui varuna varuna-tools [directory for pictures]
 const std = @import("std");
+const printReport = @import("logging").report;
 const tui = @import("tui");
 const Shell = @import("shell");
 const pty = @import("pty.zig");
@@ -31,13 +32,13 @@ pub fn main(init: std.process.Init) !void {
         .dir = try shell.createTempDir("varuna-tui-test"),
     };
     t.run() catch |err| {
-        std.debug.print("FAILED while: {s}\nfiles are in {s}\n", .{ t.doing, t.dir });
+        printReport("FAILED while: {s}\nfiles are in {s}\n", .{ t.doing, t.dir });
         if (t.p) |p| p.deinit();
         for (&t.processes) |*slot| if (slot.*) |*x| x.stop();
         return err;
     };
     shell.removeTree(t.dir);
-    std.debug.print("test-tui-pty: all {d} steps passed\n", .{t.steps});
+    printReport("test-tui-pty: all {d} steps passed\n", .{t.steps});
 }
 
 const Daemon = struct { dir: []const u8, data: []const u8, api: u16, peer: u16 };
@@ -59,7 +60,7 @@ const Test = struct {
     fn step(self: *Test, what: []const u8) void {
         self.doing = what;
         self.steps += 1;
-        std.debug.print("[tui] {s}\n", .{what});
+        printReport("[tui] {s}\n", .{what});
     }
 
     fn run(self: *Test) !void {
@@ -105,6 +106,7 @@ const Test = struct {
         try self.details(torrents[2], daemon, content);
         try self.hostileName(torrents[1]);
         try self.arrived(daemon, content, evil_name);
+        try self.queue_and_seeding();
         try self.sizes();
         try self.remove(torrents[0], daemon);
         try self.slowDaemon();
@@ -384,6 +386,31 @@ const Test = struct {
         }
     }
 
+    fn queue_and_seeding(self: *Test) !void {
+        const p = self.p.?;
+        self.step("reorder a torrent in all four directions");
+        try p.run("/ \"big file\" wait:\"1 of 3\" enter");
+        try p.run("P wait:\"Default save path\" ] ] enter w wait:\"Preferences applied.\" esc");
+        try p.run("Q wait:\"Queue position 1\" b wait:\"Queue order updated.\"");
+        try p.run("Q wait:\"Queue position 3\" t wait:\"Queue order updated.\"");
+        try p.run("Q wait:\"Queue position 1\" d wait:\"Queue order updated.\"");
+        try p.run("Q wait:\"Queue position 2\" u wait:\"Queue order updated.\"");
+        try p.run("Q wait:\"Queue position 1\"");
+
+        self.step("force start and restore normal start");
+        try p.run("f wait:\"Force start requested.\" Q wait:\"Force start on\"");
+        try p.run("n wait:\"Normal start requested.\" Q wait:\"Force start off\"");
+
+        self.step("enable and disable super-seeding");
+        try p.run("s wait:\"Super-seeding enabled.\" Q wait:\"Disable super-seeding\"");
+        try p.run("s wait:\"Super-seeding disabled.\" Q wait:\"Enable super-seeding\"");
+
+        self.step("set both share limits and verify the daemon reports them");
+        try p.run("l ctrl-u \"100.5\" tab ctrl-u \"600\" enter wait:\"Share limits updated.\"");
+        try p.run("Q wait:\"Ratio limit 100.5\" wait:\"Seeding time 600 min\" esc");
+        try p.run("P wait:\"Default save path\" ] ] enter w wait:\"Preferences applied.\" esc esc");
+    }
+
     fn sizes(self: *Test) !void {
         const p = self.p.?;
         self.step("small and large windows");
@@ -453,7 +480,7 @@ const Test = struct {
         const expected: ?linux.SIG = if (signal == .SEGV) .ABRT else signal;
         const right = if (expected) |s| linux.W.IFSIGNALED(status) and linux.W.TERMSIG(status) == s else linux.W.IFEXITED(status) and linux.W.EXITSTATUS(status) == 0;
         if (!right) {
-            std.debug.print("wait status is 0x{x}\n", .{status});
+            printReport("wait status is 0x{x}\n", .{status});
             return error.UnexpectedEnd;
         }
         if (!try p.isRestored()) return error.TerminalNotRestored;

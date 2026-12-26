@@ -3,6 +3,7 @@
 //! this one.
 
 const std = @import("std");
+const printReport = @import("logging").report;
 const builtin = @import("builtin");
 const Shell = @import("shell.zig");
 
@@ -108,7 +109,7 @@ pub fn opentrackerArgv(shell: *Shell, config_path: []const u8) ![]const []const 
         return try shell.arena.allocator().dupe([]const u8, &.{ "env", ld, vendored_bin, "-f", config_path });
     }
 
-    std.debug.print("opentracker not found; install via nix shell nixpkgs#opentracker or apt\n", .{});
+    printReport("opentracker not found; install via nix shell nixpkgs#opentracker or apt\n", .{});
     return error.MissingOpentracker;
 }
 
@@ -147,6 +148,7 @@ pub fn findExecutable(shell: *Shell, name: []const u8) !?[]const u8 {
 }
 
 pub const DaemonConfig = struct {
+    log_level: []const u8 = "info",
     ports: DaemonPorts,
     /// Where torrents without a save path go.
     data_dir: []const u8,
@@ -185,6 +187,8 @@ pub fn writeDaemonConfig(shell: *Shell, daemon_dir: []const u8, config: DaemonCo
         \\api_username = "admin"
         \\api_password = "adminadmin"
         \\{s}{s}
+        \\[logging]
+        \\level = "{s}"
         \\[storage]
         \\data_dir = "{s}"
         \\resume_db = "{s}/resume.db"
@@ -205,6 +209,7 @@ pub fn writeDaemonConfig(shell: *Shell, daemon_dir: []const u8, config: DaemonCo
         config.ports.api,
         try listLine(shell, "api_bind", config.api_bind),
         try listLine(shell, "api_device", config.api_device),
+        config.log_level,
         config.data_dir,
         daemon_dir,
         config.ports.peer,
@@ -422,7 +427,7 @@ pub fn waitForFirstTorrentComplete(shell: *Shell, port: u16, sid: []const u8, ti
         }
         thread.sleep(std.time.ns_per_s);
     }
-    std.debug.print("timed out waiting for seeder to become complete (progress={d:.4})\n", .{progress});
+    printReport("timed out waiting for seeder to become complete (progress={d:.4})\n", .{progress});
     return error.Timeout;
 }
 

@@ -24,7 +24,7 @@ const torrent_session = @import("torrent_session.zig");
 const preferences = @import("preferences.zig");
 const TrackerOverrides = torrent_session.TrackerOverrides;
 
-const log = std.log.scoped(.restore);
+const log = @import("logging").scoped(.restore);
 
 /// Loaded torrents that the main loop has not taken yet. More would only use
 /// memory earlier.
@@ -182,18 +182,22 @@ pub fn TorrentRestorerOf(comptime IO: type) type {
                 } else |err| blk: {
                     deletions_safe = false;
                     const session = self.describeUnloadable(info_hash, err) catch |unknown| {
-                        log.warn("torrent {x} is not restored: {t}. It is still in the resume DB", .{ info_hash, unknown });
+                        log.warn("torrent was not restored, still in resume DB", .{ .info_hash = std.fmt.bytesToHex(info_hash, .lower), .reason = unknown });
                         break :blk .{ .unusable = info_hash };
                     };
-                    log.warn("torrent {x} is not restored: {s}", .{ info_hash, session.error_message.? });
+                    log.warn("torrent was not restored", .{
+                        .info_hash = std.fmt.bytesToHex(info_hash, .lower),
+                        .reason = session.error_message.?,
+                    });
                     break :blk .{ .torrent = .{ .session = session, .run_state = .stopped, .move_target = "" } };
                 };
                 if (!self.put(item)) return;
             }
             for (self.options.deletions) |deletion| {
                 const item: Item = if (deletions_safe) self.prepareDeletion(deletion) else blk: {
-                    log.warn("the files of removed torrent {x} in {s} are not deleted now, because a torrent that may have them too is not restored", .{
-                        deletion.info_hash, deletion.save_path,
+                    log.warn("deferred deletion because a potentially shared torrent was not restored", .{
+                        .info_hash = std.fmt.bytesToHex(deletion.info_hash, .lower),
+                        .path = deletion.save_path,
                     });
                     break :blk .{ .deletion_postponed = deletion.info_hash };
                 };
@@ -245,16 +249,24 @@ pub fn TorrentRestorerOf(comptime IO: type) type {
 
         fn prepareDeletion(self: *Self, deletion: store_mod.PendingDeletion) Item {
             const made = self.makeDeleteJob(deletion) catch |err| {
-                log.warn("the files of removed torrent {x} in {s} are not deleted now: {t}", .{
-                    deletion.info_hash, deletion.save_path, err,
+                log.warn("deferred deletion of removed torrent files", .{
+                    .info_hash = std.fmt.bytesToHex(deletion.info_hash, .lower),
+                    .path = deletion.save_path,
+                    .reason = err,
                 });
                 return .{ .deletion_postponed = deletion.info_hash };
             };
             const job = made orelse {
-                log.info("other torrents have the files of removed torrent {x} in {s}, so they stay", .{ deletion.info_hash, deletion.save_path });
+                log.info("kept files used by other torrents", .{
+                    .info_hash = std.fmt.bytesToHex(deletion.info_hash, .lower),
+                    .path = deletion.save_path,
+                });
                 return .{ .deletion_void = .{ .info_hash = deletion.info_hash, .save_path = deletion.save_path } };
             };
-            log.info("deleting the files of removed torrent {x} in {s}", .{ deletion.info_hash, deletion.save_path });
+            log.info("deleting removed torrent files", .{
+                .info_hash = std.fmt.bytesToHex(deletion.info_hash, .lower),
+                .path = deletion.save_path,
+            });
             return .{ .deletion = .{ .info_hash = deletion.info_hash, .job = job } };
         }
 

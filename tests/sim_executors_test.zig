@@ -7,6 +7,7 @@
 //! descriptor and buffer must have been given back.
 
 const std = @import("std");
+const printReport = @import("logging").report;
 const net = @import("net_compat");
 const posix = @import("posix_compat");
 const varuna = @import("varuna");
@@ -997,8 +998,8 @@ fn simulate(which: Which) !void {
     testing.log_level = .err; // the failures here are expected
     defer testing.log_level = log_level;
     for (options.first_seed..options.first_seed + options.seeds) |seed| {
-        errdefer std.debug.print("{t}: failed with seed {d}\n", .{ which, seed });
-        if (options.verbose) std.debug.print("{t}: seed {d}\n", .{ which, seed });
+        errdefer printReport("{t}: failed with seed {d}\n", .{ which, seed });
+        if (options.verbose) printReport("{t}: seed {d}\n", .{ which, seed });
 
         var loans = LoanCheckingAllocator{ .child = testing.allocator };
         const allocator = loans.allocator();

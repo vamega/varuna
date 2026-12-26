@@ -2,6 +2,7 @@
 //! the other end are written here.
 
 const std = @import("std");
+const printReport = @import("logging").report;
 const varuna = @import("varuna");
 const net = @import("net_compat");
 
@@ -286,7 +287,7 @@ test "a peer that is known to answer over uTP is dialed there first, unless the 
         .{ .transport = .tcp_only, .dials = .{ .tcp, .tcp } },
         .{ .transport = .utp_only, .dials = .{ .utp, .utp } },
     }) |case| {
-        errdefer std.debug.print("with {any}\n", .{case});
+        errdefer printReport("with {any}\n", .{case});
         var h: Harness = undefined;
         const torrent = try h.withoutTcp(&.{remote});
         defer h.deinit();

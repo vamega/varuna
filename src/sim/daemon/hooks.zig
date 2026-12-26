@@ -10,6 +10,10 @@ const Disk = @import("disk.zig").Disk;
 pub const Hooks = struct {
     pub const Worker = daemon.Worker;
 
+    pub fn verbose() bool {
+        return World.world.verbose;
+    }
+
     pub fn nowNs() u64 {
         return World.world.now;
     }

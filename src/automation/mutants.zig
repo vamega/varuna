@@ -11,6 +11,7 @@
 //!   each time, in turns, so that the load of the machine is the same for both.
 
 const std = @import("std");
+const printReport = @import("logging").report;
 const Shell = @import("shell.zig");
 const TestBinary = @import("test_binary.zig");
 const fs = @import("fs_compat");
@@ -75,7 +76,7 @@ const Queue = struct {
             defer arena.deinit();
             const mutant = self.mutants[i];
             const verdict = self.run(arena.allocator(), dir, mutant) catch |err| blk: {
-                std.debug.print("{s}: {s}\n", .{ mutant[0].name, @errorName(err) });
+                printReport("{s}: {s}\n", .{ mutant[0].name, @errorName(err) });
                 break :blk .failed_to_run;
             };
             _ = self.counts[@backingInt(verdict)].fetchAdd(1, .monotonic);
@@ -92,7 +93,7 @@ const Queue = struct {
             const path = try fs.path.join(arena, &.{ dir, edit.file });
             const text = try fs.cwd().readFileAlloc(arena, path, max_file_bytes);
             try self.shell.writeFile(path, try apply(arena, text, edit) orelse {
-                std.debug.print("STALE     {s}: text not found in {s}\n", .{ name, edit.file });
+                printReport("STALE     {s}: text not found in {s}\n", .{ name, edit.file });
                 return .stale;
             });
         }
@@ -118,20 +119,20 @@ const Queue = struct {
         const suite = try self.runSuite(arena, dir);
         if (suite.passed) {
             if (self.binaryNamed(property_binary) == null) {
-                std.debug.print("UNSURE    {s}: the property tests did not run, and no other test caught it\n", .{name});
+                printReport("UNSURE    {s}: the property tests did not run, and no other test caught it\n", .{name});
                 return .unsure;
             }
             // A property test may catch a bug only with some seeds.
             self.mutex.lock();
             defer self.mutex.unlock();
             const last = if (self.caught_by.map.get(name)) |by| by.name else "no test";
-            std.debug.print("SURVIVED  {s} with seed 0x{x}; last time caught by: {s}\n", .{ name, self.seed, last });
+            printReport("SURVIVED  {s} with seed 0x{x}; last time caught by: {s}\n", .{ name, self.seed, last });
             return .survived;
         }
         const failed = try failedTests(arena, suite.stderr);
         if (failed.len == 0) {
             // A compile error or a crash outside a test. Neither shows that a test works.
-            std.debug.print("NO TEST   {s}: {s} without a failing test\n{s}\n", .{
+            printReport("NO TEST   {s}: {s} without a failing test\n{s}\n", .{
                 name,
                 if (suite.timed_out) "stopped after " ++ suite_timeout ++ " s" else "the build failed",
                 tail(suite.stderr, 1500),
@@ -145,14 +146,14 @@ const Queue = struct {
             const place = try attempt.find(binary, &.{index}) orelse continue;
             return self.caught(name, place, "suite", started);
         };
-        std.debug.print("UNSURE    {s}: not each time, or also without the bug: {s}\n", .{ name, failed[0] });
+        printReport("UNSURE    {s}: not each time, or also without the bug: {s}\n", .{ name, failed[0] });
         return .unsure;
     }
 
     fn caught(self: *Queue, name: []const u8, place: Place, why: []const u8, started: std.Io.Timestamp) !Verdict {
         const tests = self.binaries[place.binary];
         const seconds = started.durationTo(.now(self.shell.io, .awake)).toSeconds();
-        std.debug.print("caught    {s} by {s} ({s}, {s}, {d} s)\n", .{ name, tests.names[place.index], tests.binary, why, seconds });
+        printReport("caught    {s} by {s} ({s}, {s}, {d} s)\n", .{ name, tests.names[place.index], tests.binary, why, seconds });
         self.mutex.lock();
         defer self.mutex.unlock();
         if (try self.caught_by.put(name, .{ .binary = tests.binary, .name = tests.names[place.index] })) try self.caught_by.save(self.shell);
@@ -211,7 +212,7 @@ const Attempt = struct {
             const place: Place = .{ .binary = binary, .index = index };
             const evidence = try confirm(Pair{ .io = io, .original = try self.open(self.queue.base, binary), .mutated = mutated, .index = index });
             if (evidence == .steady) return place;
-            std.debug.print("          {s}: {s} {s}, which proves nothing\n", .{ self.name, self.queue.binaries[binary].names[index], switch (evidence) {
+            printReport("          {s}: {s} {s}, which proves nothing\n", .{ self.name, self.queue.binaries[binary].names[index], switch (evidence) {
                 .steady => unreachable,
                 .fails_anyway => "fails without the bug too",
                 .unsteady => "failed once and then passed",
@@ -489,7 +490,7 @@ fn parse(arena: std.mem.Allocator, source: []const u8) ![]const []const Edit {
         .source = try arena.dupeSentinel(u8, source, 0),
         .diagnostics = &diagnostics,
     }) catch |err| {
-        if (err == error.ParseZon) std.debug.print("{f}\nerror: tests/mutants.zon is not a list of `Edit`\n", .{diagnostics.fmt("tests/mutants.zon")});
+        if (err == error.ParseZon) printReport("{f}\nerror: tests/mutants.zon is not a list of `Edit`\n", .{diagnostics.fmt("tests/mutants.zon")});
         return err;
     };
     var mutants: std.ArrayList([]const Edit) = .empty;
@@ -522,7 +523,7 @@ fn check(arena: std.mem.Allocator, dir: fs.Dir, source: []const u8) !void {
         for (mutant, 1..) |edit, next| {
             const text = edited.get(edit.file) orelse originals.get(edit.file) orelse blk: {
                 const read = dir.readFileAlloc(arena, edit.file, max_file_bytes) catch |err| {
-                    std.debug.print("error: tests/mutants.zon: {s}: cannot read {s}: {t}\n", .{ edit.name, edit.file, err });
+                    printReport("error: tests/mutants.zon: {s}: cannot read {s}: {t}\n", .{ edit.name, edit.file, err });
                     stale += 1;
                     break;
                 };
@@ -530,7 +531,7 @@ fn check(arena: std.mem.Allocator, dir: fs.Dir, source: []const u8) !void {
                 break :blk read;
             };
             if (std.mem.indexOf(u8, text, edit.old) == null) {
-                std.debug.print("error: tests/mutants.zon: {s}: this text is not in {s} any more:\n{s}\n", .{ edit.name, edit.file, edit.old });
+                printReport("error: tests/mutants.zon: {s}: this text is not in {s} any more:\n{s}\n", .{ edit.name, edit.file, edit.old });
                 stale += 1;
                 break;
             }
@@ -594,7 +595,7 @@ pub fn run(shell: *Shell, args: []const []const u8) !void {
     try shell.makePath(".zig-cache/mutants");
     // The system drops the lock when this process ends.
     _ = fs.cwd().createFile(".zig-cache/mutants/lock", .{ .lock = .exclusive, .lock_nonblocking = true }) catch |err| {
-        if (err == error.WouldBlock) std.debug.print("another run of the mutants uses this worktree\n", .{});
+        if (err == error.WouldBlock) printReport("another run of the mutants uses this worktree\n", .{});
         return err;
     };
 
@@ -607,7 +608,7 @@ pub fn run(shell: *Shell, args: []const []const u8) !void {
         for (known) |mutant| {
             if (std.mem.eql(u8, mutant[0].name, name)) break;
         } else {
-            std.debug.print("there is no mutant {s}\n", .{name});
+            printReport("there is no mutant {s}\n", .{name});
             return error.NoSuchMutant;
         }
     }
@@ -621,7 +622,7 @@ pub fn run(shell: *Shell, args: []const []const u8) !void {
     try copyTree(shell, base);
     fs.cwd().deleteTree(base ++ "/zig-out") catch {};
     try shell.env.put(mutant_run_env, "1");
-    std.debug.print("building the unmodified tests; the seed is 0x{x}\n", .{seed});
+    printReport("building the unmodified tests; the seed is 0x{x}\n", .{seed});
     try shell.exec(&.{ zig_exe, "build", "test-binaries" }, .{ .cwd = base });
 
     var env = try shell.env.clone(arena);
@@ -639,7 +640,7 @@ pub fn run(shell: *Shell, args: []const []const u8) !void {
     };
     queue.binaries = try listTests(arena, &queue);
     if (queue.binaryNamed(property_binary) == null) {
-        std.debug.print("WARNING: the property tests cannot run here, because VARUNA_LIBHEGEL is not set. Use `nix develop`.\n", .{});
+        printReport("WARNING: the property tests cannot run here, because VARUNA_LIBHEGEL is not set. Use `nix develop`.\n", .{});
     }
 
     const dirs = try arena.alloc([]const u8, @max(1, @min(jobs, mutants.items.len)));
@@ -654,7 +655,7 @@ pub fn run(shell: *Shell, args: []const []const u8) !void {
     for (threads.items) |thread| thread.join();
 
     inline for (@typeInfo(Verdict).@"enum".field_names, 0..) |name, n| {
-        std.debug.print("{s}: {d}\n", .{ name, queue.counts[n].load(.monotonic) });
+        printReport("{s}: {d}\n", .{ name, queue.counts[n].load(.monotonic) });
     }
     if (queue.counts[@backingInt(Verdict.caught)].load(.monotonic) != mutants.items.len) return error.MutantsNotCaught;
 }

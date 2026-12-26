@@ -1,4 +1,5 @@
 const std = @import("std");
+const printReport = @import("logging").report;
 const Clock = @import("../runtime/clock.zig").Clock;
 const fs = @import("fs_compat");
 const posix = @import("posix_compat");
@@ -1371,7 +1372,7 @@ test "each file of a padded torrent starts at a piece" {
         .{ .path = "f", .size = 0 },
     };
     for ([_]bool{ true, false }) |hybrid| {
-        errdefer std.debug.print("hybrid: {}\n", .{hybrid});
+        errdefer printReport("hybrid: {}\n", .{hybrid});
         const text = try createForTest(&sources, .{ .announce_url = "http://t", .piece_length = piece, .hybrid = hybrid, .pad_files = !hybrid });
         defer allocator.free(text);
         const info = try metainfo_mod.parse(allocator, text);

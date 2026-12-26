@@ -71,6 +71,7 @@
 //! `injectRandomFault` against the in-flight heap.
 
 const std = @import("std");
+const printReport = @import("logging").report;
 const fs = @import("fs_compat");
 const testing = std.testing;
 
@@ -474,7 +475,7 @@ fn aggregateAndAssert(
         total_hits += o.buggify_hits;
     }
 
-    std.debug.print(
+    printReport(
         "\n  PieceStore LIVE BUGGIFY summary ({s}): {d}/{d} seeds succeeded, " ++
             "{d}/{d} fault hits across {d} seeds with hits\n",
         .{
@@ -504,7 +505,7 @@ test "PieceStoreOf(SimIO) LIVE BUGGIFY: init+sync over 32 seeds" {
     var outcomes: [seeds.len]SeedOutcome = undefined;
     for (seeds, 0..) |seed, i| {
         outcomes[i] = runInitSyncSeed(seed) catch |err| {
-            std.debug.print(
+            printReport(
                 "\n  PIECESTORE LIVE BUGGIFY (init+sync) seed=0x{x} CRASHED: {any}\n",
                 .{ seed, err },
             );
@@ -520,7 +521,7 @@ test "PieceStoreOf(SimIO) LIVE BUGGIFY: fallocate→truncate fallback over 32 se
     var outcomes: [seeds.len]SeedOutcome = undefined;
     for (seeds, 0..) |seed, i| {
         outcomes[i] = runFallbackTruncateSeed(seed) catch |err| {
-            std.debug.print(
+            printReport(
                 "\n  PIECESTORE LIVE BUGGIFY (fallback) seed=0x{x} CRASHED: {any}\n",
                 .{ seed, err },
             );
@@ -536,7 +537,7 @@ test "PieceStoreOf(SimIO) LIVE BUGGIFY: 2-span round-trip over 32 seeds" {
     var outcomes: [seeds.len]SeedOutcome = undefined;
     for (seeds, 0..) |seed, i| {
         outcomes[i] = runRoundTrip2SpanSeed(seed) catch |err| {
-            std.debug.print(
+            printReport(
                 "\n  PIECESTORE LIVE BUGGIFY (2-span) seed=0x{x} CRASHED: {any}\n",
                 .{ seed, err },
             );
@@ -552,7 +553,7 @@ test "PieceStoreOf(SimIO) LIVE BUGGIFY: 3-span round-trip over 32 seeds" {
     var outcomes: [seeds.len]SeedOutcome = undefined;
     for (seeds, 0..) |seed, i| {
         outcomes[i] = runRoundTrip3SpanSeed(seed) catch |err| {
-            std.debug.print(
+            printReport(
                 "\n  PIECESTORE LIVE BUGGIFY (3-span) seed=0x{x} CRASHED: {any}\n",
                 .{ seed, err },
             );

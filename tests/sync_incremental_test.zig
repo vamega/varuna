@@ -1,6 +1,7 @@
 //! Replays WebAPI deltas as independent clients with different polling schedules.
 
 const std = @import("std");
+const printReport = @import("logging").report;
 const varuna = @import("varuna");
 const testing = std.testing;
 const gpa = testing.allocator;
@@ -71,7 +72,7 @@ const Client = struct {
 
     fn expect_same(self: *const Client, other: *const Client) !void {
         inline for (.{ "torrents", "trackers", "categories", "tags", "server_state" }) |section| {
-            errdefer std.debug.print("section {s}, client rid {d}\n", .{ section, self.rid });
+            errdefer printReport("section {s}, client rid {d}\n", .{ section, self.rid });
             try expect_object(@field(other, section), @field(self, section));
         }
     }
@@ -92,14 +93,14 @@ fn expect_member(values: []const Value, member: []const u8) !void {
     for (values) |value| {
         if (std.mem.eql(u8, member, value.string)) return;
     }
-    std.debug.print("missing member {s}\n", .{member});
+    printReport("missing member {s}\n", .{member});
     return error.MissingMember;
 }
 
 fn expect_object(expected: Object, actual: Object) !void {
     try testing.expectEqual(expected.count(), actual.count());
     for (expected.keys(), expected.values()) |key, value| {
-        errdefer std.debug.print("key {s}\n", .{key});
+        errdefer printReport("key {s}\n", .{key});
         const observed = actual.get(key) orelse return error.MissingKey;
         // These counters can advance with the wall clock or free disk space.
         const volatile_fields = .{

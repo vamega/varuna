@@ -73,12 +73,14 @@ The list is in `src/automation/api_compat.zig`. Any other difference fails the c
 `GET /api/v2/log/main` requires an authenticated session. It returns the last
 32 status entries in chronological order. Each has an integer `id`, a
 `timestamp` in Unix seconds, a numeric `type` and a text `message`.
-Varuna currently publishes two kinds of [DNS binding events](bind-settings.md#dns).
+Varuna publishes [DNS binding events](bind-settings.md#dns) and log output failures.
 
 - A warning (type 4) when the system resolver cannot enforce a configured
   torrent interface or source address, at startup or after a live change.
 - An informational message (type 2) when the last binding is removed. If a
   source address remains, the warning is updated with that address instead.
+- A critical message (type 8) if all daemon log destinations fail while the
+  event loop is running. It contains no paths or raw diagnostics.
 
 Set `normal`, `info`, `warning` or `critical` to `false` to exclude that level.
 All default to `true`. Pass `last_known_id` to receive only entries with a
@@ -88,7 +90,8 @@ Request the full history after reconnecting. Polling does not create entries.
 
 This is a bounded history. An old warning can remain after it clears. See
 [active warnings in the native API proposal](native-api.md#show-active-warnings-and-explain-dns-routing).
-Other daemon output stays on stderr. The peer log remains empty.
+[Daemon diagnostics](logging.md) go to stderr by default and optionally to a
+file. The peer log remains empty.
 See [implementation and test notes](../progress-reports/2026-12-25-webapi-status-log.md).
 
 ### Transfer

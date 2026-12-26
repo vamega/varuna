@@ -1,6 +1,7 @@
 //! Check independent cases of one test at the same time.
 
 const std = @import("std");
+const printReport = @import("logging").report;
 
 /// What the cases spend their time on. Those that mostly wait can all run at
 /// once, others share the processors.
@@ -32,7 +33,7 @@ pub fn collect(comptime Case: type, comptime Result: type, cases: []const Case, 
                 if (i >= self.cases.len) return;
                 self.results[i] = check(self.cases[i]) catch |err| {
                     if (err != error.SkipZigTest) {
-                        std.debug.print("{t} in case {d}: {any}\n", .{ err, i, self.cases[i] });
+                        printReport("{t} in case {d}: {any}\n", .{ err, i, self.cases[i] });
                         if (@errorReturnTrace()) |trace| std.debug.dumpErrorReturnTrace(trace);
                     }
                     while (!self.mutex.tryLock()) std.atomic.spinLoopHint();

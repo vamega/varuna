@@ -1,4 +1,5 @@
 const std = @import("std");
+const printReport = @import("logging").report;
 const Clock = @import("../runtime/clock.zig").Clock;
 const posix = @import("posix_compat");
 const net = @import("net_compat");
@@ -729,7 +730,7 @@ const TestLookup = struct {
     fn expectStackUntouched(self: *const TestLookup) !void {
         for (self.stack, 0..) |byte, offset| {
             if (byte == pattern) continue;
-            std.debug.print(
+            printReport(
                 "lookup of '{s}' had returned, but its dead stack was written at offset {d}\n",
                 .{ self.host, offset },
             );

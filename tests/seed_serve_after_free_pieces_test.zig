@@ -1,4 +1,5 @@
 const std = @import("std");
+const printReport = @import("logging").report;
 const posix = @import("posix_compat");
 const varuna = @import("varuna");
 const fs = @import("fs_compat");
@@ -359,7 +360,7 @@ test "seeder serves REQUEST after Session.freePieces() (regression: a4579e9)" {
     var ticks: u32 = 0;
     while (ticks < max_ticks) : (ticks += 1) {
         el.tick() catch |err| {
-            std.debug.print("tick {d} error: {s}\n", .{ ticks, @errorName(err) });
+            printReport("tick {d} error: {s}\n", .{ ticks, @errorName(err) });
             break;
         };
         if (ctx.result.piece_received or ctx.result.error_before_piece) break;
@@ -371,7 +372,7 @@ test "seeder serves REQUEST after Session.freePieces() (regression: a4579e9)" {
 
     // ── 9. Assertion: piece transferred despite freePieces() ─
     if (!ctx.result.piece_received) {
-        std.debug.print(
+        printReport(
             "FAIL: PIECE not received after {d} ticks (error_before_piece={}). " ++
                 "This is the freePieces() bug — Session.freePieces() left " ++
                 "layout.piece_hashes == null, and pre-Defense-1 the seeder's " ++

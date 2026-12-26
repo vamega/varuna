@@ -13,6 +13,7 @@ pub const file_space = @import("file_space.zig");
 pub const bound_socket = @import("bound_socket.zig");
 pub const dns = @import("dns.zig");
 pub const event_loop = @import("event_loop.zig");
+pub const LogOutput = @import("log_output.zig");
 pub const io_interface = @import("io_interface.zig");
 pub const types = @import("types.zig");
 pub const peer_candidates = @import("peer_candidates.zig");
@@ -69,6 +70,7 @@ test "legacy synchronous HTTP module is not part of io root" {
 // discovery in Zig 0.15.2; only the in-package `_ = io;` path works.
 test {
     _ = buffer_pools;
+    _ = LogOutput;
     _ = disk_failure;
     _ = disk_io;
     _ = data_files;

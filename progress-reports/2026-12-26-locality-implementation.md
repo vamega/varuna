@@ -223,3 +223,70 @@ The first full compile caught an unrelated queue access in the session
 manager test that I changed during the deque conversion. Restored its
 array access at `src/daemon/session_manager.zig:4648`. This is test-only
 and has no effect on the measured release binaries.
+
+## 10. Direct uTP framing
+
+Reserve each frame in the application stream before changing its contents
+or advancing encryption. Copy a PIECE header and the shared read buffer
+directly into it. This removes one intermediate pooled buffer and one
+16,397-byte malloc per full block. Three instrumented uploads per version
+gave 4,262 → 198 allocation or resize calls and 68.14 → 4.16 MiB requested
+per 64 MiB upload. Counts cover the entire seeder during the transfer.
+These are cumulative bytes. Median process peaks moved by less than
+0.4 MiB on either transport in the incremental test.
+
+| Comparison | MiB/s before → after | CPU s before → after |
+|---|---:|---:|
+| TCP, framing only, CPUs 0–3 | 99.5 → 84.9 | 0.200 → 0.205 |
+| uTP, framing only, CPUs 0–3 | 18.5 → 17.3 | 1.210 → 1.215 |
+| TCP, original to step 10, CPUs 4–7 | 70.8 → 113.7 | 0.330 → 0.220 |
+| uTP, original to step 10, CPUs 4–7 | 20.0 → 18.1 | 1.495 → 1.505 |
+
+Ten runs per side, all 80 files matched. These interleaved comparisons
+alternated ABBA and BAAB. Both builds had very wide timing ranges.
+Repeat with all six orders of three builds twice each on CPUs 0–3,
+12 transfers per build and transport, all 72 files matched.
+
+| Metric | Original | Through step 9 | Through step 10 |
+|---|---:|---:|---:|
+| TCP MiB/s | 96.5 | 193.6 | 171.1 |
+| TCP CPU s | 0.305 | 0.175 | 0.175 |
+| uTP MiB/s | 27.2 | 28.5 | 33.8 |
+| uTP CPU s | 1.195 | 1.175 | 1.140 |
+| uTP peak MiB, seed / leech | 105.5 / 103.6 | 35.1 / 33.1 | 34.9 / 33.0 |
+
+The uTP decline did not repeat. Step 10 changes only the uTP path.
+TCP wall speed was lower than step 9 in both comparisons despite the
+unchanged TCP code. In the repeat, TCP ranges were 166–244 and 118–322
+MiB/s at steps 9 and 10. Avoid assigning a precise speed effect to framing
+from this shared machine. 190 focused tests passed including 24 daemon
+simulation seeds. See `src/io/utp_handler.zig:741,800`,
+`src/net/utp.zig:573` and `src/io/seed_handler.zig:179`.
+
+## 11. Send window
+
+Keep the exact-size API for datagram callers. For the ordered stream,
+choose the fragment length and encode the header in one call. This
+scans outstanding packets once. No new counters, memory or changes to
+the retransmit and probe rules. 201 focused tests passed. Mutating the
+window limit made the new test fail. See `src/net/utp.zig:539,547,708`
+and `src/io/utp_handler.zig:758`.
+
+With 256 outstanding records and changing ACK flags, 200,000 decisions
+took 1,144 → 658 ns each, median of six runs on CPU 7, checksum 209494992.
+A lighter-load repeat of step 10 alone on CPUs 4–7 gave 82.0 → 82.5 MiB/s
+and 1.050 → 1.040 CPU s on uTP. All 16 files matched.
+
+A balanced comparison on CPUs 0–3 interleaved the original and steps
+10, 11 and 12. Step 11 raised median uTP throughput from 103.2 to 112.3
+MiB/s. Combined CPU went from 0.835 to 0.755 s and process peaks from
+35.0/32.9 to 35.2/33.0 MiB. See the next section for all four builds.
+
+## Allocator decision
+
+The [libc census](../perf/libc-allocations.md) covers startup, idle, API
+polls and transfer-time calls. It includes 18 byte-checked instrumented
+transfers and 108 uninstrumented allocator comparisons over two CPU sets.
+Keep libc. Investigate grouping piece metadata and recycling bounded
+completion objects if their costs persist in larger swarms. See
+`src/main.zig`, `src/io/downloading_piece.zig` and `src/io/disk_io.zig`.

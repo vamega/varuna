@@ -1,4 +1,5 @@
 const std = @import("std");
+const printReport = @import("logging").report;
 const posix = @import("posix_compat");
 const varuna = @import("varuna");
 const fs = @import("fs_compat");
@@ -175,7 +176,7 @@ test "single-piece transfer between seeder and downloader on shared event loop" 
     while (ticks < max_ticks) : (ticks += 1) {
         el.tick() catch |err| {
             // CQE processing error -- log and continue
-            std.debug.print("tick {d} error: {s}\n", .{ ticks, @errorName(err) });
+            printReport("tick {d} error: {s}\n", .{ ticks, @errorName(err) });
             break;
         };
 
@@ -189,7 +190,7 @@ test "single-piece transfer between seeder and downloader on shared event loop" 
     // ── 12. Verify the piece was transferred ─────────────────
     const completed = tracker.completedCount();
     if (completed < 1) {
-        std.debug.print("FAIL: piece not transferred after {d} ticks (completed={d})\n", .{ ticks, completed });
+        printReport("FAIL: piece not transferred after {d} ticks (completed={d})\n", .{ ticks, completed });
         return error.TestUnexpectedResult;
     }
 

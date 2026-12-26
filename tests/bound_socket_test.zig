@@ -3,6 +3,7 @@
 //! `zig build test-scenarios -- bind-settings` does the same with a real one.
 
 const std = @import("std");
+const printReport = @import("logging").report;
 const fs = @import("fs_compat");
 const net = @import("net_compat");
 const posix = @import("posix_compat");
@@ -165,7 +166,7 @@ const World = struct {
         if (self.el.source.address) |wanted| {
             var local = self.el.io.localAddress(fd) orelse return error.NotBound;
             local.setPort(0);
-            errdefer std.debug.print("bound to {f}\n", .{local});
+            errdefer printReport("bound to {f}\n", .{local});
             try testing.expect(local.eql(wanted));
         }
         const info = self.el.io.open_fds.get(fd) orelse return error.SocketClosed;
@@ -177,7 +178,7 @@ test "every kind of connection leaves from the address and the interface of the 
     for ([_]Source{ .{}, try .init(null, vpn), try .init("wg0", null), try .init("wg0", vpn) }) |source| {
         for (std.enums.values(World.Kind)) |kind| {
             if (kind == .dns and !dns.uses_cares) continue;
-            errdefer std.debug.print("{t} with {f}\n", .{ kind, source });
+            errdefer printReport("{t} with {f}\n", .{ kind, source });
             var w: World = undefined;
             try w.init(source);
             defer w.deinit();
@@ -416,7 +417,7 @@ test "nothing is sent to the family that the address does not have" {
     }) |case| {
         for (std.enums.values(World.Kind)) |kind| {
             if (kind == .dns and !dns.uses_cares) continue;
-            errdefer std.debug.print("{t} from {s} to {f}\n", .{ kind, case[0], case[1] });
+            errdefer printReport("{t} from {s} to {f}\n", .{ kind, case[0], case[1] });
             // The executors take a name, and `redial` starts with a good peer.
             if (!case[1].eql(far6) and kind != .peer and kind != .metadata) continue;
             var w: World = undefined;
@@ -457,7 +458,7 @@ test "uTP and the DHT leave out the other family" {
 
 test "without the VPN nothing leaves the daemon, and afterwards everything works again" {
     for ([_]Source{ try .init(null, vpn), try .init("wg0", null) }) |source| {
-        errdefer std.debug.print("with {f}\n", .{source});
+        errdefer printReport("with {f}\n", .{source});
         var w: World = undefined;
         try w.init(source);
         defer w.deinit();
@@ -607,7 +608,7 @@ test "a torrent that is added by its URL waits for the VPN, but not for ever" {
     const Manager = varuna.daemon.session_manager.SessionManagerOf(SimIO);
     const url: Manager.TorrentAddUrl = .{ .kind = .remote_torrent, .value = "http://127.0.0.5:7000/a.torrent" };
     for ([_]enum { down_before, goes_down, stays_down }{ .down_before, .goes_down, .stays_down }) |case| {
-        errdefer std.debug.print("{t}\n", .{case});
+        errdefer printReport("{t}\n", .{case});
         var w: World = undefined;
         try w.init(try .init(null, vpn));
         defer w.deinit();
@@ -778,7 +779,7 @@ fn checkFolder(path: []const u8) !usize {
             const text_only = line[0 .. std.mem.indexOf(u8, line, "//") orelse line.len];
             for ([_][]const u8{ "io.socket(", "posix.socket(", "linux.socket(", "tcpConnectTo" }) |call| {
                 if (std.mem.indexOf(u8, text_only, call) == null) continue;
-                std.debug.print("{s} must use `bound_socket.open`: {s}\n", .{ name, line });
+                printReport("{s} must use `bound_socket.open`: {s}\n", .{ name, line });
                 return error.SocketMadeElsewhere;
             }
         }

@@ -1,4 +1,5 @@
 const std = @import("std");
+const log = @import("logging").scoped(.hasher);
 const posix = @import("posix_compat");
 const fs = @import("fs_compat");
 const sync = @import("sync_compat");
@@ -428,7 +429,7 @@ pub const RealHasher = struct {
                 // will appear stuck in-progress; the peer timeout mechanism
                 // will eventually reclaim it, but at least we don't leak memory.
                 if (job.read_id == 0) self.allocator.free(job.piece_buf);
-                std.log.err("hasher: OOM appending result for piece {d}, buffer freed", .{job.piece_index});
+                log.err("out of memory appending hash result, freed buffer", .{ .piece = job.piece_index });
                 self.result_mutex.unlock();
                 _ = self.in_flight.fetchSub(1, .acq_rel);
                 continue;

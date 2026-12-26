@@ -5,6 +5,7 @@
 //! single files.
 
 const std = @import("std");
+const printReport = @import("logging").report;
 const builtin = @import("builtin");
 const fs = @import("fs_compat");
 
@@ -102,7 +103,7 @@ test "every test file is part of the combined program" {
         // Has its own `main`; see `zig build soak-test`.
         if (std.mem.eql(u8, entry.name, "soak_test.zig")) continue;
         if (std.mem.indexOf(u8, @embedFile("all.zig"), entry.name) == null) {
-            std.debug.print("add tests/{s} to tests/all.zig\n", .{entry.name});
+            printReport("add tests/{s} to tests/all.zig\n", .{entry.name});
             return error.TestFileNotListed;
         }
     }

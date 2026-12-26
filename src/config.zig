@@ -1,4 +1,6 @@
 const std = @import("std");
+const printReport = @import("logging").report;
+const logging = @import("logging");
 const toml = @import("toml");
 const preferences = @import("daemon/preferences.zig");
 const mse = @import("crypto/mse.zig");
@@ -206,9 +208,34 @@ pub const TransportDisposition = packed struct(u8) {
 
 pub const Config = struct {
     daemon: Daemon = .{},
+    logging: Logging = .{},
     storage: Storage = .{},
     network: Network = .{},
     performance: Performance = .{},
+
+    pub const Logging = struct {
+        level: []const u8 = "info",
+        format: []const u8 = "logfmt",
+        console: bool = true,
+        file: ?[]const u8 = null,
+
+        pub fn options(self: Logging) !logging.Options {
+            if (!self.console and self.file == null) return error.NoLogSink;
+            if (self.file) |path| {
+                if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidLogPath;
+            }
+            return .{
+                .level = std.meta.stringToEnum(logging.Level, self.level) orelse return error.InvalidLogLevel,
+                .format = std.meta.stringToEnum(logging.Format, self.format) orelse return error.InvalidLogFormat,
+            };
+        }
+
+        pub fn tomlIntoStruct(ctx: anytype, table: *toml.Table) !Logging {
+            var result: Logging = .{};
+            try setFields(Logging, &result, ctx.alloc, table);
+            return result;
+        }
+    };
 
     pub const Daemon = struct {
         api_port: u16 = 8080,
@@ -749,6 +776,7 @@ pub fn loadDefault(allocator: std.mem.Allocator) !LoadedConfig {
 }
 
 pub fn validateConfig(config: Config) !void {
+    _ = try config.logging.options();
     _ = try parseRuntimeIoBackend(config.daemon.io_backend);
     _ = try parseEncryptionMode(config.network.encryption);
     if (try config.network.parseProxy() == null) {
@@ -935,7 +963,7 @@ test "the WebAPI settings take one string or a list" {
         var loaded = try loadText(try std.fmt.bufPrint(&buf, "[daemon]\n{s}\nmax_ratio = 2\n", .{case.text}));
         defer loaded.deinit();
         const daemon = &loaded.value.daemon;
-        errdefer std.debug.print("{s}\n", .{case.text});
+        errdefer printReport("{s}\n", .{case.text});
         try std.testing.expectEqualDeep(case.api_bind, daemon.api_bind);
         try std.testing.expectEqualDeep(case.api_device, daemon.api_device);
         try std.testing.expectEqualStrings(case.host, daemon.apiHost());
@@ -1394,4 +1422,24 @@ test "proxy config requires a literal endpoint and complete credentials" {
     try std.testing.expectError(error.InvalidProxyEndpoint, loadText("[network]\nproxy = \"socks5://proxy.test:1080\"\n"));
     try std.testing.expectError(error.InvalidProxyEndpoint, loadText("[network]\nproxy = \"socks5://127.0.0.1\"\n"));
     try std.testing.expectError(error.InvalidProxyCredentials, loadText("[network]\nproxy = \"socks5://127.0.0.1:1080\"\nproxy_password = \"pass\"\n"));
+}
+
+test "structured logging config selects levels, encoding and at least one destination" {
+    var loaded = try loadText(
+        \\[logging]
+        \\format = "json"
+        \\level = "error"
+        \\console = false
+        \\file = "/tmp/varuna.log"
+    );
+    defer loaded.deinit();
+    const cfg = loaded.value.logging;
+    try std.testing.expect(!cfg.console);
+    try std.testing.expectEqualStrings("/tmp/varuna.log", cfg.file.?);
+    try std.testing.expectEqual(logging.Format.json, (try cfg.options()).format);
+    try std.testing.expectEqual(logging.Level.@"error", (try cfg.options()).level);
+    try std.testing.expectError(error.InvalidLogLevel, loadText("[logging]\nlevel = \"noise\""));
+    try std.testing.expectError(error.InvalidLogFormat, loadText("[logging]\nformat = \"plain\""));
+    try std.testing.expectError(error.InvalidLogPath, loadText("[logging]\nfile = \"\""));
+    try std.testing.expectError(error.NoLogSink, loadText("[logging]\nconsole = false"));
 }

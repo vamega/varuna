@@ -159,6 +159,8 @@ Press `P` for [server preferences](progress-reports/2026-12-25-tui-server-prefer
 
 Press `x` for [actions on the selected torrent](progress-reports/2026-12-25-tui-torrent-actions.md). Use `n` to rename, `m` to move its data, `e` to export, or `y` to copy its magnet link.
 
+Press `Q` for [queue and seeding controls](progress-reports/2026-12-25-tui-queue-seeding.md) on the current torrent or the marked torrents.
+
 These steps start a second build with `-Dtui=client` or `-Dtui=harness`, so other builds never fetch or compile the terminal packages. `zig build test` does not include them. Draw text only through `put` in `render.zig`: it removes escape sequences from names that strangers chose.
 
 Rules:
@@ -195,7 +197,7 @@ Allowed daemon exceptions (background threads only):
 - CPU-bound piece hashing -- the hasher thread pool in `src/io/hasher.zig`
 - one-time file creation, directory setup, and truncation during `PieceStore.init`
 - one-time `stat` of a torrent's files before they are created, on the thread that starts it (`TorrentSession.checkFiles`)
-- stdout logging
+- Console diagnostics during bootstrap or failure before the backend exists. Live daemon logs use the shared backend, including stderr.
 - test helpers that simulate peers or trackers
 - `uname` for runtime probing
 - sd_notify (`src/daemon/systemd.zig`) -- one-shot AF_UNIX `connect`/`write` to the `$NOTIFY_SOCKET` for `READY=1` / `STOPPING=1`. Best-effort startup/shutdown notification, not on any hot path.
@@ -215,6 +217,7 @@ See [docs/io_uring_static_violation_analysis.md](docs/io_uring_static_violation_
 
 ## Key Docs
 - [Torrent proxies](docs/proxy.md) - SOCKS5, HTTP(S) CONNECT, destination DNS and UDP relay behavior
+- [Structured logging](docs/logging.md) and [implementation notes](progress-reports/2026-12-26-structured-logging.md) - levels, typed fields, delivery and overload reporting
 - [Runtime DNS and simulation checks](progress-reports/2026-12-25-runtime-dns.md) - Linux resolver policies, simulated DNS servers and mutation tests
 - [Varlink restart checks](progress-reports/2026-12-25-varlink-recovery.md) - whole-daemon replay, VPN replacement and DNS packet capture
 - [First cleanup and library checks](progress-reports/2026-12-25-first-cleanup.md) - shared tests, peer properties, SHA-1, c-ares and HTTP parsers
@@ -228,6 +231,7 @@ See [docs/io_uring_static_violation_analysis.md](docs/io_uring_static_violation_
 - [Private tracker isolation](progress-reports/2026-12-25-private-tracker-isolation.md) and [seeding time](progress-reports/2026-12-25-seeding-time.md) - failover and elapsed time across restarts
 - [Seedbox performance](progress-reports/2026-12-25-seedbox-performance.md) - descriptor limits, bulk queue changes, polling and memory
 - [Memory and locality](progress-reports/2026-12-26-memory-locality.md) and [measurements](perf/memory-locality.md) - packet pool, metainfo ownership, peer scans, piece selection and SIMD
+- [Libc allocation census](perf/libc-allocations.md) - call sites, allocator ownership, and jemalloc and mimalloc comparisons
 - [Memory and locality implementation](progress-reports/2026-12-26-locality-implementation.md) - per-change comparisons
 - [WebAPI polling](progress-reports/2026-12-25-webapi-polling.md) - response latency, CPU costs, incremental accounting and follow-up measurements
 - [Incremental sync](progress-reports/2026-12-25-incremental-sync.md) - tracker membership, torrent revisions, response replay and memory costs

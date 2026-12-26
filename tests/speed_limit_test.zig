@@ -3,6 +3,7 @@
 //! torrent has all pieces for the side that uploads and none for the other.
 
 const std = @import("std");
+const printReport = @import("logging").report;
 const net = @import("net_compat");
 const posix = @import("posix_compat");
 const testing = std.testing;
@@ -130,13 +131,13 @@ const Transfer = struct {
             try self.pass();
             const allowed = limit + limit * now / 1000 + block_size;
             if (self.received() - start > allowed) {
-                std.debug.print("{d} bytes after {d} ms, at most {d} expected\n", .{ self.received() - start, now, allowed });
+                printReport("{d} bytes after {d} ms, at most {d} expected\n", .{ self.received() - start, now, allowed });
                 return error.TooFast;
             }
         }
         const least = @min(total - start, limit + limit * ms / 1000) * 8 / 10;
         if (self.received() - start < least) {
-            std.debug.print("{d} bytes after {d} ms, at least {d} expected\n", .{ self.received() - start, ms, least });
+            printReport("{d} bytes after {d} ms, at least {d} expected\n", .{ self.received() - start, ms, least });
             return error.TooSlow;
         }
     }

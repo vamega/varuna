@@ -2,6 +2,7 @@
 //! It tells every client about all others, and forgets a client only when it stops.
 
 const std = @import("std");
+const printReport = @import("logging").report;
 const net = @import("net_compat");
 const posix = @import("posix_compat");
 
@@ -84,7 +85,7 @@ pub fn run(gpa: std.mem.Allocator, port: u16) !void {
         var len: posix.socklen_t = @sizeOf(net.Address);
         const fd = try posix.accept(listener, &from.any, &len, posix.SOCK.CLOEXEC);
         defer posix.close(fd);
-        serve(&tracker, fd, @bitCast(from.in.sa.addr)) catch |err| std.debug.print("request failed: {t}\n", .{err});
+        serve(&tracker, fd, @bitCast(from.in.sa.addr)) catch |err| printReport("request failed: {t}\n", .{err});
     }
 }
 

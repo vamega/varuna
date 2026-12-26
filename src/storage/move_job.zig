@@ -56,6 +56,8 @@
 //! fair without adding a global relocation scheduler yet.
 
 const std = @import("std");
+const printReport = @import("logging").report;
+const log = @import("logging").scoped(.move_job);
 const builtin = @import("builtin");
 const posix = @import("posix_compat");
 const fs = @import("fs_compat");
@@ -415,7 +417,7 @@ pub const MoveJob = struct {
             // All files are at the new place, and safe.
             .stat_dir_metadata, .open_dir_metadata, .fchown_dir_metadata, .fchmod_dir_metadata, .close_dir_metadata => self.skipDirMetadata(err),
             .close_copy_session => {
-                std.log.warn("move job {d}: cannot close the copy session: {t}", .{ self.id, err });
+                log.warn("cannot close copy session", .{ .job_id = self.id, .reason = err });
                 self.copy_session_open = false;
                 self.event_stage = .done;
             },
@@ -922,7 +924,12 @@ pub const MoveJob = struct {
 
     fn skipDirMetadata(self: *MoveJob, err: anyerror) void {
         const entry = self.currentDirMetadata();
-        std.log.warn("move job {d}: cannot give {s} in {s} its owner and mode: {t}", .{ self.id, entry.relative_path, self.dst_root, err });
+        log.warn("cannot restore file owner and mode", .{
+            .job_id = self.id,
+            .path = entry.relative_path,
+            .root = self.dst_root,
+            .reason = err,
+        });
         if (entry.fd >= 0 and self.event_stage != .close_dir_metadata) {
             self.event_stage = .close_dir_metadata;
         } else {
@@ -2437,7 +2444,7 @@ const TornMove = struct {
         }
         const state = job.progress().state;
         if (state == .failed and !io.hasFailed() and !job.destinationCollision())
-            std.debug.print("without a fault: {s} in {any}\n", .{ job.progress().error_message.?, io.log.items });
+            printReport("without a fault: {s} in {any}\n", .{ job.progress().error_message.?, io.log.items });
         self.split = state != .succeeded and job.split.load(.acquire);
         for (names, contents) |name, content| {
             const at_old = try self.holds("/old", name, content);
@@ -2483,7 +2490,7 @@ test "MoveJob: whatever fails, no file is lost, and the move can be undone" {
         const in_secret = bits & 8 != 0;
         var fail_at: u32 = 0;
         while (true) : (fail_at += 1) {
-            errdefer std.debug.print("copies={} undo={} fail_rest={} in_secret={} fail_at={d}\n", .{ copies, undo, fail_rest, in_secret, fail_at });
+            errdefer printReport("copies={} undo={} fail_rest={} in_secret={} fail_at={d}\n", .{ copies, undo, fail_rest, in_secret, fail_at });
             var move = try TornMove.init(copies);
             defer move.sim.deinit();
             var io: FailingIO = .{ .sim = &move.sim, .fail_at = fail_at, .fail_rest = fail_rest, .in_secret = in_secret };
@@ -2516,7 +2523,7 @@ test "MoveJob: a move that is canceled anywhere can be repeated or undone" {
         const undo = bits & 2 != 0;
         var cancel_at: u32 = 0;
         while (true) : (cancel_at += 1) {
-            errdefer std.debug.print("copies={} undo={} cancel_at={d}\n", .{ copies, undo, cancel_at });
+            errdefer printReport("copies={} undo={} cancel_at={d}\n", .{ copies, undo, cancel_at });
             var move = try TornMove.init(copies);
             defer move.sim.deinit();
             var io: FailingIO = .{ .sim = &move.sim };

@@ -37,6 +37,7 @@
 //! production behaviour, no other holder advertised it).
 
 const std = @import("std");
+const printReport = @import("logging").report;
 const fs = @import("fs_compat");
 const net = @import("net_compat");
 const testing = std.testing;
@@ -345,7 +346,7 @@ fn runOneSeedAgainstEventLoop(seed: u64, opts: BuggifyOpts) !SeedOutcome {
     // BUGGIFY telemetry: surface the per-seed hit count so failing seeds
     // are diagnosable. Quiet under no-fault runs.
     if (opts.probability > 0.0) {
-        std.debug.print("  BUGGIFY seed=0x{x} hits={d} ticks={d}\n", .{ seed, buggify_hits, ticks });
+        printReport("  BUGGIFY seed=0x{x} hits={d} ticks={d}\n", .{ seed, buggify_hits, ticks });
     }
 
     // ── 9. Smart-ban assertions ──────────────────────────────────
@@ -419,7 +420,7 @@ test "smart-ban EventLoop integration: 5 honest + 1 corrupt over 8 seeds" {
     };
     for (seeds) |seed| {
         _ = runOneSeedAgainstEventLoop(seed, .{}) catch |err| {
-            std.debug.print("\n  SEED 0x{x} FAILED: {any}\n", .{ seed, err });
+            printReport("\n  SEED 0x{x} FAILED: {any}\n", .{ seed, err });
             return err;
         };
     }
@@ -469,7 +470,7 @@ test "smart-ban EventLoop integration with BUGGIFY: 32 seeds, p=0.02 fault injec
         if (outcome.corrupt_banned) ban_seeds += 1;
         pieces_done_total += outcome.pieces_done;
     }
-    std.debug.print("\n  BUGGIFY summary: {d}/{d} seeds banned corrupt, {d}/{d} honest pieces verified\n", .{
+    printReport("\n  BUGGIFY summary: {d}/{d} seeds banned corrupt, {d}/{d} honest pieces verified\n", .{
         ban_seeds,
         seeds.len,
         pieces_done_total,

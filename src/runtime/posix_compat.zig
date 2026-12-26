@@ -322,8 +322,8 @@ pub fn send(fd: fd_t, bytes: []const u8, flags: u32) anyerror!usize {
 }
 
 /// From now on a send to a peer that is gone gives `error.BrokenPipe`. The
-/// default is that SIGPIPE ends the process. io_uring never raises it, so every
-/// other backend calls this first. Only Linux has a flag for each send.
+/// default is that SIGPIPE ends the process. A ring write to a closed pipe
+/// can also raise this signal, including when stderr goes to a collector.
 pub fn ignoreBrokenPipes() void {
     const action: Sigaction = .{ .handler = .{ .handler = SIG.IGN }, .mask = sigemptyset(), .flags = 0 };
     sigaction(SIG.PIPE, &action, null);

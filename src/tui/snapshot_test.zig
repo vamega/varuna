@@ -1,6 +1,7 @@
 //! Whole screens against files in tests/tui/snapshots, and rules that hold for
 //! every screen. To accept new screens: TUI_ACCEPT=1 zig build test-tui
 const std = @import("std");
+const printReport = @import("logging").report;
 const api = @import("api.zig");
 const fixture = @import("fixture.zig");
 const grid = @import("grid.zig");
@@ -48,6 +49,8 @@ const cases = [_]Case{
     .{ .name = "limits-global", .keys = "B" },
     .{ .name = "torrent-actions", .keys = "x" },
     .{ .name = "move-data", .cols = 80, .rows = 24, .keys = "x m ctrl-u \"/srv/new location\"" },
+    .{ .name = "queue-and-seeding", .keys = "Q" },
+    .{ .name = "share-limits", .cols = 80, .rows = 24, .keys = "Q l" },
     .{ .name = "settings", .keys = "P" },
     .{ .name = "settings-edit", .cols = 80, .rows = 24, .keys = "P [ [ G enter" },
     .{ .name = "category", .keys = "c" },
@@ -89,14 +92,14 @@ test "screens match their snapshots" {
         if (accept) {
             try std.Io.Dir.cwd().createDirPath(io, dir);
             try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = out.written() });
-            std.debug.print("accepted {s}\n", .{path});
+            printReport("accepted {s}\n", .{path});
         } else {
             bad += 1;
-            std.debug.print("\n=== {s} (- expected, + now)\n{s}", .{ path, report.written() });
+            printReport("\n=== {s} (- expected, + now)\n{s}", .{ path, report.written() });
         }
     }
     if (bad > 0) {
-        std.debug.print("\n{d} screens differ. If that is right: TUI_ACCEPT=1 zig build test-tui\n", .{bad});
+        printReport("\n{d} screens differ. If that is right: TUI_ACCEPT=1 zig build test-tui\n", .{bad});
         return error.SnapshotMismatch;
     }
 }
