@@ -22,7 +22,7 @@ const backend = @import("backend.zig");
 const RequestQueueOf = @import("request_queue.zig").RequestQueueOf;
 const RealIO = backend.RealIO;
 
-const log = std.log.scoped(.http_executor);
+const log = @import("../logging.zig").scoped(.http_executor);
 
 /// Generic async multiplexed HTTP(S) client over io_uring.
 ///
@@ -911,14 +911,14 @@ pub fn HttpExecutorOf(comptime IO: type) type {
         /// controls the names that it uses. Ends the request if it is true.
         fn refusesLocal(self: *Self, slot: *RequestSlot, slot_idx: u16) bool {
             if (!slot.job.no_local or !address_mod.isLocal(&slot.address)) return false;
-            log.warn("{s} is not contacted: a public server has sent us there, but it is {f}", .{ slot.job.hostSlice(), slot.address });
+            log.warn("refused redirect from public server to local address", .{ .host = slot.job.hostSlice(), .address = slot.address });
             self.completeSlot(slot_idx, .{ .err = error.RedirectToLocalNetwork });
             return true;
         }
 
         fn noSocket(slot: *const RequestSlot, err: anyerror) anyerror {
             if (!bound_socket.isOurSide(err)) return error.SocketCreateFailed;
-            log.warn("{s} is not contacted: {t}", .{ slot.job.hostSlice(), err });
+            log.warn("host is not contacted", .{ .host = slot.job.hostSlice(), .reason = err });
             return err;
         }
 
@@ -1508,7 +1508,7 @@ pub fn HttpExecutorOf(comptime IO: type) type {
                 job.body = "";
             }
             setServer(&job, to);
-            log.debug("{s} is now at {s}", .{ slot.job.urlSlice(), url });
+            log.debug("HTTP redirect", .{ .host = from.url.host, .redirect_host = to.url.host });
             try self.queue.add(self.allocator, job.hostSlice(), job.port, &job);
             slot.state = .closing;
             self.closeSlot(slot);
@@ -1521,13 +1521,12 @@ pub fn HttpExecutorOf(comptime IO: type) type {
             for (self.slots, 0..) |*slot, i| {
                 if (slot.state == .free or slot.state == .closing) continue;
                 if (now >= slot.deadline) {
-                    log.warn("request timed out (state={s}, host={s}, url={s}, addr={f}, tls_sent={d}, tls_recv={d})", .{
-                        @tagName(slot.state),
-                        slot.job.hostSlice(),
-                        slot.job.urlSlice(),
-                        slot.address,
-                        slot.tls_handshake_bytes_sent,
-                        slot.tls_handshake_bytes_received,
+                    log.warn("request timed out", .{
+                        .state = @tagName(slot.state),
+                        .host = slot.job.hostSlice(),
+                        .address = slot.address,
+                        .tls_sent = slot.tls_handshake_bytes_sent,
+                        .tls_received = slot.tls_handshake_bytes_received,
                     });
                     self.completeSlot(@intCast(i), .{ .err = error.RequestTimedOut });
                 }

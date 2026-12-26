@@ -19,7 +19,7 @@ const protocol = @import("protocol.zig");
 const Waiter = @import("data_files.zig").Waiter;
 const hasher_mod = @import("hasher.zig");
 
-const log = std.log.scoped(.hash_messages);
+const log = @import("../logging.zig").scoped(.hash_messages);
 
 const Request = hash_exchange.Request;
 
@@ -90,7 +90,12 @@ pub fn ask(self: anytype, slot: u16) void {
     while (missing.countAsked(slot) < MissingHashes.max_asked_per_peer) {
         const range = (missing.takeFor(pieces, slot, now) catch return) orelse return;
         const request = missing.request(range);
-        log.debug("slot {d}: asking for {d} hashes from {d} of file {d}", .{ slot, request.length, request.index, range.file_index });
+        log.debug("requesting hashes", .{
+            .slot = slot,
+            .hashes = request.length,
+            .start = request.index,
+            .file_index = range.file_index,
+        });
         protocol.submitMessage(self, slot, hash_exchange.msg_hash_request, &request.encode()) catch return self.removePeer(slot);
     }
 }
@@ -103,7 +108,7 @@ pub fn handleHashes(self: anytype, slot: u16, payload: []const u8) void {
     // It may come too late.
     const range = missing.takeAnswered(slot, answer.request) orelse return;
     if (!std.mem.eql(u8, &answer.root(), &answer.request.pieces_root)) {
-        log.debug("slot {d}: wrong hashes for file {d}", .{ slot, range.file_index });
+        log.debug("wrong hashes", .{ .slot = slot, .file_index = range.file_index });
         missing.putBack(range);
         return self.removePeer(slot);
     }
@@ -118,7 +123,7 @@ pub fn handleReject(self: anytype, slot: u16, payload: []const u8) void {
     const tc = self.getTorrentContext(peer.torrent_id) orelse return;
     const missing = tc.missing_hashes orelse return;
     const range = missing.takeAnswered(slot, .decode(payload[0..Request.size])) orelse return;
-    log.debug("slot {d}: has no hashes for file {d}", .{ slot, range.file_index });
+    log.debug("no hashes for file", .{ .slot = slot, .file_index = range.file_index });
     missing.putBack(range);
     peer.ask_hashes_after = self.clock.now() + pause_seconds;
 }
@@ -153,7 +158,7 @@ fn giveAnswer(self: anytype, slot: u16, request: Request) void {
     // An answer before this one may have removed the peer.
     if (!isConnected(self, slot)) return;
     const is_answered = tryAnswer(self, slot, request) catch |err| blk: {
-        log.debug("slot {d}: no hashes: {t}", .{ slot, err });
+        log.debug("no hashes", .{ .slot = slot, .reason = err });
         break :blk false;
     };
     if (!is_answered) reject(self, slot, request);

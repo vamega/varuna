@@ -33,17 +33,17 @@ fn needsBindingWarning(resolver: @TypeOf(backend_tag), source: *const bound_sock
 
 /// Called on bound startup and after a successful interface change.
 pub fn reportBinding(source: *const bound_socket.Source, history: *StatusLog, now: i64) void {
-    const log = std.log.scoped(.dns);
+    const log = @import("../logging.zig").scoped(.dns);
     if (needsBindingWarning(backend_tag, source)) {
         const message = if (blocksSystemLookup(source))
             history.add(now, .warning, "Varuna disabled system DNS for {f}. This build cannot bind getaddrinfo. Use the Linux default (-Ddns=linux) for hostname lookups.", .{source.*})
         else
             history.add(now, .warning, "Varuna cannot apply {f} to system DNS. Hostname lookups may go outside your VPN. " ++
                 "To bind DNS, build with -Ddns=linux and use a DNS server reachable through the selected network.", .{source.*});
-        log.warn("{s}", .{message});
+        log.warn(message, .{});
     } else if (backend_tag == .threadpool) {
         const message = history.add(now, .info, "Torrent network binding removed. The system DNS binding warning no longer applies.", .{});
-        log.info("{s}", .{message});
+        log.info(message, .{});
     }
 }
 

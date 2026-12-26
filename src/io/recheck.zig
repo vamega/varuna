@@ -1,7 +1,7 @@
 const std = @import("std");
 const posix = @import("posix_compat");
 const linux = std.os.linux;
-const log = std.log.scoped(.recheck);
+const log = @import("../logging.zig").scoped(.recheck);
 
 const Bitfield = @import("../bitfield.zig").Bitfield;
 const verify = @import("../storage/verify.zig");
@@ -458,7 +458,7 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
                     .is_recheck = true,
                 },
             ) catch {
-                log.warn("recheck: failed to submit piece {d} to hasher", .{slot.piece_index});
+                log.warn("failed to submit piece to hasher", .{ .piece = slot.piece_index });
                 self.in_flight_hashes -= 1;
                 // submitVerifyEx failed: hasher did NOT take ownership.
                 // finishSlot will free `slot.buf` correctly.
@@ -747,7 +747,7 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
 
             // Plan the verification
             const plan = verify.planPieceVerification(self.allocator, self.session, piece_index) catch {
-                log.warn("recheck: failed to plan piece {d}", .{piece_index});
+                log.warn("failed to plan piece", .{ .piece = piece_index });
                 self.recordV2PieceFailure(piece_index);
                 self.pieces_done += 1;
                 self.checkComplete();
@@ -756,7 +756,7 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
 
             // Allocate scratch buffer for the piece data
             const buf = self.allocator.alloc(u8, plan.piece_length) catch {
-                log.warn("recheck: OOM allocating buffer for piece {d}", .{piece_index});
+                log.warn("out of memory allocating piece buffer", .{ .piece = piece_index });
                 self.recordV2PieceFailure(piece_index);
                 plan.deinit(self.allocator);
                 self.pieces_done += 1;
@@ -795,7 +795,7 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
 
                 const target = buf[span.piece_offset..][0..span.length];
                 const op = self.allocator.create(ReadOp) catch |err| {
-                    log.warn("recheck: ReadOp alloc for piece {d}: {s}", .{ piece_index, @errorName(err) });
+                    log.warn("failed to allocate recheck read", .{ .piece = piece_index, .reason = err });
                     slot.read_failed = true;
                     continue;
                 };
@@ -808,7 +808,7 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
                     .offset = span.file_offset,
                 };
                 slot.read_ops.append(self.allocator, op) catch |err| {
-                    log.warn("recheck: ReadOp track for piece {d}: {s}", .{ piece_index, @errorName(err) });
+                    log.warn("failed to track recheck read", .{ .piece = piece_index, .reason = err });
                     self.allocator.destroy(op);
                     slot.read_failed = true;
                     continue;
@@ -926,7 +926,7 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
 
             const hashes = state.piece_hashes orelse return;
             const valid = verify.verifyV2MerkleRoot(self.allocator, state.pieces_root, hashes, self.session.layout.piece_length) catch |err| {
-                log.warn("recheck: v2 Merkle root verification failed: {s}", .{@errorName(err)});
+                log.warn("recheck: v2 Merkle root verification failed", .{ .reason = err });
                 return;
             };
             if (!valid) return;
@@ -1010,10 +1010,10 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
                     if (self.written.has(piece_index) and !self.complete_pieces.has(piece_index))
                         self.markPieceComplete(piece_index);
                 }
-                if (self.failure == null) log.info("recheck complete: {d}/{d} pieces valid, {d} bytes", .{
-                    self.complete_pieces.count,
-                    self.piece_count,
-                    self.bytes_complete,
+                if (self.failure == null) log.info("recheck complete", .{
+                    .valid_pieces = self.complete_pieces.count,
+                    .pieces = self.piece_count,
+                    .bytes = self.bytes_complete,
                 });
                 if (self.on_complete) |cb| cb(self);
             }

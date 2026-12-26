@@ -2467,9 +2467,7 @@ pub const SimIO = struct {
         // exercises the durability model end-to-end.
         const max_write = if (self.fd_faults.get(op.fd)) |fault| fault.max_write else op.buf.len;
         const buf = op.buf[0..@min(op.buf.len, max_write)];
-        const off: usize = @intCast(op.offset);
         const bytes = buf[0..self.shorten(buf.len, self.config.hostility.short_file)];
-        const end: usize = off + bytes.len;
         const sf = self.getOrPutFileStateForFd(op.fd) catch |err| {
             // Out of memory while creating the entry — surface as EIO
             // through the normal completion path so the caller's error
@@ -2477,6 +2475,8 @@ pub const SimIO = struct {
             const result_err = if (err == error.BadFileDescriptor) err else error.NoSpaceLeft;
             return result_err;
         };
+        const off: usize = if (op.offset == ifc.WriteOp.stream) sf.visibleLen() else @intCast(op.offset);
+        const end: usize = off + bytes.len;
         sf.ensurePending(self.allocator, end) catch {
             return error.NoSpaceLeft;
         };

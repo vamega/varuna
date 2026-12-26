@@ -147,6 +147,7 @@ pub fn findExecutable(shell: *Shell, name: []const u8) !?[]const u8 {
 }
 
 pub const DaemonConfig = struct {
+    log_level: []const u8 = "info",
     ports: DaemonPorts,
     /// Where torrents without a save path go.
     data_dir: []const u8,
@@ -185,6 +186,8 @@ pub fn writeDaemonConfig(shell: *Shell, daemon_dir: []const u8, config: DaemonCo
         \\api_username = "admin"
         \\api_password = "adminadmin"
         \\{s}{s}
+        \\[logging]
+        \\level = "{s}"
         \\[storage]
         \\data_dir = "{s}"
         \\resume_db = "{s}/resume.db"
@@ -205,6 +208,7 @@ pub fn writeDaemonConfig(shell: *Shell, daemon_dir: []const u8, config: DaemonCo
         config.ports.api,
         try listLine(shell, "api_bind", config.api_bind),
         try listLine(shell, "api_device", config.api_device),
+        config.log_level,
         config.data_dir,
         daemon_dir,
         config.ports.peer,

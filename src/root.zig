@@ -1,3 +1,4 @@
+pub const logging = @import("logging.zig");
 pub const app = @import("app.zig");
 pub const bitfield = @import("bitfield.zig");
 pub const config = @import("config.zig");
@@ -24,6 +25,7 @@ pub const torrent = @import("torrent/root.zig");
 // logic. Bit-rotted subsystems stay out and are tracked in Task #9.
 test {
     _ = app;
+    _ = logging;
     _ = bitfield;
     _ = config;
     _ = crypto;

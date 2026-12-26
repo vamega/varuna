@@ -23,7 +23,7 @@ pub const InfoHash = [20]u8;
 pub const TrackerOverride = state_db.TrackerOverride;
 pub const TransferStats = state_db.TransferStats;
 
-const log = std.log.scoped(.torrent_store);
+const log = @import("../logging.zig").scoped(.torrent_store);
 
 /// What the user wants. A torrent that waits in the queue is `running`, and so
 /// is one that an error stopped; see `Torrent.error_message`.
@@ -290,7 +290,7 @@ pub const TorrentStore = struct {
         while (try rows.next()) {
             const key = rows.blob(0);
             preferences.decode(arena, &update, .{ .key = key, .json = rows.blob(1) }) catch |err| {
-                log.err("cannot load saved preference {s}: {t}", .{ key, err });
+                log.err("cannot load saved preference", .{ .preference = key, .reason = err });
                 return err;
             };
         }
@@ -306,7 +306,7 @@ pub const TorrentStore = struct {
         while (try rows.next()) {
             const key = rows.blob(0);
             if (key.len != 20) {
-                log.warn("a torrent has a damaged info-hash of {d} bytes and is left out", .{key.len});
+                log.warn("skipped damaged info hash", .{ .bytes = key.len });
                 continue;
             }
             try result.append(allocator, key[0..20].*);
@@ -354,7 +354,7 @@ pub const TorrentStore = struct {
     pub fn loadRemains(self: *TorrentStore, arena: std.mem.Allocator, info_hash: InfoHash) Remains {
         var remains: Remains = .{};
         self.loadRemainsOf(arena, info_hash, &remains) catch |err| {
-            log.warn("torrent {x}: a part of its row cannot be read: {t}", .{ info_hash, err });
+            log.warn("cannot read part of torrent row", .{ .info_hash = std.fmt.bytesToHex(info_hash, .lower), .reason = err });
         };
         return remains;
     }
@@ -480,7 +480,7 @@ pub const TorrentStore = struct {
             const key = rows.blob(1);
             const save_path = rows.blob(2);
             if (key.len != 20 or save_path.len == 0) {
-                log.warn("the files of a removed torrent stay, because its row {d} is damaged", .{rows.int(0)});
+                log.warn("kept files because removal row is damaged", .{ .row_id = rows.int(0) });
                 continue;
             }
             try result.append(arena, .{

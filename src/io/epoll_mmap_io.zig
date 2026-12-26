@@ -925,7 +925,7 @@ pub const EpollMmapIO = struct {
 
     pub fn write(self: *EpollMmapIO, op: ifc.WriteOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
         try self.armCompletion(c, .{ .write = op }, ud, cb);
-        if (op.may_lack_space) return self.submitBlockingOp(.{ .write = op }, c);
+        if (op.may_lack_space or op.offset == ifc.WriteOp.stream) return self.submitBlockingOp(.{ .write = op }, c);
         if (self.file_mappings.get(op.fd)) |entry| {
             const offset_us: usize = @intCast(op.offset);
             const required = offset_us + op.buf.len;

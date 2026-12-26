@@ -10,7 +10,7 @@
 //! that moment would make it wrong.
 
 const std = @import("std");
-const log = std.log.scoped(.file_space);
+const log = @import("../logging.zig").scoped(.file_space);
 const posix = @import("posix_compat");
 const disk_space = @import("../storage/disk_space.zig");
 const disk_failure = @import("disk_failure.zig");
@@ -58,7 +58,7 @@ pub fn allocateWanted(el: anytype, torrent_id: TorrentId, space: []FileSpace) vo
     for (space, 0..) |*file, index| {
         if (!file.wanted or file.state != .sparse) continue;
         el.file_space.waiting.append(el.allocator, .{ .torrent_id = torrent_id, .file_index = @intCast(index) }) catch {
-            log.warn("torrent {d}: no memory to reserve space for file {d}", .{ torrent_id, index });
+            log.warn("no memory to reserve file space", .{ .torrent_id = torrent_id, .file_index = index });
             return;
         };
         file.state = .allocating;

@@ -2,7 +2,7 @@ const std = @import("std");
 const posix = @import("posix_compat");
 const net = @import("net_compat");
 const linux = std.os.linux;
-const log = std.log.scoped(.metadata_handler);
+const log = @import("../logging.zig").scoped(.metadata_handler);
 
 const types = @import("types.zig");
 
@@ -237,7 +237,7 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
                     continue;
                 };
                 if (now - since < patience_s) continue;
-                log.debug("metadata: peer {f} took too long ({s})", .{ self.peers.items[slot.peer_idx], @tagName(slot.state) });
+                log.debug("metadata peer timed out", .{ .address = self.peers.items[slot.peer_idx], .state = @tagName(slot.state) });
                 self.releaseSlot(@intCast(i));
             }
         }
@@ -281,7 +281,10 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
         pub fn utpEnded(self: *Self, slot_idx: u8) void {
             self.enterLifecycle();
             defer self.leaveLifecycle();
-            log.debug("metadata: uTP connection to {f} ended in {t}", .{ self.peers.items[self.slots[slot_idx].peer_idx], self.slots[slot_idx].state });
+            log.debug("metadata uTP connection ended", .{
+                .address = self.peers.items[self.slots[slot_idx].peer_idx],
+                .state = self.slots[slot_idx].state,
+            });
             self.releaseSlot(slot_idx);
         }
 
@@ -394,10 +397,7 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
             }
             const fd = switch (result) {
                 .socket => |r| r catch {
-                    log.debug(
-                        "metadata: failed to create socket for peer {d}",
-                        .{slot.peer_idx},
-                    );
+                    log.debug("failed to create metadata socket", .{ .peer_index = slot.peer_idx });
                     self.releaseSlot(slot_idx);
                     return .disarm;
                 },
@@ -440,10 +440,7 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
                 else => failed = error.UnexpectedSocketSetupCompletion,
             }
             if (failed) |err| {
-                log.debug("metadata: socket tuning {s} failed: {s}", .{
-                    @tagName(slot.socket_setup_stage),
-                    @errorName(err),
-                });
+                log.debug("metadata socket tuning failed", .{ .stage = @tagName(slot.socket_setup_stage), .reason = err });
             }
 
             self.submitNextSocketSetup(slot) catch {
@@ -648,7 +645,7 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
 
             if (dial.transport == .utp) {
                 slot.utp_slot = utp_handler.dial(self.event_loop.?, addr) catch |err| {
-                    log.debug("metadata: no uTP connection to {f}: {t}", .{ addr, err });
+                    log.debug("no metadata uTP connection", .{ .address = addr, .reason = err });
                     self.releaseSlot(slot_idx);
                     return;
                 };
@@ -680,7 +677,7 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
 
         fn onConnectComplete(self: *Self, slot: *Slot, slot_idx: u8, res: i32) void {
             if (res < 0) {
-                log.debug("metadata: connect failed for peer {d} (errno={d})", .{ slot.peer_idx, -res });
+                log.debug("metadata connect failed", .{ .peer_index = slot.peer_idx, .errno = -res });
                 self.releaseSlot(slot_idx);
                 return;
             }
@@ -712,7 +709,7 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
                     self.sendHandshake(slot, slot_idx);
                 },
                 .failed => |err| {
-                    log.debug("metadata: no encryption with {f}: {t}", .{ self.peers.items[slot.peer_idx], err });
+                    log.debug("metadata encryption failed", .{ .address = self.peers.items[slot.peer_idx], .reason = err });
                     self.releaseSlot(slot_idx);
                 },
             }
@@ -720,7 +717,7 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
 
         fn redialWithNewKey(self: *Self, slot: *Slot, slot_idx: u8) void {
             const dial: Dial = .{ .peer_idx = slot.peer_idx, .transport = slot.transport, .is_plaintext = false };
-            log.debug("metadata: dialing {f} again for another MSE key", .{self.peers.items[dial.peer_idx]});
+            log.debug("redialing for another MSE key", .{ .address = self.peers.items[dial.peer_idx] });
             // Without a handshake, `releaseSlot` does not blame the encryption.
             self.allocator.destroy(slot.mse_handshake.?);
             slot.mse_handshake = null;
@@ -750,7 +747,7 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
 
         fn onSendComplete(self: *Self, slot: *Slot, slot_idx: u8, res: i32) void {
             if (res <= 0) {
-                log.debug("metadata: send failed for peer {d} (res={d})", .{ slot.peer_idx, res });
+                log.debug("metadata send failed", .{ .peer_index = slot.peer_idx, .result = res });
                 self.releaseSlot(slot_idx);
                 return;
             }
@@ -798,7 +795,7 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
 
         fn onRecvComplete(self: *Self, slot: *Slot, slot_idx: u8, res: i32) void {
             if (res <= 0) {
-                log.debug("metadata: {f} closed the connection in {t} (res={d})", .{ self.peers.items[slot.peer_idx], slot.state, res });
+                log.debug("metadata peer closed connection", .{ .address = self.peers.items[slot.peer_idx], .state = slot.state, .result = res });
                 self.releaseSlot(slot_idx);
                 return;
             }
@@ -843,7 +840,7 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
             if (recv_buf[0] != pw.protocol_length or
                 !std.mem.eql(u8, recv_buf[1..20], pw.protocol_string))
             {
-                log.debug("metadata: invalid handshake from peer {d}", .{slot.peer_idx});
+                log.debug("invalid metadata handshake", .{ .peer_index = slot.peer_idx });
                 self.releaseSlot(slot_idx);
                 return;
             }
@@ -851,7 +848,7 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
             slot.waiting_since = null;
 
             if (!std.mem.eql(u8, recv_buf[28..48], &self.info_hash) or std.mem.eql(u8, recv_buf[48..68], &self.peer_id)) {
-                log.debug("metadata: peer {d} has another torrent, or is this client", .{slot.peer_idx});
+                log.debug("metadata peer has another torrent or is this client", .{ .peer_index = slot.peer_idx });
                 self.releaseSlot(slot_idx);
                 return;
             }
@@ -860,7 +857,7 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
             var reserved: [8]u8 = undefined;
             @memcpy(&reserved, recv_buf[20..28]);
             if (!ext.supportsExtensions(reserved)) {
-                log.debug("metadata: peer {d} does not support BEP 10", .{slot.peer_idx});
+                log.debug("metadata peer does not support BEP 10", .{ .peer_index = slot.peer_idx });
                 self.releaseSlot(slot_idx);
                 return;
             }
@@ -912,7 +909,7 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
                     slot.recv_expected = 4;
                     slot.msgs_skipped += 1;
                     if (slot.msgs_skipped > 50) {
-                        log.debug("metadata: too many non-matching messages from peer {d}", .{slot.peer_idx});
+                        log.debug("too many non-matching messages", .{ .peer_index = slot.peer_idx });
                         self.releaseSlot(slot_idx);
                         return;
                     }
@@ -921,14 +918,14 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
                 }
 
                 if (msg_len > pw.max_message_length) {
-                    log.debug("metadata: message too large from peer {d}: {d}", .{ slot.peer_idx, msg_len });
+                    log.debug("metadata message too large", .{ .peer_index = slot.peer_idx, .bytes = msg_len });
                     self.releaseSlot(slot_idx);
                     return;
                 }
 
                 // Check that message body fits in our recv buffer (after the 4-byte header)
                 if (msg_len > recv_buf_size - 4) {
-                    log.debug("metadata: message too large for buffer from peer {d}: {d}", .{ slot.peer_idx, msg_len });
+                    log.debug("metadata message too large for buffer", .{ .peer_index = slot.peer_idx, .bytes = msg_len });
                     self.releaseSlot(slot_idx);
                     return;
                 }
@@ -956,7 +953,7 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
                 // Not an extension message -- skip and read next
                 slot.msgs_skipped += 1;
                 if (slot.msgs_skipped > 50) {
-                    log.debug("metadata: too many non-extension messages from peer {d}", .{slot.peer_idx});
+                    log.debug("too many non-extension messages", .{ .peer_index = slot.peer_idx });
                     self.releaseSlot(slot_idx);
                     return;
                 }
@@ -996,20 +993,20 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
 
         fn processExtHandshake(self: *Self, slot: *Slot, slot_idx: u8, payload: []const u8) void {
             const result = ext.decodeExtensionHandshake(payload) catch {
-                log.debug("metadata: invalid extension handshake from peer {d}", .{slot.peer_idx});
+                log.debug("invalid extension handshake", .{ .peer_index = slot.peer_idx });
                 self.releaseSlot(slot_idx);
                 return;
             };
 
             slot.ut_metadata_id = result.extensions.ut_metadata;
             if (slot.ut_metadata_id == 0) {
-                log.debug("metadata: peer {d} does not support ut_metadata", .{slot.peer_idx});
+                log.debug("peer does not support ut_metadata", .{ .peer_index = slot.peer_idx });
                 self.releaseSlot(slot_idx);
                 return;
             }
 
             if (result.metadata_size == 0) {
-                log.debug("metadata: peer {d} did not report metadata_size", .{slot.peer_idx});
+                log.debug("peer did not report metadata_size", .{ .peer_index = slot.peer_idx });
                 self.releaseSlot(slot_idx);
                 return;
             }
@@ -1018,13 +1015,15 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
             self.peers_with_metadata += 1;
 
             slot.assembler.?.setSize(result.metadata_size) catch {
-                log.debug("metadata: invalid metadata size from peer {d}: {d}", .{ slot.peer_idx, result.metadata_size });
+                log.debug("invalid metadata size", .{ .peer_index = slot.peer_idx, .bytes = result.metadata_size });
                 self.releaseSlot(slot_idx);
                 return;
             };
 
-            log.debug("metadata: peer {d} has ut_metadata={d}, size={d}", .{
-                slot.peer_idx, slot.ut_metadata_id, result.metadata_size,
+            log.debug("peer reported metadata", .{
+                .peer_index = slot.peer_idx,
+                .ut_metadata = slot.ut_metadata_id,
+                .bytes = result.metadata_size,
             });
 
             // Request first needed piece
@@ -1033,7 +1032,7 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
 
         fn processPieceResponse(self: *Self, slot: *Slot, slot_idx: u8, payload: []const u8) void {
             const meta_msg = ut_metadata.decode(self.allocator, payload) catch {
-                log.debug("metadata: invalid ut_metadata message from peer {d}", .{slot.peer_idx});
+                log.debug("invalid ut_metadata message", .{ .peer_index = slot.peer_idx });
                 self.releaseSlot(slot_idx);
                 return;
             };
@@ -1059,25 +1058,23 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
                     const piece_data = payload[meta_msg.data_offset..];
                     const assembler = &slot.assembler.?;
                     _ = assembler.addPiece(meta_msg.piece, piece_data) catch |err| {
-                        log.debug("metadata: failed to add piece {d} from peer {d}: {s}", .{
-                            meta_msg.piece, slot.peer_idx, @errorName(err),
-                        });
+                        log.debug("failed to add metadata piece", .{ .piece = meta_msg.piece, .peer_index = slot.peer_idx, .reason = err });
                         self.releaseSlot(slot_idx);
                         return;
                     };
 
                     slot.waiting_since = null;
-                    log.debug("metadata: got piece {d}/{d} from peer {d}", .{
-                        assembler.pieces_received,
-                        assembler.piece_count,
-                        slot.peer_idx,
+                    log.debug("received metadata piece", .{
+                        .pieces_received = assembler.pieces_received,
+                        .pieces = assembler.piece_count,
+                        .peer_index = slot.peer_idx,
                     });
 
                     // Request next piece from this peer
                     self.requestNextPiece(slot, slot_idx);
                 },
                 .reject => {
-                    log.debug("metadata: peer {d} rejected piece {d}", .{ slot.peer_idx, meta_msg.piece });
+                    log.debug("peer rejected metadata piece", .{ .peer_index = slot.peer_idx, .piece = meta_msg.piece });
                     self.releaseSlot(slot_idx);
                 },
                 .request => {
@@ -1137,7 +1134,7 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
         fn verifyAndComplete(self: *Self, slot: *Slot, slot_idx: u8) void {
             const assembler = &slot.assembler.?;
             const verified = assembler.verify() catch {
-                log.warn("metadata from {f} has the wrong hash", .{self.peers.items[slot.peer_idx]});
+                log.warn("metadata has the wrong hash", .{ .address = self.peers.items[slot.peer_idx] });
                 self.releaseSlot(slot_idx);
                 return;
             };
@@ -1146,10 +1143,10 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
                 return;
             };
 
-            log.info("metadata downloaded: {d} bytes, {d} pieces, {d} peers tried", .{
-                assembler.total_size,
-                assembler.piece_count,
-                self.peers_attempted,
+            log.info("metadata downloaded", .{
+                .bytes = assembler.total_size,
+                .pieces = assembler.piece_count,
+                .peers_tried = self.peers_attempted,
             });
 
             self.result_bytes = info_bytes;
@@ -1249,7 +1246,7 @@ pub fn AsyncMetadataFetchOf(comptime IO: type) type {
                 }
             }
             if (self.active_slots > 0 or self.next_peer_idx < self.peers.items.len or self.retries.items.len > 0) return;
-            log.info("metadata: no peer left to ask, {d} tried", .{self.peers_attempted});
+            log.info("no metadata peer left to ask", .{ .peers_tried = self.peers_attempted });
             self.finish();
         }
 

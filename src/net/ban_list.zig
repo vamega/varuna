@@ -3,7 +3,6 @@ const Clock = @import("../runtime/clock.zig").Clock;
 const net = @import("net_compat");
 const posix = @import("posix_compat");
 const sync = @import("sync_compat");
-const log = std.log.scoped(.ban_list);
 
 /// Thread-safe ban list for peer IP filtering.
 /// Supports individual IP bans (O(1) lookup via hash map) and

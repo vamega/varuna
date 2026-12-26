@@ -2,7 +2,7 @@ const std = @import("std");
 const Clock = @import("../runtime/clock.zig").Clock;
 const net = @import("net_compat");
 const posix = @import("posix_compat");
-const log = std.log.scoped(.dht);
+const log = @import("../logging.zig").scoped(.dht);
 const address = @import("../net/address.zig");
 const node_id = @import("node_id.zig");
 const NodeId = node_id.NodeId;
@@ -646,7 +646,7 @@ pub const DhtEngine = struct {
         if (data.len < 2 or data[0] != 'd') return;
 
         const msg = krpc.parse(data) catch {
-            log.debug("malformed KRPC from {f}", .{sender});
+            log.debug("malformed KRPC", .{ .address = sender });
             return;
         };
 
@@ -743,7 +743,7 @@ pub const DhtEngine = struct {
         while (self.searches_running < maxSearchesRunning(self.packetsPerSecond()) and self.hasCredit()) {
             const search = self.nextSearch(now) orelse return;
             self.getPeers(search.hash) catch |err| {
-                log.debug("getPeers for {x} failed: {s}", .{ search.hash[0..4].*, @errorName(err) });
+                log.debug("get_peers failed", .{ .hash_prefix = std.fmt.bytesToHex(search.hash[0..4].*, .lower), .reason = err });
                 return;
             };
             self.last_turn_was_new = search.queue == .new;
@@ -906,7 +906,7 @@ pub const DhtEngine = struct {
     }
 
     fn logNoSearch(hash: [20]u8, err: anyerror) void {
-        log.warn("cannot search for {x}: {s}", .{ hash[0..4].*, @errorName(err) });
+        log.warn("cannot start peer search", .{ .hash_prefix = std.fmt.bytesToHex(hash[0..4].*, .lower), .reason = err });
     }
 
     fn addSearch(self: *DhtEngine, hash: [20]u8, queue: Search.Queue, waiting_since: i64) !void {
@@ -1164,7 +1164,10 @@ pub const DhtEngine = struct {
         const len = krpc.encodePingResponse(&buf, q.transaction_id, self.own_id) catch return;
         self.queueSend(buf[0..len], sender);
 
-        log.debug("accepted announce_peer from {f} for hash {x}", .{ peer_addr, info_hash[0..4].* });
+        log.debug("accepted announce_peer", .{
+            .address = peer_addr,
+            .hash_prefix = std.fmt.bytesToHex(info_hash[0..4].*, .lower),
+        });
     }
 
     fn sendError(self: *DhtEngine, txn_id: []const u8, code: u32, message: []const u8, sender: net.Address) void {
@@ -1180,7 +1183,7 @@ pub const DhtEngine = struct {
 
         // Find and remove the pending query
         const pending = self.findAndRemovePending(r.transaction_id, sender) orelse {
-            log.debug("response for unknown txn from {f}", .{sender});
+            log.debug("response for unknown transaction", .{ .address = sender });
             return;
         };
         self.last_answer = now;
@@ -1203,7 +1206,7 @@ pub const DhtEngine = struct {
         if (self.bootstrap_pending and self.table.usableNodeCount() >= routing_table.K) {
             self.bootstrapped = true;
             self.bootstrap_pending = false;
-            log.info("DHT bootstrap complete: {d} nodes", .{self.table.nodeCount()});
+            log.info("DHT bootstrap complete", .{ .nodes = self.table.nodeCount() });
         }
 
         // If this was part of a lookup, feed the response
@@ -1277,7 +1280,7 @@ pub const DhtEngine = struct {
 
     fn handleError(self: *DhtEngine, e: krpc.Error, sender: net.Address) void {
         _ = self;
-        log.debug("KRPC error from {f}: [{d}] {s}", .{ sender, e.code, e.message });
+        log.debug("KRPC error", .{ .address = sender, .code = e.code, .detail = e.message });
     }
 
     // ── Lookup driving ──────────────────────────────────
@@ -1428,10 +1431,10 @@ pub const DhtEngine = struct {
                 self.queueSend(buf[0..len], closest[i].address);
             }
 
-            log.info("get_peers for {x}: {d} peers, {d} nodes queried", .{
-                lk.target[0..4].*,
-                peers.len,
-                lk.candidate_count,
+            log.info("get_peers complete", .{
+                .hash_prefix = std.fmt.bytesToHex(lk.target[0..4].*, .lower),
+                .peers = peers.len,
+                .nodes = lk.candidate_count,
             });
         }
 
@@ -1460,7 +1463,7 @@ pub const DhtEngine = struct {
 
         for (targets) |target| {
             const idx = self.beginLookup(target, .find_node) catch |err| {
-                log.debug("no DHT bootstrap lookup: {s}", .{@errorName(err)});
+                log.debug("no DHT bootstrap lookup", .{ .reason = err });
                 break;
             };
             // Send to ALL candidates during bootstrap (not just alpha=3)
@@ -1514,7 +1517,7 @@ pub const DhtEngine = struct {
         const target = node_id.randomIdInBucket(self.random, self.own_id, bucket_idx);
 
         const idx = self.beginLookup(target, .find_node) catch |err| {
-            log.debug("no DHT refresh lookup: {s}", .{@errorName(err)});
+            log.debug("no DHT refresh lookup", .{ .reason = err });
             return;
         };
         self.sendLookupQueries(idx);
@@ -1535,7 +1538,7 @@ pub const DhtEngine = struct {
 
     fn queueSend(self: *DhtEngine, data: []const u8, remote: net.Address) void {
         if (self.send_queue.items.len >= max_send_queue) {
-            log.debug("DHT send queue full at {d} packets, dropping packet", .{max_send_queue});
+            log.debug("DHT send queue full, dropping packet", .{ .capacity = max_send_queue });
             return;
         }
 
@@ -1552,7 +1555,7 @@ pub const DhtEngine = struct {
     fn emitPeerResult(self: *DhtEngine, info_hash: [20]u8, peers: []net.Address) void {
         if (self.peer_results.items.len >= max_peer_result_queue) {
             self.allocator.free(peers);
-            log.debug("DHT peer result queue full at {d} batches, dropping result", .{max_peer_result_queue});
+            log.debug("DHT peer result queue full, dropping result", .{ .capacity = max_peer_result_queue });
             return;
         }
 
@@ -1612,7 +1615,7 @@ pub const DhtEngine = struct {
 
     fn addPending(self: *DhtEngine, query: PendingQuery) bool {
         self.pending.add(self.allocator, query) catch |err| {
-            log.warn("cannot wait for one more DHT answer: {s}", .{@errorName(err)});
+            log.warn("cannot wait for one more DHT answer", .{ .reason = err });
             return false;
         };
         return true;

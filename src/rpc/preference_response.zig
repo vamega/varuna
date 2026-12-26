@@ -5,13 +5,13 @@ const preferences = @import("../daemon/preferences.zig");
 const store = @import("../storage/torrent_store_writer.zig");
 const Clock = @import("../runtime/clock.zig").Clock;
 
-const log = std.log.scoped(.preferences);
+const log = @import("../logging.zig").scoped(.preferences);
 
 const not_saved: server.Response = .{ .status = 503, .body = "{\"error\":\"Preferences took effect but could not be saved\"}" };
 
 pub fn respond(manager: anytype, allocator: std.mem.Allocator, update: preferences.Update, body: []const u8, content_type: []const u8) server.Response {
     const ticket = manager.savePreferences(update) catch |err| {
-        log.warn("preferences took effect but could not be saved: {t}", .{err});
+        log.warn("preferences took effect but could not be saved", .{ .reason = err });
         return not_saved;
     } orelse return .{ .body = body, .content_type = content_type };
     const writer = manager.store_writer.?;

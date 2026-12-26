@@ -9,7 +9,7 @@ const Source = @import("bound_socket.zig").Source;
 const ifc = @import("io_interface.zig");
 const resolv = @import("dns_resolv_conf.zig");
 const Allocator = std.mem.Allocator;
-const log = std.log.scoped(.dns);
+const log = @import("../logging.zig").scoped(.dns);
 
 pub const Snapshot = struct {
     hosts: Hosts = .{},
@@ -240,7 +240,7 @@ pub fn FilesOf(comptime IO: type) type {
                         file.phase = .probe;
                     }
                     return file.advance(owner, table) catch |err| {
-                        if (!file.warned) log.warn("cannot refresh {s}: {t}", .{ file.path, err });
+                        if (!file.warned) log.warn("cannot refresh resolver file", .{ .path = file.path, .reason = err });
                         file.warned = true;
                         file.next.deinit(owner.allocator);
                         file.next = .{};

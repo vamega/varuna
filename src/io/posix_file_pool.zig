@@ -620,6 +620,7 @@ fn executeRead(op: ifc.ReadOp) anyerror!usize {
 }
 
 fn executeWrite(op: ifc.WriteOp) anyerror!usize {
+    if (op.offset == ifc.WriteOp.stream) return posix.write(op.fd, op.buf);
     return posix.pwrite(op.fd, op.buf, op.offset);
 }
 

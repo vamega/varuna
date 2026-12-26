@@ -1,6 +1,6 @@
 const std = @import("std");
 const posix = @import("posix_compat");
-const log = std.log.scoped(.event_loop);
+const log = @import("../logging.zig").scoped(.protocol);
 const pw = @import("../net/peer_wire.zig");
 const ext = @import("../net/extensions.zig");
 const pex_mod = @import("../net/pex.zig");
@@ -204,7 +204,7 @@ pub fn processMessage(self: anytype, slot: u16) void {
                                 policy.completePieceDownload(self, slot);
                             } else {
                                 policy.tryFillPipeline(self, slot) catch |err| {
-                                    log.debug("pipeline refill failed for slot {d}: {s}", .{ slot, @errorName(err) });
+                                    log.debug("pipeline refill failed", .{ .slot = slot, .reason = err });
                                 };
                             }
                         } else if (peer.inflight_requests == 0 and !dp.isComplete()) {
@@ -219,7 +219,7 @@ pub fn processMessage(self: anytype, slot: u16) void {
                             // spirit of windesk 2c3fb95 without breaking the
                             // sim_multi_source_eventloop fairness assertions.
                             policy.tryFillPipeline(self, slot) catch |err| {
-                                log.debug("pipeline refill failed after dup-drain for slot {d}: {s}", .{ slot, @errorName(err) });
+                                log.debug("pipeline refill failed after draining duplicates", .{ .slot = slot, .reason = err });
                             };
                         }
                     } else if (peer.piece_buf) |pbuf| {
@@ -237,7 +237,7 @@ pub fn processMessage(self: anytype, slot: u16) void {
                                 policy.completePieceDownload(self, slot);
                             } else {
                                 policy.tryFillPipeline(self, slot) catch |err| {
-                                    log.debug("pipeline refill failed for slot {d}: {s}", .{ slot, @errorName(err) });
+                                    log.debug("pipeline refill failed", .{ .slot = slot, .reason = err });
                                 };
                             }
                         }
@@ -293,25 +293,25 @@ pub fn processMessage(self: anytype, slot: u16) void {
             if (sub_id == ext.handshake_sub_id) {
                 // Extension handshake: parse peer's extension map
                 const result = ext.decodeExtensionHandshake(ext_payload) catch {
-                    log.debug("slot {d}: failed to decode extension handshake", .{slot});
+                    log.debug("failed to decode extension handshake", .{ .slot = slot });
                     return;
                 };
                 peer.extension_ids = result.extensions;
                 // BEP 21: store upload_only (partial seed) flag
                 peer.upload_only = result.upload_only;
-                log.debug("slot {d}: peer extensions: ut_metadata={d} ut_pex={d} upload_only={} client={s}", .{
-                    slot,
-                    result.extensions.ut_metadata,
-                    result.extensions.ut_pex,
-                    result.upload_only,
-                    result.client,
+                log.debug("peer extensions", .{
+                    .slot = slot,
+                    .ut_metadata = result.extensions.ut_metadata,
+                    .ut_pex = result.extensions.ut_pex,
+                    .upload_only = result.upload_only,
+                    .client = result.client,
                 });
             } else {
                 // BEP 27: reject PEX messages for private torrents
                 if (ext.isLocalUtPexMessage(sub_id)) {
                     const is_private = if (self.getTorrentContext(peer.torrent_id)) |tc| tc.is_private else false;
                     if (is_private or !self.pex_enabled) {
-                        log.debug("slot {d}: ignoring ut_pex message (private={} pex_enabled={})", .{ slot, is_private, self.pex_enabled });
+                        log.debug("ignoring ut_pex message", .{ .slot = slot, .private = is_private, .pex_enabled = self.pex_enabled });
                         return;
                     }
                     // BEP 11: handle PEX message
@@ -324,9 +324,7 @@ pub fn processMessage(self: anytype, slot: u16) void {
                     return;
                 }
                 // Extension-specific message -- stub for future handlers
-                log.debug("slot {d}: unhandled extension message sub_id={d} len={d}", .{
-                    slot, sub_id, ext_payload.len,
-                });
+                log.debug("unhandled extension message", .{ .slot = slot, .sub_id = sub_id, .bytes = ext_payload.len });
             }
         },
         else => {},
@@ -343,7 +341,7 @@ pub fn handleUtMetadata(self: anytype, slot: u16, ext_payload: []const u8) void 
     const peer = &self.peers[slot];
 
     const msg = ut_metadata.decode(self.allocator, ext_payload) catch {
-        log.debug("slot {d}: failed to decode ut_metadata message", .{slot});
+        log.debug("failed to decode ut_metadata message", .{ .slot = slot });
         return;
     };
 
@@ -407,10 +405,7 @@ pub fn handleUtMetadata(self: anytype, slot: u16, ext_payload: []const u8) void 
         .data, .reject => {
             // These are only relevant during metadata fetch (background thread).
             // In the event loop context, ignore them.
-            log.debug("slot {d}: unexpected ut_metadata {s} message", .{
-                slot,
-                if (msg.msg_type == .data) "data" else "reject",
-            });
+            log.debug("unexpected ut_metadata message", .{ .slot = slot, .kind = if (msg.msg_type == .data) "data" else "reject" });
         },
     }
 }
@@ -533,16 +528,14 @@ fn handlePexMessage(self: anytype, slot: u16, payload: []const u8) void {
     const peer = &self.peers[slot];
 
     var msg = pex_mod.parsePexMessage(self.allocator, payload) catch {
-        log.debug("slot {d}: failed to parse PEX message", .{slot});
+        log.debug("failed to parse PEX message", .{ .slot = slot });
         return;
     };
     defer msg.deinit(self.allocator);
 
     if (msg.added.len == 0 and msg.dropped.len == 0) return;
 
-    log.debug("slot {d}: PEX message: {d} added, {d} dropped", .{
-        slot, msg.added.len, msg.dropped.len,
-    });
+    log.debug("received PEX message", .{ .slot = slot, .added = msg.added.len, .dropped = msg.dropped.len });
 
     // BEP 11: attempt connections to newly discovered peers.
     // Only for non-private torrents (already checked by caller).
@@ -594,7 +587,7 @@ pub fn submitPexMessage(self: anytype, slot: u16) !void {
         defer self.allocator.free(frame);
         try utp_handler.utpSendData(self, slot, frame);
         peer_pex.last_pex_time = self.clock.now();
-        log.debug("slot {d}: sent PEX message", .{slot});
+        log.debug("sent PEX message", .{ .slot = slot });
         return;
     }
 
@@ -605,7 +598,7 @@ pub fn submitPexMessage(self: anytype, slot: u16) !void {
     self.submitPendingSend(ps);
     peer_pex.last_pex_time = self.clock.now();
 
-    log.debug("slot {d}: sent PEX message", .{slot});
+    log.debug("sent PEX message", .{ .slot = slot });
 }
 
 /// Helper: if we aren't already interested and the peer advertises at least one

@@ -328,3 +328,27 @@ test "DNS Varlink never returns a different link and preserves every address oct
         }
     }.property);
 }
+
+test "structured logging keeps arbitrary peer text in one record" {
+    try harness.check(@src(), struct {
+        fn property(tc: *TestCase) !void {
+            const text = try tc.draw(inputs.Text{});
+            try harness.call(tc, max_bytes, check, .{ tc, text });
+        }
+
+        fn check(a: Allocator, tc: *TestCase, text: []const u8) !void {
+            const logging = varuna.logging;
+            var buf: [logging.line_size]u8 = undefined;
+            for ([_]logging.Format{ .json, .logfmt }) |format| {
+                const line = logging.encode(&buf, format, 0, .info, "peer", "handshake", .{ .client = text });
+                try tc.expectEqual(@as(usize, 1), std.mem.countScalar(u8, line, '\n'));
+                try std.testing.expect(std.unicode.utf8ValidateSlice(line));
+                if (format == .json) {
+                    const parsed = try std.json.parseFromSlice(std.json.Value, a, line, .{});
+                    defer parsed.deinit();
+                    if (std.unicode.utf8ValidateSlice(text)) try tc.expectEqualSlices(u8, text, parsed.value.object.get("client").?.string);
+                }
+            }
+        }
+    }.property);
+}

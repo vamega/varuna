@@ -6,7 +6,7 @@ const std = @import("std");
 const posix = @import("posix_compat");
 const linux = std.os.linux;
 const ifc = @import("io_interface.zig");
-const log = std.log.scoped(.data_files);
+const log = @import("../logging.zig").scoped(.data_files);
 const Key = posix.fd_t;
 const Allocator = std.mem.Allocator;
 const start_threads_max = 8;
@@ -274,7 +274,7 @@ pub fn Pool(comptime IO: type) type {
         fn discard(self: *Self, h: *Handle, err: ?anyerror) void {
             if (err) |reason| {
                 self.entry(h.key).failed = reason;
-                log.warn("data file {s}: {s}", .{ self.entry(h.key).path, @errorName(reason) });
+                log.warn("data file unavailable", .{ .path = self.entry(h.key).path, .reason = reason });
             }
             h.dirty = false;
             h.phase = .ready;

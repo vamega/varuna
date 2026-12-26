@@ -1,7 +1,7 @@
 const std = @import("std");
 const posix = @import("posix_compat");
 const net = @import("net_compat");
-const log = std.log.scoped(.event_loop);
+const log = @import("../logging.zig").scoped(.peer_policy);
 const Bitfield = @import("../bitfield.zig").Bitfield;
 const pex_mod = @import("../net/pex.zig");
 const EventLoop = @import("event_loop.zig").EventLoop;
@@ -129,7 +129,7 @@ fn refillWaitingPeers(self: anytype) void {
         if (peer.state != .active_recv_header and peer.state != .active_recv_body) continue;
         if (peer.current_piece == null or peer.peer_choking or peer.inflight_requests > 0) continue;
         tryFillPipeline(self, slot) catch |err| {
-            log.debug("refill failed for slot {d}: {s}", .{ slot, @errorName(err) });
+            log.debug("pipeline refill failed", .{ .slot = slot, .reason = err });
         };
         if (peer.inflight_requests > 0) self.refill_turn = (first + n + 1) % count;
     }
@@ -837,7 +837,7 @@ pub fn settleRequests(self: anytype, dp: *const DownloadingPiece, asked: [2]?u16
         var message: [request_size]u8 = undefined;
         writeRequestMsg(&message, req);
         protocol.submitMessage(self, debtor, 8, message[5..]) catch |err| {
-            log.debug("cancel for slot {d} failed: {s}", .{ debtor, @errorName(err) });
+            log.debug("cancel failed", .{ .slot = debtor, .reason = err });
         };
     }
 }
@@ -1032,7 +1032,7 @@ pub fn completePieceDownload(self: anytype, slot: u16) void {
     }
 
     const hash, var options = expectedHash(tc, piece_index) orelse {
-        log.debug("torrent {d}: the hash of piece {d} is not known", .{ peer.torrent_id, piece_index });
+        log.debug("piece hash unknown", .{ .torrent_id = peer.torrent_id, .piece = piece_index });
         cleanupCompletionFailure(self, peer, dp, piece_index);
         return;
     };
@@ -1298,8 +1298,11 @@ pub fn processHashResults(self: anytype) void {
                 const peer = contributor.?;
                 const should_ban = penalizePeerTrust(peer);
                 if (should_ban) {
-                    log.warn("banning peer {f} (slot {d}): trust_points={d}, hashfails={d}", .{
-                        peer.address, result.slot, peer.trust_points, peer.hashfails,
+                    log.warn("banning peer", .{
+                        .address = peer.address,
+                        .slot = result.slot,
+                        .trust_points = peer.trust_points,
+                        .hashfails = peer.hashfails,
                     });
                     self.banBadPeer(peer.address, "smart ban: too many hash failures");
                     self.removePeer(result.slot);
@@ -1551,7 +1554,7 @@ pub fn checkPex(self: anytype) void {
             }
 
             protocol.submitPexMessage(self, pi) catch |err| {
-                log.debug("PEX send to slot {d}: {s}", .{ pi, @errorName(err) });
+                log.debug("PEX send failed", .{ .slot = pi, .reason = err });
             };
         }
     }
@@ -1638,9 +1641,9 @@ pub fn checkPartialSeed(self: anytype) void {
         tc.upload_only = should_be_upload_only;
 
         if (should_be_upload_only) {
-            log.info("torrent {d}: became partial seed (upload_only)", .{tid});
+            log.info("became partial seed", .{ .torrent_id = tid });
         } else {
-            log.info("torrent {d}: no longer partial seed", .{tid});
+            log.info("no longer partial seed", .{ .torrent_id = tid });
         }
 
         // Re-send extension handshake to all connected peers for this torrent
@@ -1653,7 +1656,7 @@ pub fn checkPartialSeed(self: anytype) void {
             if (peer.send_pending) continue;
 
             protocol.submitExtensionHandshake(self, pi) catch |err| {
-                log.debug("BEP 21 ext handshake resend to slot {d}: {s}", .{ pi, @errorName(err) });
+                log.debug("BEP 21 handshake resend failed", .{ .slot = pi, .reason = err });
             };
         }
     }
@@ -1788,7 +1791,7 @@ pub fn smartBanCorruptPeers(self: anytype, bad_peers: []const net.Address) void 
 
     for (bad_peers) |addr| {
         self.banBadPeer(addr, "smart ban: sent corrupt block in failed piece");
-        log.warn("smart ban: banned {f} for sending corrupt blocks", .{addr});
+        log.warn("smart ban for sending corrupt blocks", .{ .address = addr });
 
         // Disconnect any currently-connected peer with this address.
         for (self.peers, 0..) |*p, i| {

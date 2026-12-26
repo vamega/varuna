@@ -279,6 +279,7 @@ const Daemon = struct {
                 .api_bind = config.api_bind,
                 .api_device = config.api_device,
                 .transport = @tagName(config.transport),
+                .log_level = "debug",
                 // The witness reads the hash of each handshake.
                 .encryption = "disabled",
                 .public = true,
@@ -369,7 +370,7 @@ const Daemon = struct {
 };
 
 const trouble = "No peers, trackers, web seeds or DHT until it works again";
-const recovery = "works again\n";
+const recovery = "network binding works again";
 
 /// Each group gets its own network, hosts file and daemon directories.
 pub const Group = enum { address, webapi, peers, dns };
@@ -457,10 +458,10 @@ fn runTransports(shell: *Shell, dir: []const u8, witness: *Witness) !void {
             wanted.remove(.dht);
         } else try daemon.addBatch();
         try witness.expect(wanted, source, daemon.udp_hashes.items);
-        if (source != null) try daemon.waitForLog("is not contacted: BindAddressFamily", 2);
+        if (source != null) try daemon.waitForLog("reason=BindAddressFamily", 2);
         if (try daemon.logged(trouble) > 0) return error.UnexpectedTrouble;
         if (transport == .utp_only) {
-            try daemon.waitForLog("metadata: uTP connection to", 1);
+            try daemon.waitForLog("metadata uTP connection ended", 1);
             if (witness.saw(.tcp_peer) or witness.saw(.metadata)) return error.PeerDialedOverTcp;
             continue;
         }
@@ -616,7 +617,7 @@ fn webApiAnswers(address: []const u8) !bool {
 }
 
 const no_password = "its password is the default one";
-const wider = "To have it only there again, set daemon.api_device = \"vpn0\"";
+const wider = "restrict it to the torrent interface\" device=vpn0";
 
 /// Torrents on `vpn0`, and the WebAPI elsewhere.
 fn runApiPlaces(shell: *Shell, dir: []const u8) !void {
@@ -627,10 +628,10 @@ fn runApiPlaces(shell: *Shell, dir: []const u8) !void {
         try daemon.start();
         defer daemon.process.stop();
         errdefer daemon.process.printLogs();
-        const output = try fs.cwd().readFileAlloc(shell.arena.allocator(), daemon.process.stdout_log, 1 << 20);
-        const line = try shell.fmt("api: http://0.0.0.0:{0d} on lo, http://[::]:{0d} on lo\n", .{api_port});
+        const output = try fs.cwd().readFileAlloc(shell.arena.allocator(), daemon.process.stderr_log, 1 << 20);
+        const line = try shell.fmt("addresses=\"http://0.0.0.0:{0d} on lo, http://[::]:{0d} on lo\"", .{api_port});
         if (std.mem.indexOf(u8, output, line) == null) return error.WrongStartupLine;
-        try daemon.waitForLog("listen at http://0.0.0.0:7002 on lan0: BindDeviceUnavailable", 1);
+        try daemon.waitForLog("address=\"http://0.0.0.0:7002 on lan0\" reason=BindDeviceUnavailable", 1);
         for ([_][]const u8{ "10.77.2.1", "fd77:2::1" }) |address| {
             // For Linux, what this machine sends to itself comes in over the
             // interface that has the address, and not over `lo`.
@@ -640,14 +641,14 @@ fn runApiPlaces(shell: *Shell, dir: []const u8) !void {
         for (1..3) |round| {
             try neighbour.connect("lan0", 1);
             for ([_][]const u8{ "0.0.0.0", "[::]" }) |address|
-                try daemon.waitForLog(try shell.fmt("the WebAPI listens at http://{s}:{d} on lan0", .{ address, api_port }), round);
+                try daemon.waitForLog(try shell.fmt("msg=\"WebAPI listening\" address=\"http://{s}:{d} on lan0\"", .{ address, api_port }), round);
             for ([_][]const u8{ "10.77.1.1", "fd77:1::1" }) |address| {
                 if (!try neighbour.isAnswered(address) or !try webApiAnswers(address)) return error.NoWebApi;
             }
             for ([_][]const u8{ "10.77.2.1", "fd77:2::1" }) |address| if (try neighbour.isAnswered(address)) return error.WebApiTooWide;
             // It has another number the next time.
             try shell.exec(&.{ "ip", "link", "del", "lan0" }, .{});
-            try daemon.waitForLog("listen at http://0.0.0.0:7002 on lan0: BindDeviceUnavailable", round + 1);
+            try daemon.waitForLog("address=\"http://0.0.0.0:7002 on lan0\" reason=BindDeviceUnavailable", round + 1);
             if (!try webApiAnswers("127.0.0.1")) return error.NoWebApi;
         }
         if (try daemon.logged(no_password) != 1 or try daemon.logged(wider) != 0) return error.WrongWarnings;

@@ -2,7 +2,7 @@ const std = @import("std");
 const posix = @import("posix_compat");
 const net = @import("net_compat");
 const sync = @import("sync_compat");
-const log = std.log.scoped(.event_loop);
+const log = @import("../logging.zig").scoped(.event_loop);
 pub const tcp_listen_backlog = 128;
 const Bitfield = @import("../bitfield.zig").Bitfield;
 const config_mod = @import("../config.zig");
@@ -243,6 +243,7 @@ pub fn EventLoopOf(comptime IO: type) type {
         peer_count: u16 = 0,
         running: bool = true,
         clock: Clock = .real,
+        log_output: ?*@import("log_output.zig") = null,
         status_log: @import("../runtime/status_log.zig") = .{},
         /// Daemon-wide CSPRNG (`runtime.Random`). Both production and
         /// simulation paths read here. Initialized once in `initBare`
@@ -664,7 +665,7 @@ pub fn EventLoopOf(comptime IO: type) type {
                 signal.requestShutdown();
                 return .disarm;
             }
-            log.info("shutting down gracefully, draining in-flight transfers (timeout={d}s)...", .{self.shutdown_timeout});
+            log.info("shutting down gracefully, draining in-flight transfers", .{ .timeout_s = self.shutdown_timeout });
             self.startDraining(self.shutdown_timeout);
             // Re-arm so a second signal during drain forces immediate exit.
             self.signal_pending = true;
@@ -824,6 +825,11 @@ pub fn EventLoopOf(comptime IO: type) type {
             self.retired_stores.deinit(self.allocator);
             self.data_files.pump();
             while (self.data_files.changes != 0) self.io.tick(1) catch break;
+            // No producer threads remain. Finish while callback targets
+            // are still alive and the backend can make progress.
+            if (self.log_output) |out| out.finish(&self.io) catch {
+                out.failed = true;
+            };
             self.data_files.deinit();
             self.unsaved_bans.deinit(self.allocator);
             self.file_space.deinit(self.allocator);
@@ -985,15 +991,12 @@ pub fn EventLoopOf(comptime IO: type) type {
             }
 
             if (self.pendingBufferOperations() > 0) {
-                log.warn(
-                    "event loop shutdown left operations in flight (writes={d}, sends={d}, reads={d}, total={d})",
-                    .{
-                        self.pending_writes.count(),
-                        self.pending_sends.items.len,
-                        self.pending_reads.items.len,
-                        self.pendingBufferOperations(),
-                    },
-                );
+                log.warn("event loop shutdown left operations in flight", .{
+                    .writes = self.pending_writes.count(),
+                    .sends = self.pending_sends.items.len,
+                    .reads = self.pending_reads.items.len,
+                    .buffer_operations = self.pendingBufferOperations(),
+                });
             }
         }
 
@@ -1460,7 +1463,7 @@ pub fn EventLoopOf(comptime IO: type) type {
                 return error.InvalidAddressFamily;
             }
             if (!self.source.mayReach(address)) {
-                log.debug("{f} is not used as a peer: {f} is of the other family", .{ address, self.source });
+                log.debug("peer address family does not match binding", .{ .address = address, .source = self.source });
                 return error.BindAddressFamily;
             }
             if (addr_mod.isSelfAnnounceEndpoint(self.source.address, self.port, &address)) return false;
@@ -1655,17 +1658,17 @@ pub fn EventLoopOf(comptime IO: type) type {
 
             // Enforce global connection limit
             if (!self.hasRoomForConnection()) {
-                log.warn("global connection limit reached ({d}/{d})", .{ self.peer_count, self.max_connections });
+                log.warn("global connection limit reached", .{ .peers = self.peer_count, .limit = self.max_connections });
                 return error.ConnectionLimitReached;
             }
 
             // Enforce per-torrent established-peer limit. Half-open
             // connection attempts are governed by `max_half_open`.
             if (self.establishedPeerCountForTorrent(torrent_id) >= self.max_peers_per_torrent) {
-                log.warn("per-torrent connection limit reached for torrent {d} ({d}/{d})", .{
-                    torrent_id,
-                    self.establishedPeerCountForTorrent(torrent_id),
-                    self.max_peers_per_torrent,
+                log.warn("per-torrent connection limit reached", .{
+                    .torrent_id = torrent_id,
+                    .peers = self.establishedPeerCountForTorrent(torrent_id),
+                    .limit = self.max_peers_per_torrent,
                 });
                 return error.TorrentConnectionLimitReached;
             }
@@ -1678,7 +1681,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             // Log warning when approaching global limit (>90%)
             const threshold = self.max_connections / 10 * 9;
             if (self.peer_count >= threshold and self.peer_count < self.max_connections) {
-                log.warn("approaching global connection limit ({d}/{d})", .{ self.peer_count, self.max_connections });
+                log.warn("approaching global connection limit", .{ .peers = self.peer_count, .limit = self.max_connections });
             }
 
             const slot = self.allocSlot() orelse return error.TooManyPeers;
@@ -1941,7 +1944,7 @@ pub fn EventLoopOf(comptime IO: type) type {
 
             const now_us = self.clock.nowUs32();
             const conn = mgr.connect(&self.random, address, now_us) catch |err| {
-                log.warn("uTP connect failed: {s}", .{@errorName(err)});
+                log.warn("uTP connect failed", .{ .reason = err });
                 return error.UtpConnectFailed;
             };
 
@@ -1971,7 +1974,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             // Send the SYN packet via the UDP socket.
             utp_handler.utpSendPacket(self, &conn.syn_packet, address);
 
-            log.info("initiating outbound uTP connection to {f}", .{address});
+            log.info("initiating outbound uTP connection", .{ .address = address });
             return peer_slot;
         }
 
@@ -2057,7 +2060,7 @@ pub fn EventLoopOf(comptime IO: type) type {
                 .optname = posix.SO.RCVBUF,
                 .optval = &recv_buf_bytes,
             }) catch |err| {
-                log.warn("UDP socket SO_RCVBUF failed: {s}", .{@errorName(err)});
+                log.warn("UDP socket SO_RCVBUF failed", .{ .reason = err });
             };
             return fd;
         }
@@ -2088,7 +2091,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             try utp_handler.submitInitialUtpRecvs(self);
             self.utp_manager = mgr;
             self.udp_listener_failed = false;
-            log.info("uTP listener started on UDP port {d}", .{self.port});
+            log.info("uTP listener started", .{ .port = self.port });
         }
 
         /// Stop the UDP listener (uTP/DHT). Closing the fd completes pending
@@ -2147,7 +2150,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             errdefer self.listen_fd = -1;
             try self.submitAccept();
             self.tcp_listener_failed = false;
-            log.info("TCP listener started on port {d}", .{self.port});
+            log.info("TCP listener started", .{ .port = self.port });
         }
 
         /// Stop the TCP listener. Closing the socket also ends the accept.
@@ -2214,8 +2217,8 @@ pub fn EventLoopOf(comptime IO: type) type {
                 // If another process acquired the original port meanwhile,
                 // checkSource retries that bind as it would at startup.
                 self.reconfiguring_peer_network = false;
-                if (had_tcp) self.startTcpListener() catch |err| log.warn("could not restore TCP listener on {d}: {t}", .{ self.port, err });
-                if (had_udp) self.startUtpListener() catch |err| log.warn("could not restore UDP listener on {d}: {t}", .{ self.port, err });
+                if (had_tcp) self.startTcpListener() catch |err| log.warn("could not restore TCP listener", .{ .port = self.port, .reason = err });
+                if (had_udp) self.startUtpListener() catch |err| log.warn("could not restore UDP listener", .{ .port = self.port, .reason = err });
             };
             if (retired) try self.retirePeerListeners();
 
@@ -2324,7 +2327,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             if (disp.incoming_tcp) {
                 if (self.listen_fd < 0) {
                     self.startTcpListener() catch |err| {
-                        log.warn("failed to start TCP listener on transport change: {s}", .{@errorName(err)});
+                        log.warn("failed to start TCP listener on transport change", .{ .reason = err });
                     };
                 }
             } else {
@@ -2334,12 +2337,12 @@ pub fn EventLoopOf(comptime IO: type) type {
             if (disp.incoming_utp or self.dhtEnabled()) {
                 if (self.udp_fd < 0) {
                     self.startUtpListener() catch |err| {
-                        log.warn("failed to start UDP listener on transport change: {s}", .{@errorName(err)});
+                        log.warn("failed to start UDP listener on transport change", .{ .reason = err });
                     };
                 } else if (disp.toEnableUtp()) {
                     if (self.utp_manager) |mgr| {
                         mgr.ensurePacketPoolPreallocated() catch |err| {
-                            log.warn("failed to preallocate uTP packet pool on transport change: {s}", .{@errorName(err)});
+                            log.warn("failed to preallocate uTP packet pool on transport change", .{ .reason = err });
                         };
                     }
                 }
@@ -2367,8 +2370,8 @@ pub fn EventLoopOf(comptime IO: type) type {
                 const probe = bound_socket.openAndWait(&self.io, &self.source, .probe) catch return;
                 self.io.closeSocket(probe);
             }
-            if (self.tcp_listener_failed) self.startTcpListener() catch |err| log.debug("still no TCP listener: {t}", .{err});
-            if (self.udp_listener_failed) self.startUtpListener() catch |err| log.debug("still no UDP listener: {t}", .{err});
+            if (self.tcp_listener_failed) self.startTcpListener() catch |err| log.debug("still no TCP listener", .{ .reason = err });
+            if (self.udp_listener_failed) self.startUtpListener() catch |err| log.debug("still no UDP listener", .{ .reason = err });
         }
 
         pub fn startHalfOpen(self: *Self, peer: *Peer) void {
@@ -2388,7 +2391,13 @@ pub fn EventLoopOf(comptime IO: type) type {
             const peer = &self.peers[slot];
             if (peer.state == .disconnecting) return;
             // Tells how far a peer came that is in no list when somebody looks.
-            log.debug("slot {d}: closing the {t} {t} connection with {f} in {t}", .{ slot, peer.mode, peer.transport, peer.address, peer.state });
+            log.debug("closing peer connection", .{
+                .slot = slot,
+                .mode = peer.mode,
+                .transport = peer.transport,
+                .address = peer.address,
+                .state = peer.state,
+            });
             self.slot_generations[slot] +%= 1;
             self.endHalfOpen(peer);
             // Detach from DownloadingPiece (releases requested blocks, manages lifecycle)
@@ -2532,12 +2541,14 @@ pub fn EventLoopOf(comptime IO: type) type {
             self.tickMetadataFetches();
             self.fillRechecks();
 
+            if (self.log_output) |out| out.pump(&self.io);
+
             // Block on the io_interface ring — every active op type lives
             // there (peer recv/send/connect/socket, accept, disk r/w,
             // timer, signal poll, HTTP/RPC/metadata/uTP/UDP tracker).
             // Callbacks fire from inside the tick.
             self.io.tick(1) catch |err| {
-                log.warn("io tick (wait): {s}", .{@errorName(err)});
+                log.warn("io tick (wait)", .{ .reason = err });
             };
 
             // Batch-send any queued piece block responses
@@ -2547,7 +2558,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             // re-arming during the dispatch above (e.g. peer_steps.receiveMore
             // chained from a body-recv callback).
             self.io.flush() catch |err| {
-                log.warn("io tick (post-flush): {s}", .{@errorName(err)});
+                log.warn("io tick (post-flush)", .{ .reason = err });
             };
 
             // Graceful shutdown drain check. Not in the pass in which it began:
@@ -2660,7 +2671,7 @@ pub fn EventLoopOf(comptime IO: type) type {
                 self,
                 tickTimeoutComplete,
             ) catch |err| {
-                log.warn("io.timeout submit: {s}", .{@errorName(err)});
+                log.warn("io.timeout submit", .{ .reason = err });
                 return;
             };
             self.timer_pending = true;
@@ -2789,13 +2800,13 @@ pub fn EventLoopOf(comptime IO: type) type {
             if (open_count == 0 and (self.data_files.limit == 0 or tc.dirty_writes_since_sync == 0)) return;
 
             const completions = self.allocator.alloc(TorrentSyncCtx.SyncFile, open_count) catch |err| {
-                log.warn("torrent {d} sync alloc completions: {s}", .{ torrent_id, @errorName(err) });
+                log.warn("cannot allocate sync completions", .{ .torrent_id = torrent_id, .reason = err });
                 return;
             };
             @memset(completions, .{});
 
             const ctx = self.allocator.create(TorrentSyncCtx) catch |err| {
-                log.warn("torrent {d} sync alloc ctx: {s}", .{ torrent_id, @errorName(err) });
+                log.warn("cannot allocate sync context", .{ .torrent_id = torrent_id, .reason = err });
                 self.allocator.free(completions);
                 return;
             };
@@ -2821,7 +2832,7 @@ pub fn EventLoopOf(comptime IO: type) type {
                     ctx,
                     torrentSyncCallback,
                 ) catch |err| {
-                    log.warn("torrent {d} fsync submit fd={d}: {s}", .{ torrent_id, fd, @errorName(err) });
+                    log.warn("failed to submit fsync", .{ .torrent_id = torrent_id, .fd = fd, .reason = err });
                     ctx.noteError(err, completions[i].index);
                     ctx.pending -= 1;
                 };
@@ -2846,14 +2857,14 @@ pub fn EventLoopOf(comptime IO: type) type {
                 .fsync => |r| _ = r catch |err| {
                     const file: *TorrentSyncCtx.SyncFile = @fieldParentPtr("completion", completion);
                     ctx.noteError(err, file.index);
-                    log.warn("torrent {d} fsync CQE: {s}", .{ ctx.torrent_id, @errorName(err) });
+                    log.warn("fsync failed", .{ .torrent_id = ctx.torrent_id, .reason = err });
                 },
                 else => {
                     // Defensive: an unexpected result variant means a
                     // backend mis-routed our completion. Log and
                     // continue draining so we don't deadlock the ctx
                     // refcount.
-                    log.warn("torrent {d} sync: unexpected result variant", .{ctx.torrent_id});
+                    log.warn("unexpected sync result variant", .{ .torrent_id = ctx.torrent_id });
                 },
             }
 
@@ -2892,7 +2903,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             const pending = &tc.pending_resume_durability;
             const ready_count = @min(ctx.pending_resume_snapshot_len, pending.items.len);
             tc.durable_resume_pieces.appendSlice(self.allocator, pending.items[0..ready_count]) catch |err| {
-                log.warn("torrent {d} durable resume queue append: {s}", .{ ctx.torrent_id, @errorName(err) });
+                log.warn("cannot queue durable resume state", .{ .torrent_id = ctx.torrent_id, .reason = err });
                 return;
             };
             pending.replaceRangeAssumeCapacity(0, ready_count, &.{});
@@ -2926,7 +2937,7 @@ pub fn EventLoopOf(comptime IO: type) type {
                 for (self.fds, self.completions) |fd, *completion| {
                     self.pending += 1;
                     self.el.data_files.submit(&self.el.io, .{ .fsync = .{ .fd = fd, .datasync = true } }, completion, self, onFsync) catch |err| {
-                        log.warn("torrent {d} last fsync submit: {s}", .{ self.torrent_id, @errorName(err) });
+                        log.warn("failed to submit last fsync", .{ .torrent_id = self.torrent_id, .reason = err });
                         self.failed = true;
                         self.pending -= 1;
                     };
@@ -2937,7 +2948,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             fn onFsync(userdata: ?*anyopaque, _: *io_interface.Completion, result: io_interface.Result) io_interface.CallbackAction {
                 const self: *LastSync = @ptrCast(@alignCast(userdata.?));
                 result.fsync catch |err| {
-                    log.warn("torrent {d} last fsync: {s}", .{ self.torrent_id, @errorName(err) });
+                    log.warn("last fsync failed", .{ .torrent_id = self.torrent_id, .reason = err });
                     self.failed = true;
                 };
                 self.release();
@@ -3072,7 +3083,7 @@ pub fn EventLoopOf(comptime IO: type) type {
         fn armPeriodicSync(self: *Self) void {
             if (self.draining) return;
             self.scheduleTimer(self.sync_timer_interval_ms, self, periodicSyncFire) catch |err| {
-                log.warn("periodic sync arm failed: {s}", .{@errorName(err)});
+                log.warn("periodic sync arm failed", .{ .reason = err });
                 self.sync_timer_armed = false;
                 return;
             };
@@ -3319,7 +3330,7 @@ pub fn EventLoopOf(comptime IO: type) type {
                 if (fetch.wantsUdp()) break true;
             } else false;
             if (wants_udp) self.startUtpListener() catch |err| {
-                log.warn("metadata: no uTP without a UDP socket: {t}", .{err});
+                log.warn("metadata: no uTP without a UDP socket", .{ .reason = err });
                 i = self.metadata_fetches.items.len;
                 while (i > 0 and self.source.trouble == null) {
                     i -= 1;
@@ -3353,7 +3364,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             for (self.peers, 0..) |*peer, i| {
                 if (peer.state == .free) continue;
                 if (bl.isBanned(peer.address)) {
-                    log.info("disconnecting banned peer: {f}", .{peer.address});
+                    log.info("disconnecting banned peer", .{ .address = peer.address });
                     self.removePeer(@intCast(i));
                 }
             }
@@ -3462,9 +3473,9 @@ pub fn EventLoopOf(comptime IO: type) type {
             const size: usize = if (capacity > 0) @intCast(@min(capacity, 1 << 32)) else default_cache_size;
             self.huge_page_cache = HugePageCache.init(self.allocator, size);
             if (self.huge_page_cache.?.isAllocated()) {
-                log.info("piece cache: {d} MB ({s})", .{
-                    self.huge_page_cache.?.capacity / (1024 * 1024),
-                    if (self.huge_page_cache.?.huge_page_hint_enabled) "MADV_HUGEPAGE hint" else "regular pages",
+                log.info("piece cache initialized", .{
+                    .size_mib = self.huge_page_cache.?.capacity / (1024 * 1024),
+                    .huge_page_hint = self.huge_page_cache.?.huge_page_hint_enabled,
                 });
             }
         }
@@ -3559,7 +3570,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             // No piece available right now -- add to idle queue for next tick.
             const idx: u16 = @intCast(self.idle_peers.items.len);
             self.idle_peers.append(self.allocator, slot) catch |err| {
-                log.debug("idle_peers append for slot {d}: {s}", .{ slot, @errorName(err) });
+                log.debug("cannot track idle peer", .{ .slot = slot, .reason = err });
                 return;
             };
             peer.idle_peer_index = idx;
@@ -3584,7 +3595,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             if (peer.active_peer_index != null) return;
             const idx: u16 = @intCast(self.active_peer_slots.items.len);
             self.active_peer_slots.append(self.allocator, slot) catch |err| {
-                log.debug("active_peer_slots append for slot {d}: {s}", .{ slot, @errorName(err) });
+                log.debug("cannot track active peer", .{ .slot = slot, .reason = err });
                 return;
             };
             peer.active_peer_index = idx;

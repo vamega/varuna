@@ -2,7 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const fs = @import("fs_compat");
-const log = std.log.scoped(.tls);
+const log = @import("../logging.zig").scoped(.tls);
 
 /// TLS client using BoringSSL memory BIOs.
 ///
@@ -234,12 +234,7 @@ const TlsStreamImpl = struct {
                 const err_code = ssl_c.ERR_peek_error();
                 const reason_ptr = ssl_c.ERR_reason_error_string(err_code);
                 const reason = if (reason_ptr) |ptr| std.mem.span(ptr) else "unknown";
-                log.warn("TLS handshake failed (ssl_error={d}, verify={d}, err=0x{x}, reason={s})", .{
-                    err,
-                    verify_result,
-                    err_code,
-                    reason,
-                });
+                log.warn("TLS handshake failed", .{ .ssl_error = err, .verify = verify_result, .code = err_code, .reason = reason });
                 return error.TlsHandshakeFailed;
             },
         };

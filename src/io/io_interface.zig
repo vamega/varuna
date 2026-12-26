@@ -199,6 +199,10 @@ pub const ReadOp = struct {
 };
 
 pub const WriteOp = struct {
+    /// Use the current file position (or append with O_APPEND). Only one
+    /// such write may be outstanding per open file description.
+    pub const stream = std.math.maxInt(u64);
+
     fd: posix.fd_t,
     buf: []const u8,
     offset: u64,

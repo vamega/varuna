@@ -56,6 +56,7 @@
 //! fair without adding a global relocation scheduler yet.
 
 const std = @import("std");
+const log = @import("../logging.zig").scoped(.move_job);
 const builtin = @import("builtin");
 const posix = @import("posix_compat");
 const fs = @import("fs_compat");
@@ -415,7 +416,7 @@ pub const MoveJob = struct {
             // All files are at the new place, and safe.
             .stat_dir_metadata, .open_dir_metadata, .fchown_dir_metadata, .fchmod_dir_metadata, .close_dir_metadata => self.skipDirMetadata(err),
             .close_copy_session => {
-                std.log.warn("move job {d}: cannot close the copy session: {t}", .{ self.id, err });
+                log.warn("cannot close copy session", .{ .job_id = self.id, .reason = err });
                 self.copy_session_open = false;
                 self.event_stage = .done;
             },
@@ -922,7 +923,12 @@ pub const MoveJob = struct {
 
     fn skipDirMetadata(self: *MoveJob, err: anyerror) void {
         const entry = self.currentDirMetadata();
-        std.log.warn("move job {d}: cannot give {s} in {s} its owner and mode: {t}", .{ self.id, entry.relative_path, self.dst_root, err });
+        log.warn("cannot restore file owner and mode", .{
+            .job_id = self.id,
+            .path = entry.relative_path,
+            .root = self.dst_root,
+            .reason = err,
+        });
         if (entry.fd >= 0 and self.event_stage != .close_dir_metadata) {
             self.event_stage = .close_dir_metadata;
         } else {

@@ -1045,7 +1045,7 @@ pub const KqueueMmapIO = struct {
 
     pub fn write(self: *KqueueMmapIO, op: ifc.WriteOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
         try self.armCompletion(c, .{ .write = op }, ud, cb);
-        if (op.may_lack_space) return self.submitBlockingOp(.{ .write = op }, c);
+        if (op.may_lack_space or op.offset == ifc.WriteOp.stream) return self.submitBlockingOp(.{ .write = op }, c);
         if (comptime !is_kqueue_platform) {
             return self.pushCompleted(c, .{ .write = error.UnsupportedPlatform });
         }
