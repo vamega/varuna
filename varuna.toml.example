@@ -24,6 +24,9 @@
 # Linux journal output always sets PRIORITY. Native mode sends VARUNA_* fields.
 # json and logfmt put the complete line in MESSAGE, independently of format.
 # Set console = false when systemd already captures stderr to avoid duplicates.
+# For the journal alone, set console = false and journal = "native", and omit file.
+# Runtime failures retry automatically. For Alloy, Vector and Fluent Bit see
+# docs/logging.md#forwarding-journal-priority-to-loki.
 # journal = "off"      # off, native, json or logfmt
 # journal_socket = "/run/systemd/journal/socket"
 

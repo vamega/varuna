@@ -37,6 +37,8 @@ Update it whenever a milestone lands, the near-term backlog changes, or a new op
 
 ### Structured logging on 2026-12-26
 
+- [Journal recovery](progress-reports/2026-12-26-journal-recovery.md) retries timed-out writes and reconnects after a receiver restart. The WebAPI reports the wait interval, attempts and recoveries. [Forwarder examples](docs/logging.md#forwarding-journal-priority-to-loki) cover Alloy, Vector and Fluent Bit.
+
 - [Linux journal output](docs/logging.md#systemd-journal) supports native fields or JSON and logfmt in `MESSAGE`. Every mode sets `PRIORITY`. See the [collector settings](docs/logging.md#forwarding-journal-priority-to-loki) and [verification notes](progress-reports/2026-12-26-journal-output.md).
 
 - [Queue priorities](progress-reports/2026-12-26-log-priorities.md) reserve the last 16 slots for warnings and errors, including eight for errors alone. Authenticated clients can poll [delivery statistics](docs/logging.md#monitoring-delivery) at `GET /api/v2/varuna/log/stats`.

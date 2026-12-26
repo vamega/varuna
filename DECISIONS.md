@@ -91,6 +91,16 @@ proxy connection. Use SOCKS5 UDP ASSOCIATE for tracker datagrams, uTP and DHT.
 UDP waits for a live relay, and HTTP CONNECT supports only TCP. The WebAPI
 keeps its own binding. See the [proxy configuration and limits](docs/proxy.md).
 
+### 2026-12-26 Retry a stalled or replaced systemd journal
+
+Keep the one-second delivery deadline so a stalled reader cannot hold a
+write indefinitely. [Reconnect on the shared backend](docs/logging.md#journal-recovery)
+with a fresh socket and replay the complete undelivered datagram. Wait
+one second after the first failure and double the interval up to one
+minute. Only an accepted write proves the reader can make progress.
+Keep the existing queue limits and overflow counters. A missing requested
+socket at startup still fails fast, and shutdown skips the remaining delay.
+
 ### 2026-12-26 Send journal entries through the daemon backend
 
 Use the [native journal protocol](docs/logging.md#systemd-journal) directly

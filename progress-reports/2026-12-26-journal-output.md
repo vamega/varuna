@@ -17,8 +17,10 @@ receiver. Downstream storage and retention are outside the test.
 Live daemon checks on io_uring and both epoll backends covered independent
 file output, missing and disconnected sockets, a full receiver, counters
 and shutdown.
-A stalled journal is disabled until restart. Successful writes can still
-be rate limited downstream. See [encoding costs](../perf/README.md#logging-costs).
+The initial implementation disabled a stalled journal until restart.
+[Automatic recovery](2026-12-26-journal-recovery.md) supersedes that behavior.
+Successful writes can still be rate limited downstream.
+See [encoding costs](../perf/README.md#logging-costs).
 
 - `src/logging.zig:128` maps priorities and `src/logging.zig:227` frames binary fields.
 - `src/io/log_output.zig:179` separates loss notices and entries. Lines 226 and 422 submit writes and open the socket via `src/io/bound_socket.zig:211`.

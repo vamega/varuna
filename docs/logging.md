@@ -61,19 +61,19 @@ to see diagnostics as they happen.
 
 ## Systemd journal
 
-On Linux, set `journal` under `[logging]` to send records directly to
-journald. This example keeps a JSON file alongside native journal entries.
+On Linux, edit the existing `[logging]` section of the daemon's TOML
+configuration and restart Varuna. Use this for the journal alone.
 
 ```toml
 [logging]
 level = "info"
 console = false
 journal = "native"
-format = "json"
-file = "/var/log/varuna/events.log"
 ```
 
-Omit `file` for the journal alone. Leave `console` on only if you want a
+To keep a separate file, add `format = "json"` and
+`file = "/var/log/varuna/events.log"` to that same section and create
+the writable parent directory. Leave `console` on only if you want a
 second copy on stderr. Many systemd units already send stderr to the
 journal, so both can appear in the same journal with different priorities.
 
@@ -103,7 +103,13 @@ Native mode uses `MESSAGE` for `msg`. Each other key gets the prefix
 `VARUNA_REASON=Timeout`. Journal values are bytes. Choose JSON if downstream
 software needs number and boolean types in the message.
 
+Replace `varuna.service` throughout this guide with your system unit.
+For a daemon run outside a unit, use `journalctl -t varuna`.
+
 ```sh
+# Inspect priority, message and native fields from the last ten direct entries
+journalctl _SYSTEMD_UNIT=varuna.service _TRANSPORT=journal -n 10 -o json-pretty
+
 # Warnings and errors in any journal mode
 journalctl -u varuna.service -p warning
 
@@ -111,15 +117,14 @@ journalctl -u varuna.service -p warning
 journalctl -u varuna.service VARUNA_SCOPE=tracker VARUNA_TORRENT_ID=42
 
 # Parse the message in JSON mode
-journalctl -u varuna.service -o cat | jq 'select(.scope == "tracker")'
+journalctl _SYSTEMD_UNIT=varuna.service _TRANSPORT=journal -o cat | jq 'select(.scope == "tracker")'
 ```
 
 Varuna connects to `/run/systemd/journal/socket` during startup. To use a
 different local receiver, set `journal_socket` to its absolute Unix datagram
 socket path. The daemon fails startup if it cannot connect to an explicitly
-configured journal. A runtime write error or timeout disables that
-destination until restart. Other configured outputs continue, and the
-[statistics endpoint](#monitoring-delivery) reports the failure.
+configured journal. Check the socket path and service permissions in that
+case. After startup, [reconnection is automatic](#journal-recovery).
 
 The daemon uses the [native protocol](https://systemd.io/JOURNAL_NATIVE_PROTOCOL/)
 on the shared I/O backend. Each write carries one complete entry of at most
@@ -128,24 +133,63 @@ uses a length prefix in native mode. A successful write means the socket
 accepted the entry. Journald may still [rate limit](https://man7.org/linux/man-pages/man5/journald.conf.5.html)
 or rotate records. Track collector failures separately from Varuna counters.
 
+### Journal recovery
+
+A write has a one-second deadline. If it times out or the receiver goes
+away, Varuna retains that whole entry. The daemon opens a fresh socket at
+the configured path after 1 second, then after 2, 4, 8, 16, 32 and finally
+60 seconds between failures. It continues retrying at the one-minute cap.
+Only a successful write resets the delay. Other outputs and transfers
+continue during the wait.
+
+The original entry goes first. Later records keep their order, timestamps
+and priorities. During a long outage the [bounded queue](#overload-and-failure)
+can overflow. Check `journal.dropped_by_level` while the journal is down.
+On recovery the journal receives a loss report if records were dropped.
+The authenticated WebAPI history at `/api/v2/log/main` reports the outage
+and recovery. See [delivery counters](#monitoring-delivery) for details.
+
+If shutdown begins during backoff, Varuna skips the remaining delay and
+makes one final attempt. If an attempt is already in progress, it finishes
+that attempt. A further failure ends journal delivery.
+The queue lives in memory and does not survive a process restart.
+
 ## Forwarding journal priority to Loki
 
-All three journal inputs read `PRIORITY`. What reaches Loki depends on
-the pipeline. The examples below preserve priority explicitly. Keep
+Choose **one** collector. Each example reads `varuna.service` and sends
+native fields and severity to a local Loki instance. Substitute your
+Loki address and configure TLS and authentication for your deployment.
+Grant the collector's service account permission to read the system
+journal. Check access by running `journalctl _SYSTEMD_UNIT=varuna.service -n 1`
+as that account. Restart the collector after changing group membership.
+
+All three inputs read `PRIORITY`. The examples preserve it explicitly. Keep
 high-cardinality values such as torrent IDs and peer addresses in the
 message or [structured metadata](https://grafana.com/docs/loki/latest/get-started/labels/structured-metadata/).
-Limit the journal fields you forward when logs contain private data.
+Vector and Fluent Bit require Loki to accept structured metadata for these
+examples. Review the journal fields you forward for private data.
 
 ### Grafana Alloy
 
 [Alloy's journal source](https://grafana.com/docs/alloy/latest/reference/components/loki/loki.source.journal/)
 forwards `MESSAGE` by default. It removes internal journal labels before
 forwarding. Apply the rules on the source to retain the numeric priority
-and level name. Replace the receiver with your Loki writer.
+and level name. Check Alloy's documented `adm` and `systemd-journal` group
+requirements on your distribution.
 
 ```hcl
+loki.write "varuna" {
+    endpoint {
+        url = "http://127.0.0.1:3100/loki/api/v1/push"
+    }
+}
+
 loki.relabel "priority" {
     forward_to = []
+    rule {
+        target_label = "job"
+        replacement  = "varuna"
+    }
     rule {
         source_labels = ["__journal_priority"]
         target_label  = "priority"
@@ -157,40 +201,77 @@ loki.relabel "priority" {
 }
 
 loki.source.journal "varuna" {
-    matches       = "_SYSTEMD_UNIT=varuna.service"
-    relabel_rules = loki.relabel.priority.rules
-    forward_to    = [loki.write.default.receiver]
+    matches        = "_SYSTEMD_UNIT=varuna.service"
+    format_as_json = true
+    relabel_rules  = loki.relabel.priority.rules
+    forward_to     = [loki.write.varuna.receiver]
 }
 ```
 
-For native mode, set `format_as_json = true` on the source to include the
-whole journal entry, or selectively relabel fields like
-`__journal_varuna_scope`. For JSON and logfmt modes, leave it false to keep
+This includes the whole journal entry. To keep selected fields only,
+set `format_as_json = false` and relabel fields like
+`__journal_varuna_scope`. For JSON and logfmt modes, set it to false to keep
 the original line ready for LogQL's `| json` or `| logfmt`. The example
 uses `level="warning"` for priority 4. The original line uses `level=warn`.
 
 ### Vector
 
 [Vector's journald source](https://vector.dev/docs/reference/configuration/sources/journald/)
-retains `PRIORITY` and the native fields. A text-only output keeps just
-the message unless you map the fields separately. In a
-[Vector Loki sink](https://vector.dev/docs/reference/configuration/sinks/loki/)
-using TOML, add this setting to attach the priority to each line.
+uses `journalctl`. Make sure it is available to Vector. This TOML sends the
+full event to the [Loki sink](https://vector.dev/docs/reference/configuration/sinks/loki/)
+and attaches priority to each line.
 
 ```toml
+[sources.varuna]
+type = "journald"
+include_units = ["varuna.service"]
+
+[sinks.varuna_loki]
+type = "loki"
+inputs = ["varuna"]
+endpoint = "http://127.0.0.1:3100"
+encoding.codec = "json"
+labels.job = "varuna"
 structured_metadata.priority = "{{ PRIORITY }}"
 ```
+
+Vector puts `MESSAGE` in `message`. Set `encoding.codec = "text"` for
+Varuna's JSON or logfmt line alone. The priority mapping still applies.
 
 ### Fluent Bit
 
 [Fluent Bit's systemd input](https://docs.fluentbit.io/manual/data-pipeline/inputs/systemd)
-retains `PRIORITY` and the native fields. Add the following to the
-[Loki output](https://docs.fluentbit.io/manual/data-pipeline/outputs/loki)
-in classic configuration. Use `$priority` instead if the input lowercases keys.
+retains `PRIORITY` and the native fields. This classic configuration
+routes only the matching tag to the
+[Loki output](https://docs.fluentbit.io/manual/data-pipeline/outputs/loki).
 
 ```ini
-Structured_Metadata priority=$PRIORITY
+[INPUT]
+    Name           systemd
+    Tag            varuna
+    Systemd_Filter _SYSTEMD_UNIT=varuna.service
+
+[OUTPUT]
+    Name                loki
+    Match               varuna
+    Host                127.0.0.1
+    Port                3100
+    Labels              job=varuna
+    Line_Format         json
+    Structured_Metadata priority=$PRIORITY
 ```
+
+If the input lowercases keys, use `$priority`. The JSON record includes
+`MESSAGE`. With Varuna's JSON or logfmt mode, parse that field a second
+time to access its contents.
+
+### Check delivery
+
+In Loki, query `{job="varuna"} | priority="4"` for warnings. Use
+`{job="varuna"} | json | VARUNA_SCOPE="tracker"` to find native tracker
+events. If no events arrive, compare the unit name, collector permissions,
+and time range with `journalctl`. Check the collector's own logs for
+rejected requests. Varuna cannot observe a failed forwarder.
 
 ## Overload and failure
 
@@ -213,17 +294,18 @@ Structured_Metadata priority=$PRIORITY
   overload the journal alternates notices with queued records.
 - A short console or file write retries the remaining bytes. A short
   journal write fails the destination so a suffix can never become a new
-  entry. A zero write or an error disables that destination. Console and
+  entry. Other journal errors trigger [automatic recovery](#journal-recovery).
+  A zero write or error disables a console or file destination. Console and
   journal writes have a one-second deadline on Linux io_uring. The
   readiness backends use a timed poll in their existing
   file pool. Each surviving destination reports `msg="log write failed"`,
   including the reason, unwritten bytes and queued record count. If a file
   was the sole destination, the daemon switches to stderr and replays
   from the first unfinished record. A failed file can end with a partial
-  line. Restart to reopen a failed destination.
+  line. Restart to reopen a permanently failed destination.
 - If all outputs fail during operation, transfers continue, the WebAPI
-  status history gains a critical entry and the daemon exits nonzero on
-  shutdown. No logger can deliver a loss count to an unwritable destination.
+  status history gains a critical entry and the daemon exits nonzero if
+  all outputs are still unavailable at shutdown.
   On normal shutdown the daemon drains accepted batches and closes the
   file and journal socket. There is no per-record fsync. A crash, forced
   exit or power loss can lose records, including pending warnings.
@@ -239,7 +321,8 @@ curl -fsS -b cookies.txt http://127.0.0.1:8080/api/v2/varuna/log/stats |
   jq '.queue_capacity as $size | {console, file, journal} | to_entries[] |
       select(.value != null) | {destination: .key, state: .value.state,
         percent_full: (100 * .value.queue_depth / $size),
-        losses: .value.dropped_by_level}'
+        losses: .value.dropped_by_level, retries: .value.retry_attempts,
+        delay_ms: .value.retry_delay_ms, recoveries: .value.recoveries}'
 ```
 
 Counters start at zero each time the daemon starts. Reading them never
@@ -251,8 +334,10 @@ or an object with the following fields.
 
 | Fields | Meaning |
 |---|---|
-| `state` | `healthy`, `fallback_stderr` or `failed`. A file-only stream keeps its counters under `file` after switching to stderr. |
-| `last_error`, `write_failures` | Most recent write error name or `null`, and number of failed writes. |
+| `state` | `healthy`, `retrying`, `fallback_stderr` or `failed`. A file-only stream keeps its counters under `file` after switching to stderr. |
+| `last_error`, `write_failures` | Most recent write or reconnect error name or `null`, and number of failed writes. The last error remains visible after recovery. |
+| `retry_attempts`, `recoveries` | Journal reconnect attempts and outages ended by successful writes. Both are zero for other destinations. |
+| `retry_delay_ms` | Scheduled backoff interval in milliseconds, zero during a retry or when healthy. This value stays fixed during the wait. |
 | `queue_depth`, `queue_high_water` | Current and peak occupied slots, including producer reservations. A batch already removed for writing is separate. |
 | `pending_bytes`, `write_in_flight` | Bytes remaining in the current batch and whether a write is outstanding. |
 | `records_written`, `bytes_written` | Complete application records and bytes accepted by the backend. Bytes include internal notices and partial writes. |
