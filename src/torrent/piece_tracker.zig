@@ -547,6 +547,10 @@ pub const PieceTracker = struct {
     pub fn isPartialSeed(self: *PieceTracker) bool {
         self.mutex.lock();
         defer self.mutex.unlock();
+        return self.isPartialSeedLocked();
+    }
+
+    fn isPartialSeedLocked(self: *const PieceTracker) bool {
         // Must have a wanted mask with fewer pieces than the full torrent
         const w = self.wanted orelse return false;
         if (w.count >= self.piece_count) return false;
@@ -604,7 +608,10 @@ pub const PieceTracker = struct {
     pub fn wantedSize(self: *PieceTracker) u64 {
         self.mutex.lock();
         defer self.mutex.unlock();
+        return self.wantedSizeLocked();
+    }
 
+    fn wantedSizeLocked(self: *const PieceTracker) u64 {
         const w = self.wanted orelse return self.total_size;
         return self.bytesForPieces(self.wanted_count, w.has(self.piece_count -| 1));
     }
@@ -614,7 +621,10 @@ pub const PieceTracker = struct {
     pub fn wantedBytesComplete(self: *PieceTracker) u64 {
         self.mutex.lock();
         defer self.mutex.unlock();
+        return self.wantedBytesCompleteLocked();
+    }
 
+    fn wantedBytesCompleteLocked(self: *const PieceTracker) u64 {
         const w = self.wanted orelse return self.bytes_complete;
         const last_piece = self.piece_count -| 1;
         return self.bytesForPieces(self.wanted_completed_count, w.has(last_piece) and self.complete.has(last_piece));
@@ -638,7 +648,10 @@ pub const PieceTracker = struct {
     pub fn distributedCopies(self: *PieceTracker) f64 {
         self.mutex.lock();
         defer self.mutex.unlock();
+        return self.distributedCopiesLocked();
+    }
 
+    fn distributedCopiesLocked(self: *PieceTracker) f64 {
         if (self.distributed_copies) |copies| return copies;
 
         var min_avail: u16 = std.math.maxInt(u16);
@@ -655,6 +668,29 @@ pub const PieceTracker = struct {
             (@as(f64, @floatFromInt(pieces_above_min)) / @as(f64, @floatFromInt(self.piece_count)));
         self.distributed_copies = copies;
         return copies;
+    }
+
+    pub const ProgressStats = struct {
+        pieces_have: u32 = 0,
+        wanted_size: u64 = 0,
+        wanted_downloaded: u64 = 0,
+        verified: u64 = 0,
+        partial_seed: bool = false,
+        availability: f64 = 0,
+    };
+
+    /// Values displayed together in the WebAPI, sampled under one lock.
+    pub fn progressStats(self: *PieceTracker) ProgressStats {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return .{
+            .pieces_have = self.complete.count,
+            .wanted_size = self.wantedSizeLocked(),
+            .wanted_downloaded = self.wantedBytesCompleteLocked(),
+            .verified = self.bytes_complete,
+            .partial_seed = self.isPartialSeedLocked(),
+            .availability = self.distributedCopiesLocked(),
+        };
     }
 
     pub fn bytesRemaining(self: *PieceTracker) u64 {

@@ -11,7 +11,7 @@
 //! - `addPeers` actually queues into the event loop. Without one, the
 //!   SessionManager call is a no-op past the parse step; we test that
 //!   the request reaches the handler, parses, and returns 200.
-//! - `sync/maindata` builds its delta from `getStats` which works
+//! - `sync/maindata` reads torrent stats, which works
 //!   regardless of started state, so we can fully test the rid
 //!   round-trip and delta semantics.
 
@@ -440,4 +440,193 @@ test "sync/maindata reports torrents_removed when a session disappears" {
         const removed_section = tail[0 .. close + 1];
         try std.testing.expect(std.mem.indexOf(u8, removed_section, &inserted.hash) != null);
     }
+}
+
+fn expectNewSyncRevision(sm: anytype, hash: []const u8, previous: ?u64) !u64 {
+    const changed = try sm.getSyncTorrent(hash, previous);
+    try std.testing.expect(changed.revision != 0 and previous != changed.revision);
+    var actual = changed.stats orelse return error.MissingSyncStats;
+    var expected = try sm.getStats(hash);
+    // These wall-clock fields are refreshed when rows are sent, without
+    // making a steady row change on their own.
+    actual.popularity = 0;
+    expected.popularity = 0;
+    actual.seeding_time = 0;
+    expected.seeding_time = 0;
+    actual.reannounce_in = 0;
+    expected.reannounce_in = 0;
+    try std.testing.expectEqualDeep(expected, actual);
+
+    const unchanged = try sm.getSyncTorrent(hash, changed.revision);
+    try std.testing.expectEqual(changed.revision, unchanged.revision);
+    try std.testing.expectEqualDeep(try sm.getTransferCounters(hash), unchanged.counters);
+    try std.testing.expect(unchanged.stats == null);
+    return changed.revision;
+}
+
+test "sync revision follows idle torrent settings, manager fields and tracker edits" {
+    var ctx = TestCtx.init();
+    defer ctx.deinit();
+
+    const inserted = try ctx.insertTorrent("revision.bin");
+    defer std.testing.allocator.free(inserted.meta_copy);
+    const hash = &inserted.hash;
+    const session = ctx.sm.sessions.get(hash) orelse return error.SessionMissing;
+    var revision = try expectNewSyncRevision(ctx.sm, hash, null);
+
+    // Loading metadata exposes the file name and count even before starting.
+    try session.loadMetainfo();
+    revision = try expectNewSyncRevision(ctx.sm, hash, revision);
+
+    // An equal-length rename must still change the revision.
+    try ctx.sm.renameTorrent(hash, "revision.alt");
+    revision = try expectNewSyncRevision(ctx.sm, hash, revision);
+
+    var body_buf: [64]u8 = undefined;
+    const body = try std.fmt.bufPrint(&body_buf, "hashes={s}&tags=tracked", .{hash});
+    const tag_response = ctx.handle("POST", "/api/v2/torrents/addTags", body);
+    defer freeBody(tag_response);
+    try std.testing.expectEqual(@as(u16, 200), tag_response.status);
+    revision = try expectNewSyncRevision(ctx.sm, hash, revision);
+
+    try ctx.sm.addTrackers(hash, &.{"https://one.invalid/announce"});
+    revision = try expectNewSyncRevision(ctx.sm, hash, revision);
+    try ctx.sm.editTracker(hash, "https://one.invalid/announce", "https://two.invalid/announce");
+    revision = try expectNewSyncRevision(ctx.sm, hash, revision);
+
+    ctx.sm.max_ratio_enabled = true;
+    ctx.sm.max_ratio = 2;
+    revision = try expectNewSyncRevision(ctx.sm, hash, revision);
+
+    try ctx.sm.setShareLimits(hash, 1.5, 30);
+    revision = try expectNewSyncRevision(ctx.sm, hash, revision);
+
+    ctx.sm.queue_manager.config.enabled = true;
+    _ = try ctx.sm.queue_manager.addTorrent(inserted.hash);
+    revision = try expectNewSyncRevision(ctx.sm, hash, revision);
+
+    session.setError("first disk error", .{});
+    revision = try expectNewSyncRevision(ctx.sm, hash, revision);
+    session.setError("other disk error", .{});
+    revision = try expectNewSyncRevision(ctx.sm, hash, revision);
+
+    session.final_path = try std.testing.allocator.dupe(u8, "/tmp/revised-final");
+    _ = try expectNewSyncRevision(ctx.sm, hash, revision);
+}
+
+test "sync revision follows selected bytes, piece availability and last activity" {
+    var ctx = TestCtx.init();
+    defer ctx.deinit();
+
+    const inserted = try ctx.insertTorrent("revision-pieces.bin");
+    defer std.testing.allocator.free(inserted.meta_copy);
+    const hash = &inserted.hash;
+    const session = ctx.sm.sessions.get(hash) orelse return error.SessionMissing;
+    var complete = try Bitfield.init(std.testing.allocator, 1);
+    defer complete.deinit(std.testing.allocator);
+    session.piece_tracker = try PieceTracker.init(std.testing.allocator, 1, 1024, 1024, &complete, 0);
+    session.state = .downloading;
+    var revision = try expectNewSyncRevision(ctx.sm, hash, null);
+
+    session.piece_tracker.?.addAvailability(0);
+    revision = try expectNewSyncRevision(ctx.sm, hash, revision);
+    _ = session.piece_tracker.?.completePiece(0, 1024);
+    revision = try expectNewSyncRevision(ctx.sm, hash, revision);
+
+    const wanted = try Bitfield.init(std.testing.allocator, 1);
+    session.piece_tracker.?.setWanted(wanted);
+    revision = try expectNewSyncRevision(ctx.sm, hash, revision);
+
+    session.last_activity = session.added_on + 1;
+    revision = try expectNewSyncRevision(ctx.sm, hash, revision);
+    session.next_announce_time.store(session.added_on + 60, .release);
+    session.seeded_ms = 12 * std.time.ms_per_s;
+    const unchanged = try ctx.sm.getSyncTorrent(hash, revision);
+    try std.testing.expectEqual(revision, unchanged.revision);
+    try std.testing.expect(unchanged.stats == null);
+}
+
+test "sync revision materializes a new session with the same info hash" {
+    var ctx = TestCtx.init();
+    defer ctx.deinit();
+    const inserted = try ctx.insertTorrent("revision-readded.bin");
+    defer std.testing.allocator.free(inserted.meta_copy);
+    const hash = &inserted.hash;
+    const session = ctx.sm.sessions.get(hash) orelse return error.SessionMissing;
+    const added_on = session.added_on;
+    const revision = try expectNewSyncRevision(ctx.sm, hash, null);
+    _ = ctx.sm.sessions.remove(hash);
+    session.deinit();
+    std.testing.allocator.destroy(session);
+    try std.testing.expectError(error.TorrentNotFound, ctx.sm.getSyncTorrent(hash, revision));
+
+    const replacement = try ctx.insertTorrent("revision-readded.bin");
+    defer std.testing.allocator.free(replacement.meta_copy);
+    try std.testing.expectEqual(inserted.hash, replacement.hash);
+    ctx.sm.sessions.get(hash).?.added_on = added_on;
+    _ = try expectNewSyncRevision(ctx.sm, hash, revision);
+}
+
+test "sync revision follows peer count and returns live counters as speeds fall to zero" {
+    const allocator = std.testing.allocator;
+    const SimIO = varuna.io.sim_io.SimIO;
+    const SimLoop = varuna.io.event_loop.EventLoopOf(SimIO);
+    const SimManager = varuna.daemon.session_manager.SessionManagerOf(SimIO);
+    const SimSession = varuna.daemon.torrent_session.TorrentSessionOf(SimIO);
+
+    var loop = try SimLoop.initBareWithIO(allocator, try SimIO.init(allocator, .{}), 0);
+    defer loop.deinit();
+    var sm = SimManager.init(allocator);
+    defer sm.deinit();
+
+    var random = Random.simRandom(17);
+    const metainfo = try buildMetainfo(allocator, "revision-speeds.bin");
+    defer allocator.free(metainfo);
+    const session = try allocator.create(SimSession);
+    {
+        errdefer allocator.destroy(session);
+        session.* = try SimSession.create(allocator, &random, metainfo, sm.default_save_path, null);
+        errdefer session.deinit();
+        try sm.sessions.put(&session.info_hash_hex, session);
+    }
+    const id = try loop.addTorrentContext(.{
+        .shared_fds = &.{},
+        .info_hash = session.info_hash,
+        .peer_id = session.peer_id,
+    });
+    session.shared_event_loop = &loop;
+    session.torrent_id_in_shared = id;
+    session.state = .downloading;
+    const hash = &session.info_hash_hex;
+
+    const initial = try expectNewSyncRevision(&sm, hash, null);
+    const torrent = loop.getTorrentContext(id).?;
+    const connected = blk: {
+        // Only the peer count is read. Remove the synthetic slot before the
+        // loop processes it or the manager detaches the session.
+        try torrent.peer_slots.append(allocator, 0);
+        defer _ = torrent.peer_slots.pop();
+        break :blk try expectNewSyncRevision(&sm, hash, initial);
+    };
+    const disconnected = try expectNewSyncRevision(&sm, hash, connected);
+    try std.testing.expectEqual(initial, disconnected);
+
+    torrent.current_dl_speed = 7;
+    torrent.current_ul_speed = 9;
+    loop.accountTorrentBytes(id, 28, 36);
+    const active = try sm.getSyncTorrent(hash, disconnected);
+    try std.testing.expectEqual(0, active.revision);
+    try std.testing.expectEqual(7, active.counters.download_speed);
+    try std.testing.expectEqual(9, active.counters.upload_speed);
+    try std.testing.expectEqual(7, active.stats.?.download_speed);
+    try std.testing.expect((try sm.getSyncTorrent(hash, active.revision)).stats != null);
+
+    torrent.current_dl_speed = 0;
+    torrent.current_ul_speed = 0;
+    const stopped = try expectNewSyncRevision(&sm, hash, active.revision);
+    const unchanged = try sm.getSyncTorrent(hash, stopped);
+    try std.testing.expectEqual(0, unchanged.counters.download_speed);
+    try std.testing.expectEqual(0, unchanged.counters.upload_speed);
+    try std.testing.expectEqual(28, unchanged.counters.total_downloaded);
+    try std.testing.expectEqual(36, unchanged.counters.total_uploaded);
 }

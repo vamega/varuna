@@ -3,6 +3,30 @@
 // in order. When the code moves on, the tool calls the entry stale: update it.
 .{
     .{
+        .name = "sync-revision-ignores-peer-count",
+        .file = "src/daemon/torrent_session.zig",
+        .old = "\n                sample.peers_connected,\n",
+        .new = "\n",
+    },
+    .{
+        .name = "sync-revision-reuses-old-session",
+        .file = "src/daemon/torrent_session.zig",
+        .old = "                self.sync_instance,\n",
+        .new = "",
+    },
+    .{
+        .name = "sync-revision-ignores-availability",
+        .file = "src/daemon/torrent_session.zig",
+        .old = "                @bitCast(sample.pieces.availability),\n",
+        .new = "",
+    },
+    .{
+        .name = "sync-revision-ignores-global-ratio",
+        .file = "src/daemon/session_manager.zig",
+        .old = "                    @bitCast(self.max_ratio),\n",
+        .new = "",
+    },
+    .{
         .name = "effective-trackers-stale-after-add",
         .file = "src/daemon/torrent_session.zig",
         .old = "self.invalidateEffectiveTrackers();\n                next_tier += 1;",

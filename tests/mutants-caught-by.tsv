@@ -507,6 +507,10 @@ suspect-files-not-noted-at-removal	tests.all	restore_test.test.files that a remo
 suspect-files-survive-reboot	tests.all	restore_test.test.files that a removed torrent did not sync are read from the disk by the next one
 suspect-files-trusted	tests.all	restore_test.test.files that a removed torrent did not sync are read from the disk by the next one
 suspect-files-trusted-by-recheck	tests.all	restore_test.test.a suspect file is forgotten when it is deleted
+sync-revision-ignores-availability	tests.all	api_sync_export_test.test.sync revision follows selected bytes, piece availability and last activity
+sync-revision-ignores-global-ratio	tests.all	api_sync_export_test.test.sync revision follows idle torrent settings, manager fields and tracker edits
+sync-revision-ignores-peer-count	tests.all	api_sync_export_test.test.sync revision follows peer count and returns live counters as speeds fall to zero
+sync-revision-reuses-old-session	tests.all	api_sync_export_test.test.sync revision materializes a new session with the same info hash
 systemd-peer-socket-is-the-first	src.root	daemon.systemd.test.the sockets of systemd are divided by their port, in any order
 systemd-second-api-socket-lost	src.root	daemon.systemd.test.the sockets of systemd are divided by their port, in any order
 thread-for-each-start	tests.all	restore_test.test.many torrents come back a few at a time and in the order of the queue

@@ -182,6 +182,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
         allocator: std.mem.Allocator,
         mutex: sync.Mutex = .{},
         sessions: std.StringHashMap(*TorrentSession),
+        next_sync_instance: u64 = 1,
         shared_event_loop: ?*EventLoop = null,
         default_save_path: []const u8 = "/tmp/varuna-downloads",
         temp_path: []const u8 = "",
@@ -2013,14 +2014,45 @@ pub fn SessionManagerOf(comptime IO: type) type {
             return self.statsWithManagerValues(session, session.getStats());
         }
 
+        const ManagerStats = struct {
+            queue_position: u32,
+            moving: bool,
+            max_ratio: f64,
+            max_seeding_time: i64,
+
+            fn apply(self: ManagerStats, stats: *Stats) void {
+                stats.queue_position = self.queue_position;
+                stats.moving = self.moving;
+                stats.max_ratio = self.max_ratio;
+                stats.max_seeding_time = self.max_seeding_time;
+            }
+
+            fn syncSeed(self: ManagerStats) u64 {
+                const values = [_]u64{
+                    self.queue_position,
+                    @intFromBool(self.moving),
+                    @bitCast(self.max_ratio),
+                    @bitCast(self.max_seeding_time),
+                };
+                return std.hash.Wyhash.hash(0, std.mem.asBytes(&values));
+            }
+        };
+
+        fn managerStatsLocked(self: *Self, session: *TorrentSession) ManagerStats {
+            return .{
+                .queue_position = if (self.queue_manager.config.enabled)
+                    self.queue_manager.getPosition(session.info_hash_hex) orelse 0
+                else
+                    0,
+                .moving = self.torrentMovingLocked(session),
+                .max_ratio = self.effectiveRatioLimit(session),
+                .max_seeding_time = self.effectiveSeedingTimeLimit(session),
+            };
+        }
+
         fn statsWithManagerValues(self: *Self, session: *TorrentSession, stats: Stats) Stats {
             var s = stats;
-            if (self.queue_manager.config.enabled) {
-                s.queue_position = self.queue_manager.getPosition(session.info_hash_hex) orelse 0;
-            }
-            s.moving = self.torrentMovingLocked(session);
-            s.max_ratio = self.effectiveRatioLimit(session);
-            s.max_seeding_time = self.effectiveSeedingTimeLimit(session);
+            self.managerStatsLocked(session).apply(&s);
             return s;
         }
 
@@ -2067,6 +2099,29 @@ pub fn SessionManagerOf(comptime IO: type) type {
 
             const session = self.sessions.get(hash) orelse return error.TorrentNotFound;
             return session.getTransferCounters();
+        }
+
+        pub const SyncTorrent = torrent_session_mod.SyncTorrent;
+
+        /// Read current global-counter contributions and materialize the row
+        /// only if its revision is new to the caller.
+        pub fn getSyncTorrent(self: *Self, hash: []const u8, previous_revision: ?u64) error{TorrentNotFound}!SyncTorrent {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+
+            const session = self.sessions.get(hash) orelse return error.TorrentNotFound;
+            session.mutex.lock();
+            defer session.mutex.unlock();
+
+            if (session.sync_instance == 0) {
+                session.sync_instance = self.next_sync_instance;
+                self.next_sync_instance += 1;
+            }
+
+            const manager_stats = self.managerStatsLocked(session);
+            var row = session.syncTorrentLocked(manager_stats.syncSeed(), previous_revision);
+            if (row.stats) |*stats| manager_stats.apply(stats);
+            return row;
         }
 
         /// Get stats for a single torrent.

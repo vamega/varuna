@@ -154,6 +154,12 @@ pub const TransferCounters = struct {
     total_uploaded: u64,
 };
 
+pub const SyncTorrent = struct {
+    revision: u64,
+    counters: TransferCounters,
+    stats: ?Stats,
+};
+
 /// Torrent fields used before a list page calls getStats on its rows.
 pub const ListFields = struct {
     name: []const u8,
@@ -346,6 +352,8 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         added_on: i64,
         peer_id: [20]u8,
         tracker_key: [8]u8,
+        /// Assigned by the manager on the first sync read of this session.
+        sync_instance: u64 = 0,
 
         // BEP 52: full v2 info-hash (32 bytes, SHA-256). null for pure v1.
         info_hash_v2: ?[32]u8 = null,
@@ -1971,10 +1979,9 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             return loop.getSpeedStats(id);
         }
 
-        fn transferCountersLocked(self: *Self, speed: event_loop_mod.SpeedStats) TransferCounters {
+        fn transferCounters(self: *const Self, speed: event_loop_mod.SpeedStats, verified: u64) TransferCounters {
             // Peer and web-seed bytes contribute to the lifetime total. It must
             // also cover all verified bytes, including pieces found on disk.
-            const verified = if (self.piece_tracker) |*pt| pt.bytesComplete() else 0;
             return .{
                 .download_speed = speed.dl_speed,
                 .upload_speed = speed.ul_speed,
@@ -1986,7 +1993,8 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         pub fn getTransferCounters(self: *Self) TransferCounters {
             self.mutex.lock();
             defer self.mutex.unlock();
-            return self.transferCountersLocked(self.speedStats());
+            const verified = if (self.piece_tracker) |*pt| pt.bytesComplete() else 0;
+            return self.transferCounters(self.speedStats(), verified);
         }
 
         /// The caller holds the session mutex while using the borrowed strings.
@@ -2031,21 +2039,135 @@ pub fn TorrentSessionOf(comptime IO: type) type {
 
         /// The caller holds the session mutex.
         pub fn statsLocked(self: *Self) Stats {
-            const pieces_have = if (self.piece_tracker) |*pt| pt.completedCount() else 0;
-            const wanted_size = if (self.piece_tracker) |*pt| pt.wantedSize() else self.total_size;
-            const wanted_downloaded = if (self.piece_tracker) |*pt| pt.wantedBytesComplete() else 0;
-            const progress = wantedProgress(wanted_size, wanted_downloaded);
-            const partial_seed = self.isPartialSeed();
-            const stats_state = self.statsState(pieces_have, partial_seed);
+            return self.renderStats(self.sampleStatsLocked());
+        }
 
-            const speed_stats = self.speedStats();
-            const counters = self.transferCountersLocked(speed_stats);
+        const StatsSample = struct {
+            pieces: PieceTracker.ProgressStats,
+            counters: TransferCounters,
+            state: State,
+            total_wasted: u64,
+            peers_connected: u16,
+            connections_limit: u32,
+        };
+
+        fn sampleStatsLocked(self: *Self) StatsSample {
+            const pieces: PieceTracker.ProgressStats = if (self.piece_tracker) |*pt|
+                pt.progressStats()
+            else
+                .{ .wanted_size = self.total_size };
+            const speed = self.speedStats();
+            const sel = self.shared_event_loop;
+            return .{
+                .pieces = pieces,
+                .counters = self.transferCounters(speed, pieces.verified),
+                .state = self.statsState(pieces.pieces_have, pieces.partial_seed),
+                .total_wasted = self.baseline_wasted + speed.wasted_total,
+                .peers_connected = if (sel) |el| if (self.torrent_id_in_shared) |tid| el.peerCountForTorrent(tid) else 0 else 0,
+                .connections_limit = if (sel) |el| el.max_peers_per_torrent else self.max_peers,
+            };
+        }
+
+        /// The caller holds the session mutex. A zero revision always returns
+        /// stats. Fetching metadata and moving bytes can change the displayed
+        /// fields even if ordinary torrent settings and totals are steady.
+        pub fn syncTorrentLocked(self: *Self, manager_seed: u64, previous_revision: ?u64) SyncTorrent {
+            const sample = self.sampleStatsLocked();
+            const revision = if (self.torrent_bytes.len > 0 and self.state != .metadata_fetching and
+                sample.counters.download_speed == 0 and sample.counters.upload_speed == 0)
+                self.syncRevisionLocked(sample, manager_seed)
+            else
+                0;
+
+            return .{
+                .revision = revision,
+                .counters = sample.counters,
+                .stats = if (revision != 0 and previous_revision == revision) null else self.renderStats(sample),
+            };
+        }
+
+        /// Fingerprint the inputs to renderStats for a torrent with metainfo
+        /// and no sampled traffic. Activity is then independent of wall time.
+        /// seeding_time, reannounce_in and popularity don't trigger RPC deltas.
+        fn syncRevisionLocked(self: *Self, sample: StatsSample, manager_seed: u64) u64 {
+            const tracker_source = self.effectiveTrackerSourceHash() orelse return 0;
+            const loaded = if (self.session) |*session| session else null;
+            const meta = if (loaded) |session| &session.metainfo else null;
+            const files = if (loaded) |session| session.manifest.files else &.{};
+            const scrape = self.scrape_result orelse tracker.scrape.ScrapeResult{};
+            const creation_date = if (meta) |m| m.creation_date else null;
+            const values = [_]u64{
+                self.sync_instance,
+                tracker_source,
+                sample.pieces.pieces_have,
+                self.piece_count,
+                self.total_size,
+                sample.pieces.wanted_size,
+                sample.pieces.wanted_downloaded,
+                @bitCast(sample.pieces.availability),
+                sample.counters.total_downloaded,
+                sample.counters.total_uploaded,
+                sample.total_wasted,
+                sample.peers_connected,
+                sample.connections_limit,
+                self.dl_limit,
+                self.ul_limit,
+                @bitCast(self.ratio_limit),
+                @bitCast(self.seeding_time_limit),
+                @bitCast(self.added_on),
+                @bitCast(self.completion_on),
+                @bitCast(@max(self.last_activity, self.added_on)),
+                scrape.complete,
+                scrape.incomplete,
+                scrape.downloaded,
+                files.len,
+                if (meta) |m| m.piece_length else 0,
+                @bitCast(creation_date orelse @as(i64, 0)),
+            };
+            const flags = [_]u8{
+                @backingInt(sample.state),
+                @intFromBool(sample.pieces.partial_seed),
+                @intFromBool(self.is_private),
+                @intFromBool(self.sequential_download),
+                @intFromBool(self.first_last_piece_prio),
+                @intFromBool(self.force_start),
+                @intFromBool(self.super_seeding),
+                @intFromBool(self.error_message != null),
+                @intFromBool(creation_date != null),
+            };
+            const strings = [_][]const u8{
+                self.name,
+                self.save_path,
+                self.final_path,
+                self.download_path,
+                self.category orelse "",
+                self.getTagsString(),
+                self.error_message orelse "",
+                if (self.info_hash_v1) |*hash| hash else &.{},
+                if (self.info_hash_v2) |*hash| hash else &.{},
+                if (meta) |m| m.comment orelse "" else "",
+                if (meta) |m| m.created_by orelse "" else "",
+                if (files.len != 0) files[0].relative_path else "",
+            };
+            var lengths: [strings.len]usize = undefined;
+            for (strings, &lengths) |string, *len| len.* = string.len;
+            var hasher = std.hash.Wyhash.init(manager_seed);
+            hasher.update(std.mem.asBytes(&values));
+            hasher.update(&flags);
+            hasher.update(std.mem.asBytes(&lengths));
+            for (strings) |string| if (string.len != 0) hasher.update(string);
+            return hasher.final();
+        }
+
+        fn renderStats(self: *Self, sample: StatsSample) Stats {
+            const wanted_size = sample.pieces.wanted_size;
+            const wanted_downloaded = sample.pieces.wanted_downloaded;
+            const stats_state = sample.state;
+            const counters = sample.counters;
             const metadata = if (self.shared_event_loop) |sel|
                 if (sel.metadataFetchOf(self)) |fetch| fetch.progress() else null
             else
                 null;
-
-            const total_wasted = self.baseline_wasted + speed_stats.wasted_total;
 
             // Compute ETA: bytes_remaining / download_speed
             const bytes_remaining = if (wanted_size > wanted_downloaded)
@@ -2064,7 +2186,6 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 0.0;
             const now = Clock.realClock().now();
             const active_time: i64 = if (now > self.added_on) now - self.added_on else 0;
-            const availability: f64 = if (self.piece_tracker) |*pt| pt.distributedCopies() else 0.0;
             const torrent_popularity = qbtPopularity(ratio, active_time);
 
             // Extract tracker and file metadata from parsed session (if available)
@@ -2079,10 +2200,10 @@ pub fn TorrentSessionOf(comptime IO: type) type {
 
             return .{
                 .state = stats_state,
-                .progress = progress,
+                .progress = wantedProgress(wanted_size, wanted_downloaded),
                 .download_speed = counters.download_speed,
                 .upload_speed = counters.upload_speed,
-                .pieces_have = pieces_have,
+                .pieces_have = sample.pieces.pieces_have,
                 .pieces_total = self.piece_count,
                 .wanted_size = wanted_size,
                 .total_size = self.total_size,
@@ -2090,14 +2211,14 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 .bytes_uploaded = counters.total_uploaded,
                 .total_downloaded = counters.total_downloaded,
                 .total_uploaded = counters.total_uploaded,
-                .total_wasted = total_wasted,
+                .total_wasted = sample.total_wasted,
                 .name = self.name,
                 .info_hash_hex = self.info_hash_hex,
                 .save_path = if (self.final_path.len > 0) self.final_path else self.save_path,
                 .download_path = self.download_path,
                 .storage_path = if (self.final_path.len > 0) self.save_path else null,
                 .added_on = self.added_on,
-                .peers_connected = if (self.shared_event_loop) |sel| if (self.torrent_id_in_shared) |tid| sel.peerCountForTorrent(tid) else 0 else 0,
+                .peers_connected = sample.peers_connected,
                 .error_msg = self.error_message,
                 .dl_limit = self.dl_limit,
                 .ul_limit = self.ul_limit,
@@ -2108,7 +2229,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 .super_seeding = self.super_seeding,
                 .info_hash_v2 = self.info_hash_v2,
                 .info_hash_v1 = self.info_hash_v1,
-                .partial_seed = partial_seed,
+                .partial_seed = sample.pieces.partial_seed,
                 .scrape_complete = if (self.scrape_result) |sr| sr.complete else 0,
                 .scrape_incomplete = if (self.scrape_result) |sr| sr.incomplete else 0,
                 .scrape_downloaded = if (self.scrape_result) |sr| sr.downloaded else 0,
@@ -2123,7 +2244,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 .seeding_time_limit = self.seeding_time_limit,
                 .completion_on = self.completion_on,
                 .seeding_time = self.seedingSeconds(),
-                .availability = availability,
+                .availability = sample.pieces.availability,
                 .popularity = torrent_popularity,
                 .trackers = self.effectiveTrackers(),
                 .num_files = @intCast(files.len),
@@ -2141,7 +2262,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 else
                     @max(self.last_activity, self.added_on),
                 .reannounce_in = if (stats_state == .downloading or stats_state == .seeding or stats_state == .metadata_fetching) @max(0, next_announce - now) else 0,
-                .connections_limit = if (self.shared_event_loop) |sel| sel.max_peers_per_torrent else self.max_peers,
+                .connections_limit = sample.connections_limit,
             };
         }
 
