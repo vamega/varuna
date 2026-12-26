@@ -9,8 +9,52 @@ const Output = @This();
 const stderr = 2;
 const capacity = 128;
 const Atomic = std.atomic.Value;
+const Level = logging.Level;
+const Counters = std.EnumArray(Level, Atomic(u64));
+const Counts = std.EnumArray(Level, u64);
+
+pub const ByLevel = struct {
+    debug: u64,
+    info: u64,
+    warn: u64,
+    @"error": u64,
+
+    fn read(counters: *const Counters) ByLevel {
+        var result: ByLevel = undefined;
+        inline for (comptime std.enums.values(Level)) |level| {
+            @field(result, @tagName(level)) = counters.getPtrConst(level).load(.monotonic);
+        }
+        return result;
+    }
+
+    fn from(values: Counts) ByLevel {
+        var result: ByLevel = undefined;
+        inline for (comptime std.enums.values(Level)) |level| {
+            @field(result, @tagName(level)) = values.get(level);
+        }
+        return result;
+    }
+
+    fn total(self: ByLevel) u64 {
+        return self.debug +% self.info +% self.warn +% self.@"error";
+    }
+
+    fn minus(self: ByLevel, previous: Counts) ByLevel {
+        var result: ByLevel = undefined;
+        inline for (comptime std.enums.values(Level)) |level| {
+            @field(result, @tagName(level)) = @field(self, @tagName(level)) -% previous.get(level);
+        }
+        return result;
+    }
+};
+
+/// Reserve space at admission, without displacing published records or
+/// changing their order. The final eight slots are exclusively for errors.
+const limits = Counts.init(.{ .debug = 96, .info = 112, .warn = 120, .@"error" = capacity });
+
 const Slot = struct {
     ready: Atomic(bool) = .init(false),
+    level: Level = undefined,
     len: usize = 0,
     data: [logging.line_size]u8 = undefined,
 };
@@ -21,12 +65,15 @@ const Queue = struct {
     slots: [capacity]Slot = @splat(.{}),
     head: Atomic(usize) = .init(0),
     tail: Atomic(usize) = .init(0),
-    lost: Atomic(u64) = .init(0),
+    high_water: Atomic(usize) = .init(0),
+    lost: Counters = .initFill(.init(0)),
+    reported: Counts = .initFill(0),
 
-    fn push(q: *Queue, line: []const u8) void {
+    fn push(q: *Queue, level: Level, line: []const u8) void {
         var t = q.tail.load(.monotonic);
         while (true) {
-            if (t -% q.head.load(.acquire) >= capacity) {
+            const depth = t -% q.head.load(.acquire);
+            if (depth >= limits.get(level)) {
                 // Another producer may have published and the consumer
                 // advanced past our old tail while we were descheduled.
                 const latest = q.tail.load(.monotonic);
@@ -34,38 +81,69 @@ const Queue = struct {
                     t = latest;
                     continue;
                 }
-                _ = q.lost.fetchAdd(1, .monotonic);
+                _ = q.lost.getPtr(level).fetchAdd(1, .monotonic);
                 return;
             }
-            t = q.tail.cmpxchgWeak(t, t +% 1, .monotonic, .monotonic) orelse break;
+            if (q.tail.cmpxchgWeak(t, t +% 1, .monotonic, .monotonic)) |latest| {
+                t = latest;
+                continue;
+            }
+            if (depth >= q.high_water.load(.monotonic)) _ = q.high_water.fetchMax(depth + 1, .monotonic);
+            break;
         }
         const slot = &q.slots[t % capacity];
         @memcpy(slot.data[0..line.len], line);
+        slot.level = level;
         slot.len = line.len;
         slot.ready.store(true, .release);
     }
 
-    fn take(q: *Queue, buf: []u8) usize {
+    fn depthNow(q: *const Queue) usize {
+        return q.tail.load(.monotonic) -% q.head.load(.monotonic);
+    }
+
+    // Only the consumer advances this cursor. Reading stats never changes it.
+    fn unreported(q: *Queue) ByLevel {
+        const now = ByLevel.read(&q.lost);
+        const delta = now.minus(q.reported);
+        inline for (comptime std.enums.values(Level)) |level| {
+            q.reported.set(level, @field(now, @tagName(level)));
+        }
+        return delta;
+    }
+
+    fn take(q: *Queue, s: *Stream) void {
         var h = q.head.load(.monotonic);
-        var n: usize = 0;
-        while (n + logging.line_size <= buf.len) {
+        s.first = 0;
+        s.count = 0;
+        while (s.end + logging.line_size <= s.batch.len) {
             const slot = &q.slots[h % capacity];
             if (!slot.ready.load(.acquire)) break;
-            @memcpy(buf[n..][0..slot.len], slot.data[0..slot.len]);
-            n += slot.len;
+            @memcpy(s.batch[s.end..][0..slot.len], slot.data[0..slot.len]);
+            s.end += slot.len;
+            s.records[s.count] = .{ .level = slot.level, .end = @intCast(s.end) };
+            s.count += 1;
             slot.ready.store(false, .monotonic);
             h +%= 1;
         }
-        if (n != 0) q.head.store(h, .release);
-        return n;
+        if (s.count != 0) q.head.store(h, .release);
     }
 };
 
-const Notice = struct { file: bool, reason: anyerror, unwritten: usize, queued: usize, dropped: u64 };
+const Notice = struct { file: bool, reason: anyerror, unwritten: usize, queued: usize, dropped: ByLevel };
 
 const Stream = struct {
     queue: Queue = .{},
     batch: [32 * 1024]u8 = undefined,
+    // Keep boundaries until completion. Short writes may end in the middle
+    // of a record, and stderr fallback may need to replay that record.
+    records: [capacity]struct { level: Level, end: u16 } = undefined,
+    first: usize = 0,
+    count: usize = 0,
+    delivered: Counts = .initFill(0),
+    bytes_written: u64 = 0,
+    write_failures: u64 = 0,
+    last_error: ?anyerror = null,
     pos: usize = 0,
     end: usize = 0,
     fd: posix.fd_t = -1,
@@ -87,19 +165,27 @@ const Stream = struct {
                 .reason = notice.reason,
                 .unwritten_bytes = notice.unwritten,
                 .queued = notice.queued,
-                .dropped = notice.dropped,
+                .dropped = notice.dropped.total(),
+                .dropped_debug = notice.dropped.debug,
+                .dropped_info = notice.dropped.info,
+                .dropped_warn = notice.dropped.warn,
+                .dropped_error = notice.dropped.@"error",
             }).len;
             s.notice = null;
         }
-        const lost = s.queue.lost.swap(0, .monotonic);
-        if (lost != 0) {
+        const lost = s.queue.unreported();
+        if (lost.total() != 0) {
             // Bypass both level filtering and the full producer queue.
-            s.end += logging.encode(s.batch[s.end..][0..logging.line_size], format, logging.nowMs(), .warn, "logging", "log queue full", .{
+            s.end += logging.encode(s.batch[s.end..][0..logging.line_size], format, logging.nowMs(), if (lost.@"error" != 0) .@"error" else .warn, "logging", "log queue full", .{
                 .destination = if (s.fd == stderr) "console" else "file",
-                .dropped = lost,
+                .dropped = lost.total(),
+                .dropped_debug = lost.debug,
+                .dropped_info = lost.info,
+                .dropped_warn = lost.warn,
+                .dropped_error = lost.@"error",
             }).len;
         }
-        s.end += s.queue.take(s.batch[s.end..]);
+        s.queue.take(s);
     }
 
     fn submit(s: *Stream, io: anytype, format: logging.Format) !void {
@@ -124,10 +210,15 @@ const Stream = struct {
         };
         if (n == 0) s.failure = error.NoProgress;
         s.pos += n;
+        s.bytes_written +%= n;
+        while (s.first < s.count and s.records[s.first].end <= s.pos) : (s.first += 1) {
+            s.delivered.getPtr(s.records[s.first].level).* +%= 1;
+        }
         return .disarm;
     }
 };
 
+offered: Counters = .initFill(.init(0)),
 streams: [2]?*Stream = .{ null, null },
 format: logging.Format,
 file_fd: ?posix.fd_t = null,
@@ -164,14 +255,74 @@ pub fn deinit(out: *Output, allocator: std.mem.Allocator) void {
     for (out.streams) |stream| if (stream) |s| allocator.destroy(s);
 }
 
+pub const Stats = struct {
+    queue_capacity: usize = capacity,
+    admission_limits: ByLevel = ByLevel.from(limits),
+    offered_by_level: ByLevel,
+    console: ?DestinationStats,
+    file: ?DestinationStats,
+};
+
+pub const DestinationStats = struct {
+    state: enum { healthy, fallback_stderr, failed },
+    last_error: ?[]const u8,
+    write_failures: u64,
+    queue_depth: usize,
+    queue_high_water: usize,
+    pending_bytes: usize,
+    write_in_flight: bool,
+    bytes_written: u64,
+    records_written: u64,
+    overflow: u64,
+    dropped: u64,
+    dropped_by_level: ByLevel,
+
+    fn snapshot(stream: ?*const Stream, offered: ByLevel) ?DestinationStats {
+        const s = stream orelse return null;
+        const disabled = s.disabled.load(.acquire);
+        const overflow = ByLevel.read(&s.queue.lost);
+        // After permanent failure nothing else can be delivered. Include
+        // abandoned records and later attempts, without counting a replay
+        // from a file to stderr as a loss.
+        const lost = if (disabled) offered.minus(s.delivered) else overflow;
+        const depth = if (disabled) 0 else s.queue.depthNow();
+        return .{
+            .state = if (disabled) .failed else if (s.last_error != null) .fallback_stderr else .healthy,
+            .last_error = if (s.last_error) |err| @errorName(err) else null,
+            .write_failures = s.write_failures,
+            .queue_depth = depth,
+            .queue_high_water = @max(depth, s.queue.high_water.load(.monotonic)),
+            .pending_bytes = if (disabled) 0 else s.end - s.pos,
+            .write_in_flight = s.pending,
+            .bytes_written = s.bytes_written,
+            .records_written = ByLevel.from(s.delivered).total(),
+            .overflow = overflow.total(),
+            .dropped = lost.total(),
+            .dropped_by_level = lost,
+        };
+    }
+};
+
+/// Read on the event-loop thread. Producers can reserve slots during the
+/// snapshot. No record bytes, log paths or mutable counters escape.
+pub fn stats(out: *const Output) Stats {
+    const offered = ByLevel.read(&out.offered);
+    return .{
+        .offered_by_level = offered,
+        .console = DestinationStats.snapshot(out.streams[0], offered),
+        .file = DestinationStats.snapshot(out.streams[1], offered),
+    };
+}
+
 pub fn sink(out: *Output) logging.Sink {
     return .{ .context = out, .send = send };
 }
 
-fn send(context: *anyopaque, line: []const u8) void {
+fn send(context: *anyopaque, level: Level, line: []const u8) void {
     const out: *Output = @ptrCast(@alignCast(context));
+    _ = out.offered.getPtr(level).fetchAdd(1, .monotonic);
     for (out.streams) |stream| if (stream) |s| {
-        if (!s.disabled.load(.monotonic)) s.queue.push(line);
+        if (!s.disabled.load(.monotonic)) s.queue.push(level, line);
     };
 }
 
@@ -210,12 +361,14 @@ pub fn pump(out: *Output, io: anytype) void {
         };
         if (s.failure) |err| {
             s.failure = null;
+            s.write_failures += 1;
+            s.last_error = err;
             const notice: Notice = .{
                 .file = s.fd != stderr,
                 .reason = err,
                 .unwritten = s.end - s.pos,
-                .queued = s.queue.tail.load(.monotonic) -% s.queue.head.load(.monotonic),
-                .dropped = s.queue.lost.swap(0, .monotonic),
+                .queued = s.queue.depthNow(),
+                .dropped = s.queue.unreported(),
             };
             if (out.streams[1 - i] == null and s.fd != stderr) {
                 // File-only configuration. Replay the unfinished record
@@ -248,7 +401,7 @@ pub fn finish(out: *Output, io: anytype) !void {
         for (out.streams) |stream| if (stream) |s| {
             if (s.disabled.load(.acquire)) continue;
             pending = pending or s.pending;
-            more = more or s.notice != null or s.pos != s.end or s.queue.head.load(.monotonic) != s.queue.tail.load(.monotonic);
+            more = more or s.notice != null or s.pos != s.end or s.queue.depthNow() != 0;
         };
         if (pending) try io.tick(1) else if (!more) break;
     }
@@ -272,12 +425,16 @@ test "structured logging appends short writes and drains both destinations befor
         try out.open(&io, "/events");
         try io.setFdFault(out.file_fd.?, .{ .max_write = 3 });
         var line = "msg=first\n".*;
-        send(&out, &line);
+        send(&out, .info, &line);
         @memset(&line, '!');
         out.pump(&io);
-        send(&out, "msg=second\n");
+        send(&out, .info, "msg=second\n");
         try out.finish(&io);
         try testing.expect(!out.failed);
+        const stats_after = out.stats();
+        try testing.expectEqual(2, stats_after.file.?.records_written);
+        try testing.expectEqual(2, stats_after.console.?.records_written);
+        try testing.expectEqual("msg=first\nmsg=second\n".len, stats_after.file.?.bytes_written);
         try testing.expectEqual(0, io.open_fds.count());
     }
     const expected = "msg=first\nmsg=second\nmsg=first\nmsg=second\n";
@@ -294,7 +451,7 @@ test "structured logging reports every overflow even without another producer" {
     try io.setFileBytes(stderr, "");
     var out = try init(testing.allocator, .json, true, false);
     defer out.deinit(testing.allocator);
-    for (0..capacity + 7) |_| send(&out, "{}\n");
+    for (0..capacity + 7) |_| send(&out, .@"error", "{}\n");
     try out.finish(&io);
     const terminal = io.file_state.getPtr(stderr).?;
     var buf: [2048]u8 = undefined;
@@ -312,9 +469,22 @@ test "structured logging falls back to stderr when a file stops accepting writes
         defer out.deinit(testing.allocator);
         try out.open(&io, "/events");
         try io.setFdFault(out.file_fd.?, .{ .write = error.NoSpaceLeft });
-        send(&out, "msg=important\n");
+        send(&out, .info, "msg=important\n");
         try out.finish(&io);
         try testing.expect(!out.failed);
+        const file = out.stats().file.?;
+        try testing.expectEqualStrings("NoSpaceLeft", file.last_error.?);
+        try testing.expectEqual(1, file.write_failures);
+        if (dual) {
+            try testing.expectEqual(.failed, file.state);
+            try testing.expectEqual(1, file.dropped_by_level.info);
+            try testing.expectEqual(1, out.stats().console.?.records_written);
+        } else {
+            try testing.expectEqual(.fallback_stderr, file.state);
+            try testing.expectEqual(0, file.dropped);
+            try testing.expectEqual(1, file.records_written);
+            try testing.expect(out.stats().console == null);
+        }
         const terminal = io.file_state.getPtr(stderr).?;
         var buf: [1024]u8 = undefined;
         const bytes = buf[0..terminal.readUnion(0, &buf)];
@@ -357,13 +527,101 @@ test "structured logging filters before delivery and reports a zero write to a f
     log.info("hidden", .{});
     log.err("visible", .{ .code = 42 });
     out.pump(&io);
-    for (0..capacity) |_| log.warn("warning", .{});
+    for (0..capacity) |_| log.err("queued", .{});
     try out.finish(&io);
     const terminal = io.file_state.getPtr(stderr).?;
     var buf: [16384]u8 = undefined;
     const bytes = buf[0..terminal.readUnion(0, &buf)];
+    const after = out.stats();
+    try testing.expectEqual(0, after.offered_by_level.info);
+    try testing.expectEqual(0, after.offered_by_level.debug);
+    try testing.expectEqual(capacity + 1, after.file.?.dropped_by_level.@"error");
+    try testing.expectEqual(0, after.file.?.overflow);
+    try testing.expectEqual(0, after.console.?.dropped);
     try testing.expectEqual(0, std.mem.count(u8, bytes, "hidden"));
     try testing.expectEqual(1, std.mem.count(u8, bytes, "msg=visible code=42"));
-    try testing.expectEqual(capacity, std.mem.count(u8, bytes, "msg=warning"));
+    try testing.expectEqual(capacity, std.mem.count(u8, bytes, "msg=queued"));
     try testing.expectEqual(1, std.mem.count(u8, bytes, "destination=file reason=NoProgress"));
+}
+
+test "structured logging reserves slots for higher levels and reports only new losses" {
+    var io = try SimIO.init(testing.allocator, .{ .pending_capacity = 4, .socket_capacity = 1 });
+    defer io.deinit();
+    try io.setFileBytes(stderr, "");
+    var out = try init(testing.allocator, .json, true, false);
+    defer out.deinit(testing.allocator);
+    logging.configure(.{ .level = .debug, .format = .json }, out.sink());
+    defer logging.configure(.{}, null);
+    const log = logging.scoped(.priority);
+
+    for (0..97) |_| log.debug("debug message", .{});
+    try testing.expectEqual(96, out.stats().console.?.queue_depth);
+    for (0..18) |_| log.info("info message", .{});
+    try testing.expectEqual(112, out.stats().console.?.queue_depth);
+    for (0..11) |_| log.warn("warning message", .{});
+    try testing.expectEqual(120, out.stats().console.?.queue_depth);
+    for (0..12) |_| log.err("error message", .{});
+    const full = out.stats().console.?;
+    try testing.expectEqual(128, full.queue_depth);
+    try testing.expectEqual(10, full.dropped);
+    try testing.expectEqualDeep(ByLevel{ .debug = 1, .info = 2, .warn = 3, .@"error" = 4 }, full.dropped_by_level);
+    try testing.expectEqualDeep(full, out.stats().console.?);
+
+    out.pump(&io);
+    const writing = out.stats().console.?;
+    try testing.expect(writing.write_in_flight and writing.pending_bytes != 0);
+    try testing.expectEqual(0, writing.records_written);
+    try testing.expectEqual(0, writing.queue_depth);
+    for (0..97) |_| log.debug("second burst", .{});
+    try out.finish(&io);
+    const drained = out.stats().console.?;
+    try testing.expectEqual(128, drained.queue_high_water);
+    try testing.expectEqual(224, drained.records_written);
+    try testing.expectEqual(11, drained.overflow);
+    try testing.expectEqual(11, drained.dropped);
+    try testing.expect(!drained.write_in_flight);
+    try testing.expectEqual(0, drained.pending_bytes);
+
+    const terminal = io.file_state.getPtr(stderr).?;
+    var buf: [32768]u8 = undefined;
+    const bytes = buf[0..terminal.readUnion(0, &buf)];
+    try testing.expectEqual(2, std.mem.count(u8, bytes, "log queue full"));
+    try testing.expectEqual(1, std.mem.count(u8, bytes, "\"dropped\":10,"));
+    try testing.expectEqual(1, std.mem.count(u8, bytes, "\"dropped\":1,"));
+    try testing.expectEqual(1, std.mem.count(u8, bytes, "\"dropped_error\":4"));
+    try testing.expectEqual(96, std.mem.count(u8, bytes, "debug message"));
+    try testing.expectEqual(16, std.mem.count(u8, bytes, "info message"));
+    try testing.expectEqual(8, std.mem.count(u8, bytes, "warning message"));
+    try testing.expectEqual(8, std.mem.count(u8, bytes, "error message"));
+    try testing.expectEqual(96, std.mem.count(u8, bytes, "second burst"));
+}
+
+test "structured logging distinguishes a short write from a lost record after failure" {
+    var io = try SimIO.init(testing.allocator, .{ .pending_capacity = 4, .socket_capacity = 1 });
+    defer io.deinit();
+    try io.setFileBytes(stderr, "");
+    var out = try init(testing.allocator, .logfmt, true, false);
+    defer out.deinit(testing.allocator);
+    try io.setFdFault(stderr, .{ .max_write = 6 });
+    send(&out, .warn, "sent\n");
+    send(&out, .@"error", "partial\n");
+    out.pump(&io);
+    try io.tick(1);
+    try testing.expectEqual(1, out.stats().console.?.records_written);
+    try io.setFdFault(stderr, .{ .write = error.BrokenPipe });
+    out.pump(&io);
+    try io.tick(1);
+    send(&out, .debug, "queued\n");
+    out.pump(&io);
+    try testing.expect(out.failed);
+    send(&out, .info, "after failure\n");
+    try out.finish(&io);
+    const dest = out.stats().console.?;
+    try testing.expectEqual(.failed, dest.state);
+    try testing.expectEqualStrings("BrokenPipe", dest.last_error.?);
+    try testing.expectEqual(6, dest.bytes_written);
+    try testing.expectEqual(1, dest.records_written);
+    try testing.expectEqual(0, dest.overflow);
+    try testing.expectEqual(3, dest.dropped);
+    try testing.expectEqualDeep(ByLevel{ .debug = 1, .info = 1, .warn = 0, .@"error" = 1 }, dest.dropped_by_level);
 }

@@ -206,6 +206,15 @@ pub fn ApiHandlerOf(comptime IO: type) type {
                 return withCors(self.handleTorrents(allocator, request.method, action, params));
             }
 
+            if (std.mem.eql(u8, route_path, "/api/v2/varuna/log/stats")) {
+                if (!std.mem.eql(u8, request.method, "GET"))
+                    return withCors(.{ .status = 405, .body = "{\"error\":\"method not allowed\"}" });
+                if (self.session_manager.shared_event_loop) |el| {
+                    if (el.log_output) |out| return withCors(json_response.response(allocator, 200, out.stats()));
+                }
+                return withCors(.{ .status = 503, .body = "{\"error\":\"logging unavailable\"}" });
+            }
+
             if (std.mem.eql(u8, route_path, "/api/v2/log/main")) {
                 return withCors(self.handleMainLog(allocator, params));
             }

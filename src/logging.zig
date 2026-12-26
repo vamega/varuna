@@ -15,7 +15,7 @@ pub const Options = struct {
 
 pub const Sink = struct {
     context: *anyopaque,
-    send: *const fn (*anyopaque, []const u8) void,
+    send: *const fn (*anyopaque, Level, []const u8) void,
 };
 
 /// Installed before starting threads, removed after joining them.
@@ -60,7 +60,7 @@ fn emit(comptime level: Level, comptime scope: @EnumLiteral(), msg: []const u8, 
     if (!enabled(level)) return;
     var buf: [line_size]u8 = undefined;
     const line = encode(&buf, options.format, nowMs(), level, @tagName(scope), msg, fields);
-    if (sink) |out| return out.send(out.context, line);
+    if (sink) |out| return out.send(out.context, level, line);
     if (comptime simulation or builtin.is_test) {
         // Keep the simulator's per-host history and the Zig test runner's
         // error accounting. Never send simulated events to a real file.

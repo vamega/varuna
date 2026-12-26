@@ -268,8 +268,12 @@ layout-piece-offset-0	tests.properties.all	torrents.test.every byte of every fil
 ledbat-zero-delay	src.root	net.ledbat.test.ledbat takes no base delay from a peer that has not measured one
 lifted-ban-saved	tests.all	restore_test.test.a peer that sent bad data stays banned
 limited-request-dropped	tests.all	peer_rules_test.test.the upload limit delays answers, and peers take turns
+logging-count-partial-record	src.root	io.log_output.test.structured logging distinguishes a short write from a lost record after failure
+logging-healthy-fallback	tests.all	api_endpoints_test.test.structured logging statistics require a session and polling preserves loss counts
 logging-no-console-deadline	src.root	io.real_io.test.structured logging limits the wait for a stalled console pipe
+logging-no-reserve	src.root	io.log_output.test.structured logging reserves slots for higher levels and reports only new losses
 logging-raw-wire-text	src.root	io.log_output.test.structured logging preserves types, escapes wire text and marks oversized fields
+logging-reset-counts	tests.properties.all	logging.test.structured logging accounts for every record across mixed bursts and drains
 logging-short-write	src.root	io.log_output.test.structured logging appends short writes and drains both destinations before close
 logging-silent-overflow	src.root	io.log_output.test.structured logging reports every overflow even without another producer
 lone-file-without-folder	src.root	storage.manifest.test.a files list means a folder, also with one entry

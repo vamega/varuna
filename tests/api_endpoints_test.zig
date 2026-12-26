@@ -891,3 +891,71 @@ test "a request without a session is refused before its body is parsed" {
         try std.testing.expectEqual(case.status, resp.status);
     }
 }
+
+test "structured logging statistics require a session and polling preserves loss counts" {
+    const testing = std.testing;
+    const a = testing.allocator;
+    const SimIO = varuna.io.sim_io.SimIO;
+    const Output = varuna.io.LogOutput;
+    var out = try Output.init(a, .logfmt, false, true);
+    defer out.deinit(a);
+    var el = try varuna.io.event_loop.EventLoopOf(SimIO).initBareWithIO(a, try SimIO.init(a, .{}), 0);
+    defer el.deinit();
+    var manager = varuna.daemon.session_manager.SessionManagerOf(SimIO).init(a);
+    defer manager.deinit();
+    manager.shared_event_loop = &el;
+    var handler: handlers_mod.ApiHandlerOf(SimIO) = .{
+        .session_manager = &manager,
+        .sync_state = .{ .allocator = a },
+        .peer_sync_state = .{ .allocator = a },
+    };
+    const path = "/api/v2/varuna/log/stats";
+    var request = server_mod.Request{ .method = "GET", .path = path, .body = "" };
+    try testing.expectEqual(403, handler.handle(a, request).status);
+    const sid = handler.session_store.createSession(&el.random);
+    request.cookie_sid = &sid;
+    try testing.expectEqual(503, handler.handle(a, request).status);
+    try el.io.setFileBytes(2, "");
+    try out.open(&el.io, "/private-events.log");
+    el.log_output = &out;
+    request.method = "POST";
+    try testing.expectEqual(405, handler.handle(a, request).status);
+    request.method = "GET";
+    const sink = out.sink();
+    for (0..100) |_| sink.send(sink.context, .debug, "msg=private-message\n");
+    sink.send(sink.context, .warn, "msg=warning\n");
+    for (0..2) |_| {
+        const response = handler.handle(a, request);
+        defer if (response.owned_body) |body| a.free(body);
+        try testing.expectEqual(200, response.status);
+        try testing.expectEqualStrings("application/json", response.content_type);
+        try testing.expect(std.mem.indexOf(u8, response.body, "private-") == null);
+        const parsed = try std.json.parseFromSlice(Output.Stats, a, response.body, .{});
+        defer parsed.deinit();
+        const snapshot = parsed.value;
+        try testing.expect(snapshot.console == null);
+        try testing.expectEqual(128, snapshot.queue_capacity);
+        try testing.expectEqual(96, snapshot.admission_limits.debug);
+        try testing.expectEqual(100, snapshot.offered_by_level.debug);
+        const file = snapshot.file.?;
+        try testing.expectEqual(.healthy, file.state);
+        try testing.expectEqual(97, file.queue_depth);
+        try testing.expectEqual(97, file.queue_high_water);
+        try testing.expectEqual(4, file.dropped_by_level.debug);
+        try testing.expectEqual(0, file.dropped_by_level.warn);
+    }
+    try el.io.setFdFault(out.file_fd.?, .{ .write = error.NoSpaceLeft });
+    out.pump(&el.io);
+    try el.io.tick(1);
+    out.pump(&el.io);
+    const fallback = handler.handle(a, request);
+    defer if (fallback.owned_body) |body| a.free(body);
+    try testing.expect(std.mem.indexOf(u8, fallback.body, "private-") == null);
+    const parsed = try std.json.parseFromSlice(Output.Stats, a, fallback.body, .{});
+    defer parsed.deinit();
+    const file = parsed.value.file.?;
+    try testing.expectEqual(.fallback_stderr, file.state);
+    try testing.expectEqualStrings("NoSpaceLeft", file.last_error.?);
+    try testing.expectEqual(4, file.dropped);
+    try testing.expect(file.pending_bytes != 0);
+}

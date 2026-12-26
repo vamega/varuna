@@ -23,12 +23,19 @@ const ScreenLog = struct {
     dropped: usize = 0,
     drawing: bool = false,
 
-    fn send(ctx: *anyopaque, line: []const u8) void {
+    fn send(ctx: *anyopaque, level: logging.Level, line: []const u8) void {
         const self: *ScreenLog = @ptrCast(@alignCast(ctx));
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         if (!self.drawing) return logging.console(line);
-        if (line.len > self.bytes.len - self.len) {
+        // Leave room for one maximum-size record at each higher level.
+        const reserve: usize = switch (level) {
+            .debug => 3 * logging.line_size,
+            .info => 2 * logging.line_size,
+            .warn => logging.line_size,
+            .@"error" => 0,
+        };
+        if (line.len + reserve > self.bytes.len - self.len) {
             self.dropped += 1;
             return;
         }
