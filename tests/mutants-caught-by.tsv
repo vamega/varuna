@@ -284,6 +284,11 @@ lifted-ban-saved	tests.all	restore_test.test.a peer that sent bad data stays ban
 limited-request-dropped	tests.all	peer_rules_test.test.the upload limit delays answers, and peers take turns
 logging-count-partial-record	src.root	io.log_output.test.structured logging distinguishes a short write from a lost record after failure
 logging-healthy-fallback	tests.all	api_endpoints_test.test.structured logging statistics require a session and polling preserves loss counts
+logging-journal-batch	src.root	io.log_output.test.structured logging sends a separate journal datagram for each record and priority on Linux
+logging-journal-length	tests.properties.all	logging.test.structured logging frames arbitrary journal values without injecting fields
+logging-journal-priority	tests.properties.all	logging.test.structured logging frames arbitrary journal values without injecting fields
+logging-journal-short-file	src.root	io.log_output.test.structured logging reports journal overflow without starving records or merging notices
+logging-journal-suffix	src.root	io.log_output.test.structured logging never retries a journal suffix and reports both failed destinations to the file
 logging-no-console-deadline	src.root	io.real_io.test.structured logging limits the wait for a stalled console pipe
 logging-no-reserve	src.root	io.log_output.test.structured logging reserves slots for higher levels and reports only new losses
 logging-raw-wire-text	src.root	io.log_output.test.structured logging preserves types, escapes wire text and marks oversized fields
