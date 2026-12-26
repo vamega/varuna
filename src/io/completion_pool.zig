@@ -5,12 +5,14 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 pub fn Pool(comptime T: type) type {
+    return SizedPool(T, 32);
+}
+
+pub fn SizedPool(comptime T: type, comptime limit: usize) type {
     return struct {
         const Self = @This();
 
-        // 32 spans and 32 file requests retain about 13 KiB per busy loop
-        // on x86-64. Empty loops pay only for the pointer stacks.
-        idle: [32]*T = undefined,
+        idle: [limit]*T = undefined,
         count: usize = 0,
 
         /// The caller must initialize the entire object before submission.

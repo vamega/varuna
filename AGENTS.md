@@ -217,6 +217,7 @@ When adding daemon I/O, use the ring or event loop and run `zig build test-sysca
 See [docs/io_uring_static_violation_analysis.md](docs/io_uring_static_violation_analysis.md) for the static analysis of current and historical violations.
 
 ## Key Docs
+- [Reuse encrypted TCP batches](progress-reports/2026-12-26-encrypted-batches.md)
 - [Torrent proxies](docs/proxy.md) and [implementation notes](progress-reports/2026-12-26-torrent-proxies.md) - SOCKS5, HTTP(S) CONNECT, destination DNS and UDP relay behavior
 - [Structured logging](docs/logging.md) and [implementation notes](progress-reports/2026-12-26-structured-logging.md) - levels, typed fields, [queue priorities and delivery statistics](progress-reports/2026-12-26-log-priorities.md)
 - [Runtime DNS and simulation checks](progress-reports/2026-12-25-runtime-dns.md) - Linux resolver policies, simulated DNS servers and mutation tests

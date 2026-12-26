@@ -173,30 +173,63 @@ pub const PieceBufferPool = struct {
 /// receiving a PIECE. Keep those messages separate from block buffers.
 pub const MessageBufferPool = struct {
     const Pool = @import("completion_pool.zig").Pool;
+    const BatchPool = @import("completion_pool.zig").SizedPool;
     const control_capacity = 512;
     pub const capacity = 4 + 1 + 8 + 16 * 1024;
 
     controls: Pool([control_capacity]u8) = .{},
     blocks: Pool([capacity]u8) = .{},
 
+    // Encrypted TCP batches need writable storage until the final send.
+    // Four spares per class retain at most 320 KiB plus framing per loop.
+    pairs: BatchPool([capacity * 2]u8, 4) = .{},
+    triples: BatchPool([capacity * 3]u8, 4) = .{},
+
     /// Return the original slice to release. Its length identifies the pool.
     pub fn acquire(self: *MessageBufferPool, allocator: std.mem.Allocator, len: usize) ![]u8 {
         if (len <= control_capacity) return (try self.controls.acquire(allocator))[0..len];
         if (len <= capacity) return (try self.blocks.acquire(allocator))[0..len];
+        if (len == capacity * 2) return (try self.pairs.acquire(allocator))[0..len];
+        if (len == capacity * 3) return (try self.triples.acquire(allocator))[0..len];
         return allocator.alloc(u8, len);
     }
 
     pub fn release(self: *MessageBufferPool, allocator: std.mem.Allocator, buf: []u8) void {
         if (buf.len <= control_capacity) return self.controls.release(allocator, buf.ptr[0..control_capacity]);
         if (buf.len <= capacity) return self.blocks.release(allocator, buf.ptr[0..capacity]);
+        if (buf.len == capacity * 2) return self.pairs.release(allocator, buf.ptr[0 .. capacity * 2]);
+        if (buf.len == capacity * 3) return self.triples.release(allocator, buf.ptr[0 .. capacity * 3]);
         allocator.free(buf);
     }
 
     pub fn deinit(self: *MessageBufferPool, allocator: std.mem.Allocator) void {
         self.controls.deinit(allocator);
         self.blocks.deinit(allocator);
+        self.pairs.deinit(allocator);
+        self.triples.deinit(allocator);
     }
 };
+
+test "encrypted batches reuse exact sizes only after release" {
+    var counter = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const a = counter.allocator();
+    var pool: MessageBufferPool = .{};
+    defer pool.deinit(a);
+    for ([_]usize{ 2, 3 }) |blocks| {
+        const len = MessageBufferPool.capacity * blocks;
+        const first = try pool.acquire(a, len);
+        defer pool.release(a, first);
+        const second = try pool.acquire(a, len);
+        try std.testing.expect(first.ptr != second.ptr);
+        pool.release(a, second);
+        const before = counter.allocated_bytes;
+        const reused = try pool.acquire(a, len);
+        defer pool.release(a, reused);
+        try std.testing.expectEqual(before, counter.allocated_bytes);
+        try std.testing.expectEqual(len, reused.len);
+        try std.testing.expectEqual(second.ptr, reused.ptr);
+    }
+}
 
 test "message buffers reuse within each class and allocate oversized messages exactly" {
     var counter = std.testing.FailingAllocator.init(std.testing.allocator, .{});

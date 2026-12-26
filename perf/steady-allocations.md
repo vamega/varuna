@@ -1,5 +1,9 @@
 # Steady transfer allocations
 
+The [implementation reports](../progress-reports/2026-12-26-encrypted-batches.md)
+start with the smaller encrypted batch pools. The results below describe
+the original experiments.
+
 Follow-up to the [download pool measurements](../progress-reports/2026-12-26-download-pools.md).
 The baseline is `350aa685`. The production daemon uses
 `std.heap.c_allocator` and shares the event loop across torrents

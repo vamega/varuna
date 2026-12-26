@@ -5,6 +5,8 @@ Update it whenever a milestone lands, the near-term backlog changes, or a new op
 
 ## Done
 
+- [Reuse encrypted TCP batches](progress-reports/2026-12-26-encrypted-batches.md)
+
 - [Steady transfer measurements](progress-reports/2026-12-26-steady-allocations.md) separate SHA-1 from recheck I/O, plaintext from encrypted seeding, and sustained downloads from burst allocations. The two trial pool changes remain experimental.
 
 - [Download allocation measurements](progress-reports/2026-12-26-download-pools.md) cover separate metadata and payload pools, small control messages, uTP queue capacity and small WebAPI list polls. Idle download payloads are limited to 32 buffers and 4 MiB per event loop.

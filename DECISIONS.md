@@ -15,6 +15,13 @@ Use [STATUS.md](STATUS.md) for the running list of completed work, next work, an
 
 ## Decision Entries
 
+### 2026-12-26 Bound encrypted upload reuse
+
+Pool exact two- and three-block frames for encrypted TCP. They stay
+private until the last send completion. Retain at most four of each
+size per event loop and allocate on demand. Split or unusual lengths
+keep their existing release path. See [encrypted upload tests](progress-reports/2026-12-26-encrypted-batches.md).
+
 ### 2026-12-26 Reuse piece storage at two different points
 
 The event loop can recycle detached metadata as soon as the hasher

@@ -190,6 +190,7 @@ effective-trackers-retain-magnet	src.root	daemon.torrent_session.test.effective 
 effective-trackers-stale-after-add	src.root	daemon.torrent_session.test.effective tracker URLs and source hash follow overrides
 empty-part-sent-alone	src.root	io.buffer_pools.test.an empty part at the end is not left to send alone
 encrypted-handshake-read-as-plaintext	src.root	io.utp_handler.test.a uTP peer that starts with an MSE handshake gets an encrypted answer
+encrypted-pairs-miss-reuse	src.root	io.buffer_pools.test.encrypted batches reuse exact sizes only after release
 ended-recheck-keeps-its-room	tests.all	recheck_test.test.rechecks that end early leave their room to the ones that wait
 endgame-asks-again-and-again	tests.all	peer_rules_test.test.in the endgame a block is asked of two peers at most, and once of each
 endgame-before-free-blocks	tests.all	peer_rules_test.test.a quick peer gets the free blocks of a piece before one that is owed

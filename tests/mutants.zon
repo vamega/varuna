@@ -3,6 +3,12 @@
 // in order. When the code moves on, the tool calls the entry stale: update it.
 .{
     .{
+        .name = "encrypted-pairs-miss-reuse",
+        .file = "src/io/buffer_pools.zig",
+        .old = "return (try self.pairs.acquire(allocator))[0..len];",
+        .new = "return try allocator.alloc(u8, len);",
+    },
+    .{
         .name = "socks5-direct-udp-for-ip-literals",
         .file = "src/tracker/udp_executor.zig",
         .old = "if (self.proxy) |proxy| {\n                self.start_proxy_request",

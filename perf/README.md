@@ -16,6 +16,8 @@ See [transfer allocator benchmarks](../progress-reports/2026-12-26-transfer-allo
 [Download pool measurements](../progress-reports/2026-12-26-download-pools.md) break down transfer requests by size and caller.
 [Steady transfer measurements](steady-allocations.md) separate file rechecks, warm-up, sustained traffic and completion on 1 GiB files.
 
+[Reuse encrypted TCP batches](../progress-reports/2026-12-26-encrypted-batches.md)
+
 ## Logging costs
 
 `zig build bench -Doptimize=fast` measures `log_logfmt` and `log_json` with
