@@ -2595,6 +2595,26 @@ pub fn EventLoopOf(comptime IO: type) type {
             }
         }
 
+        pub fn pumpLogs(self: *Self) void {
+            if (self.log_output) |out| {
+                const failed = out.failed;
+                const retrying = out.journalRetrying();
+                const recoveries = out.retry.recoveries;
+                out.pump(&self.io, self.clock);
+                if (out.journalRetrying()) {
+                    if (!failed and out.failed) {
+                        _ = self.status_log.add(self.clock.now(), .critical, "All daemon log outputs are unavailable. Varuna will retry the journal automatically.", .{});
+                    } else if (!retrying) {
+                        _ = self.status_log.add(self.clock.now(), .warning, "Journal logging interrupted. Varuna will retry automatically.", .{});
+                    }
+                } else if (out.failed and (!failed or retrying)) {
+                    _ = self.status_log.add(self.clock.now(), .critical, "All daemon log outputs failed. Check the configured destinations, then restart to resume logging.", .{});
+                } else if (out.retry.recoveries != recoveries) {
+                    _ = self.status_log.add(self.clock.now(), .info, "Journal logging resumed.", .{});
+                }
+            }
+        }
+
         pub fn tick(self: *Self) !void {
             const was_draining = self.draining;
             if (self.api_server) |server| server.dispatchDeferredRequests();
@@ -2634,13 +2654,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             self.fillRechecks();
             if (self.download_pool.payload_count != 0) self.download_pool.trim(self.allocator, self.clock.now());
 
-            if (self.log_output) |out| {
-                const failed = out.failed;
-                out.pump(&self.io);
-                if (!failed and out.failed) {
-                    _ = self.status_log.add(self.clock.now(), .critical, "All daemon log outputs failed. Check the console, file and journal, then restart to resume logging.", .{});
-                }
-            }
+            self.pumpLogs();
 
             // Block on the io_interface ring — every active op type lives
             // there (peer recv/send/connect/socket, accept, disk r/w,

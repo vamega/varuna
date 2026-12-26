@@ -206,7 +206,12 @@ A configured backend with failed destinations still returns 200 so
 operators can inspect the counters. Polling leaves `/api/v2/log/main`
 and pending loss reports unchanged. The `console`, `file` and `journal` fields
 are null for unconfigured outputs. A journal write counts as delivered
-when the kernel accepts the datagram.
+when the kernel accepts the datagram. During [journal recovery](logging.md#journal-recovery)
+the state is `retrying`. The fields `retry_attempts` and `recoveries`
+count reconnect attempts and successful recoveries. `retry_delay_ms`
+is the scheduled wait interval, zero outside backoff. Pending entries
+remain distinct from `dropped`. Poll `/api/v2/log/main` for outage and
+recovery messages.
 
 ### Async file-move
 

@@ -53,6 +53,10 @@ for `scope=logging` and `dropped` when measuring a slow consumer. Compare
 the [per-destination statistics](../docs/logging.md#monitoring-delivery)
 before and after a run. A debug burst can lose records at 96 of 128 slots.
 The remaining slots protect higher levels within the same memory budget.
+During [journal recovery](../docs/logging.md#journal-recovery), one pending
+datagram stays in the existing staging buffer. Compare `retry_attempts`,
+`recoveries` and `dropped_by_level` to distinguish a delayed write from
+an overflow. The delay doubles from one second up to one minute.
 
 On 2026-12-26 one x86_64 run (Intel Core i5-1235U, Zig 0.17.1, 100,000
 records per format) took 457 ns per logfmt record and 849 ns per JSON
