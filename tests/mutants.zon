@@ -4365,4 +4365,16 @@
         .old = "const work = if (small and !query.include_trackers) allocator else sm.allocator;",
         .new = "const work = if (small and !query.include_trackers) sm.allocator else sm.allocator;",
     },
+    .{
+        .name = "peer-sync-repeats-key",
+        .file = "src/rpc/sync.zig",
+        .old = "                self.allocator.free(key);\n                continue;\n            }\n            const hash = peerHash(peer);",
+        .new = "                try json.objectField(key);\n                try json.write(peerJson(peer));\n                self.allocator.free(key);\n                continue;\n            }\n            const hash = peerHash(peer);",
+    },
+    .{
+        .name = "peer-sync-publishes-failed-rid",
+        .file = "src/rpc/sync.zig",
+        .old = "errdefer current.deinit();",
+        .new = "errdefer {\n            current.deinit();\n            self.current_rid = response_rid;\n        }",
+    },
 }

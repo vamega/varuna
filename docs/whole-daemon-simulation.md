@@ -350,6 +350,7 @@ stops the daemon at every write.
 | Over uTP, a peer without encryption is never tried again in plaintext | fixed | 18 without the fix |
 | Files of a deleted torrent that a failed sync lost count as good when it is added again | fixed | 438 on 9b0d935, `--only 0,1,10` |
 | [An overlong parent prevents bulk deletion](../progress-reports/2026-12-26-seed-663.md) | fixed | 663 on 3db348f0, `--only 16,18,25` |
+| [Duplicate peer endpoints in WebAPI replies](../progress-reports/2026-12-26-peer-sync-endpoints.md) | fixed | 1142 on 3ccf6bb3, `--only 1,2,3,4,19`, also 1938 |
 | After a restart, a v2 torrent without piece hashes loses all pieces of an unfinished file, if one of them was not synced | fixed | 981 on 19e2550 with the fix of the bad piece |
 
 ## What It Cannot Find

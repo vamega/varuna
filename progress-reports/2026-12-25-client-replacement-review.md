@@ -126,6 +126,7 @@ minutes after the fix passed 1,216 seeds and reported three failures.
   represents each address and port and use it consistently for full replies,
   deltas and snapshot ownership. See `src/rpc/sync.zig:502,524,583,665`.
   Replay with `zig build sim-daemon -- --seed 1938 --only 8,9,26,27,28,29`.
+  [Fixed with seed 1142](2026-12-26-peer-sync-endpoints.md).
 - **Unsent resume during a crash**. Seed 1342 fails with `torrent-error`
   at 146 seconds on both revisions. The simulated disk refuses syncs for
   156 seconds. Torrent 1 fails a sync at 60 seconds. A rejected preference

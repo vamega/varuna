@@ -5,6 +5,8 @@ Update it whenever a milestone lands, the near-term backlog changes, or a new op
 
 ## Done
 
+- The WebAPI reports [one peer per endpoint](progress-reports/2026-12-26-peer-sync-endpoints.md) in full replies and deltas. Seeds 1142 and 1938 cover overlapping connections.
+
 - [Seed 663](progress-reports/2026-12-26-seed-663.md) exposed an overlong directory in a torrent that prevented other torrents from being deleted. Storage checks component and full path lengths before registration.
 
 ### Structured logging on 2026-12-26
@@ -395,7 +397,7 @@ See `progress-reports/2026-04-25-stage2-event-loop-migration.md` for the Stage 2
 
 ## Known Issues
 
-- **WebAPI peer keys and simulation**. `sync/torrentPeers` can repeat a peer address and port in a JSON object (seed 1938). Two simulator checks need follow-up for an unsent resume at shutdown and queue changes between polls. See [replays and diagnosis](progress-reports/2026-12-25-client-replacement-review.md#follow-up-investigation).
+- **Simulation**. Two simulator checks need follow-up for an unsent resume at shutdown and queue changes between polls. See [replays and diagnosis](progress-reports/2026-12-25-client-replacement-review.md#follow-up-investigation).
 - **Shared files and moves.** External directory retargeting during an operation and symlinks on individual files remain risks. Staging reservations compare normalized paths. Recovery of a move cannot identify an outside replacement of the same length at the recorded destination if the original is gone. See [recovery limits](progress-reports/2026-12-25-move-collisions.md).
 - **Transfer totals and share limits**. The WebAPI and ratio calculation still count pre-existing verified data as downloaded. Inactivity limits and per-torrent actions are ignored. The general `time_active` field still uses the time since addition.
 - **Files outside their folder**: older versions saved a torrent whose `files` list has one entry without its folder (`save/a.bin`, not `save/name/a.bin`). varuna now looks in the folder, as qBittorrent does, and does not move the old file. For a new torrent it logs both paths and downloads again. A torrent of the last run stops with an error that names both. To keep the data, move the file into the folder, and recheck.

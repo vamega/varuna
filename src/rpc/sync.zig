@@ -554,22 +554,13 @@ pub const PeerSyncState = struct {
         const prev_snapshot = self.getSnapshot(request_rid, torrent_hash);
         const full_update = request_rid == 0 or prev_snapshot == null;
 
-        var current_hashes = std.StringHashMap(u64).init(allocator);
-        defer current_hashes.deinit();
-        var current_keys = std.ArrayList([]u8).empty;
-        defer {
-            for (current_keys.items) |key| allocator.free(key);
-            current_keys.deinit(allocator);
-        }
-        for (peers) |peer| {
-            const key = try peerKeyAlloc(allocator, peer);
-            errdefer allocator.free(key);
-            try current_hashes.put(key, peerHash(peer));
-            try current_keys.append(allocator, key);
-        }
-
-        self.current_rid += 1;
-        const response_rid = self.current_rid;
+        const response_rid = self.current_rid + 1;
+        var current: Snapshot = .{
+            .rid = response_rid,
+            .torrent_hash = if (torrent_hash.len == 40) torrent_hash[0..40].* else @splat(0),
+            .peer_hashes = .init(self.allocator),
+        };
+        errdefer current.deinit();
 
         var out = std.Io.Writer.Allocating.init(allocator);
         errdefer out.deinit();
@@ -584,15 +575,24 @@ pub const PeerSyncState = struct {
         try json.objectField("peers");
         try json.beginObject();
 
-        for (peers, current_keys.items) |peer, key| {
-            const include = if (full_update)
-                true
-            else if (prev_snapshot) |prev| blk: {
-                const prev_hash = prev.peer_hashes.get(key);
-                break :blk prev_hash == null or prev_hash.? != peerHash(peer);
-            } else true;
-
-            if (!include) continue;
+        for (peers) |peer| {
+            // Several connections can share the WebAPI's address and port.
+            // The first slot represents the endpoint in both the reply and
+            // the snapshot, even if it is unchanged since the last poll.
+            const key = try peerKeyAlloc(self.allocator, peer);
+            const entry = current.peer_hashes.getOrPut(key) catch |err| {
+                self.allocator.free(key);
+                return err;
+            };
+            if (entry.found_existing) {
+                self.allocator.free(key);
+                continue;
+            }
+            const hash = peerHash(peer);
+            entry.value_ptr.* = hash;
+            if (prev_snapshot) |prev| {
+                if (prev.peer_hashes.get(key) == hash) continue;
+            }
             try json.objectField(key);
             try json.write(peerJson(peer));
         }
@@ -600,13 +600,11 @@ pub const PeerSyncState = struct {
 
         try json.objectField("peers_removed");
         try json.beginArray();
-        if (!full_update) {
-            if (prev_snapshot) |prev| {
-                var iter = prev.peer_hashes.iterator();
-                while (iter.next()) |entry| {
-                    if (!current_hashes.contains(entry.key_ptr.*)) {
-                        try json.write(entry.key_ptr.*);
-                    }
+        if (prev_snapshot) |prev| {
+            var iter = prev.peer_hashes.iterator();
+            while (iter.next()) |entry| {
+                if (!current.peer_hashes.contains(entry.key_ptr.*)) {
+                    try json.write(entry.key_ptr.*);
                 }
             }
         }
@@ -615,8 +613,16 @@ pub const PeerSyncState = struct {
         try json.objectField("show_flags");
         try json.write(true);
         try json.endObject();
-        self.storeSnapshot(response_rid, torrent_hash, peers);
-        return out.toOwnedSlice();
+        // Publish only complete snapshots. The previous rid may occupy
+        // this same slot until the last removal has been written.
+        const body = try out.toOwnedSlice();
+        self.current_rid = response_rid;
+        if (torrent_hash.len == 40) {
+            const slot = response_rid % max_snapshots;
+            if (self.snapshots[slot]) |*old| old.deinit();
+            self.snapshots[slot] = current;
+        } else current.deinit();
+        return body;
     }
 
     fn getSnapshot(self: *const PeerSyncState, rid: u64, torrent_hash: []const u8) ?*const Snapshot {
@@ -626,35 +632,6 @@ pub const PeerSyncState = struct {
             if (snap.rid == rid and std.mem.eql(u8, snap.torrent_hash[0..], torrent_hash)) return snap;
         }
         return null;
-    }
-
-    fn storeSnapshot(
-        self: *PeerSyncState,
-        rid: u64,
-        torrent_hash: []const u8,
-        peers: anytype,
-    ) void {
-        if (torrent_hash.len != 40) return;
-        const slot = rid % max_snapshots;
-        if (self.snapshots[slot]) |*old| old.deinit();
-
-        var hash_buf: [40]u8 = undefined;
-        @memcpy(&hash_buf, torrent_hash[0..40]);
-
-        var peer_hashes = std.StringHashMap(u64).init(self.allocator);
-        for (peers) |peer| {
-            const key = peerKeyAlloc(self.allocator, peer) catch continue;
-            peer_hashes.put(key, peerHash(peer)) catch {
-                self.allocator.free(key);
-                continue;
-            };
-        }
-
-        self.snapshots[slot] = .{
-            .rid = rid,
-            .torrent_hash = hash_buf,
-            .peer_hashes = peer_hashes,
-        };
     }
 };
 
@@ -1156,28 +1133,83 @@ test "maindata forgets old removals, and tells clients that need them everything
     try std.testing.expect(old.full_update);
 }
 
-test "peer sync snapshot is scoped by torrent hash" {
+const TestPeerList = struct {
+    rows: []const SessionManager.PeerInfo,
+
+    const peer = SessionManager.PeerInfo{
+        .ip = "127.0.0.1",
+        .port = 6881,
+        .client = "first",
+        .flags = "DX",
+        .dl_speed = 1,
+        .ul_speed = 2,
+        .downloaded = 3,
+        .uploaded = 4,
+        .progress = 0.5,
+    };
+    const hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    fn getTorrentPeers(self: *@This(), _: std.mem.Allocator, _: []const u8) ![]const SessionManager.PeerInfo {
+        return self.rows;
+    }
+
+    fn freePeerInfos(_: std.mem.Allocator, _: []const SessionManager.PeerInfo) void {}
+
+    fn poll(self: *@This(), state: *PeerSyncState, a: std.mem.Allocator) !std.json.Value {
+        const body = try state.computeDelta(self, a, hash, state.current_rid);
+        return std.json.parseFromSliceLeaky(std.json.Value, a, body, .{});
+    }
+};
+
+test "peer sync uses one connection per endpoint in full replies, changes and removals" {
     var state = PeerSyncState.init(std.testing.allocator);
     defer state.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var rows = [_]SessionManager.PeerInfo{ TestPeerList.peer, TestPeerList.peer };
+    rows[1].client = "second";
+    var manager = TestPeerList{ .rows = &rows };
+    const key = "127.0.0.1:6881";
 
-    const peers = [_]SessionManager.PeerInfo{
-        .{
-            .ip = "127.0.0.1:6881",
-            .port = 6881,
-            .client = "qBittorrent",
-            .flags = "DX",
-            .dl_speed = 1,
-            .ul_speed = 2,
-            .downloaded = 3,
-            .uploaded = 4,
-            .progress = 0.5,
-            .upload_only = false,
-        },
-    };
-
-    state.storeSnapshot(1, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", &peers);
-    try std.testing.expect(state.getSnapshot(1, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") != null);
+    const full = try manager.poll(&state, a);
+    const peers = full.object.get("peers").?.object;
+    try std.testing.expectEqual(1, peers.count());
+    try std.testing.expectEqualStrings("first", peers.get(key).?.object.get("client").?.string);
+    try std.testing.expect(state.getSnapshot(1, TestPeerList.hash) != null);
     try std.testing.expect(state.getSnapshot(1, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb") == null);
+
+    rows[1].downloaded += 1;
+    const same = try manager.poll(&state, a);
+    try std.testing.expectEqual(0, same.object.get("peers").?.object.count());
+    manager.rows = rows[1..];
+    const changed = try manager.poll(&state, a);
+    try std.testing.expectEqualStrings("second", changed.object.get("peers").?.object.get(key).?.object.get("client").?.string);
+    try std.testing.expectEqual(0, changed.object.get("peers_removed").?.array.items.len);
+
+    manager.rows = &.{};
+    const gone = try manager.poll(&state, a);
+    const removed = gone.object.get("peers_removed").?.array.items;
+    try std.testing.expectEqual(1, removed.len);
+    try std.testing.expectEqualStrings(key, removed[0].string);
+}
+
+fn peerSnapshotAllocationFailure(a: std.mem.Allocator) !void {
+    var state = PeerSyncState.init(a);
+    defer state.deinit();
+    var manager = TestPeerList{ .rows = &.{ TestPeerList.peer, TestPeerList.peer } };
+    const body = state.computeDelta(&manager, a, TestPeerList.hash, 0) catch |err| {
+        try std.testing.expectEqual(0, state.current_rid);
+        try std.testing.expect(state.getSnapshot(1, TestPeerList.hash) == null);
+        // The allocating JSON writer reports allocation failure as WriteFailed.
+        return if (err == error.WriteFailed) error.OutOfMemory else err;
+    };
+    defer a.free(body);
+    try std.testing.expect(state.getSnapshot(1, TestPeerList.hash) != null);
+}
+
+test "peer sync publishes only complete snapshots on allocation failure" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, peerSnapshotAllocationFailure, .{});
 }
 
 test "peer hash changes when peer fields change" {

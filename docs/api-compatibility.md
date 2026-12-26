@@ -187,7 +187,7 @@ torrent is present, so partial seeds continue to announce as peers.
 | Endpoint | Status |
 |---|---|
 | `GET /api/v2/sync/maindata` | Full. [Incremental sync](../progress-reports/2026-12-25-incremental-sync.md) uses per-client response IDs, torrent revisions and retained tracker membership. |
-| `GET /api/v2/sync/torrentPeers` | Partial. Two peer connections with the same IP and port can produce a duplicate JSON key. See [simulation seed 1938](../progress-reports/2026-12-25-client-replacement-review.md#follow-up-investigation). |
+| `GET /api/v2/sync/torrentPeers` | One entry per IP and port. The first peer slot for the endpoint supplies both the reply and delta snapshot. See [seeds 1142 and 1938](../progress-reports/2026-12-26-peer-sync-endpoints.md). |
 
 ## Varuna Extensions
 

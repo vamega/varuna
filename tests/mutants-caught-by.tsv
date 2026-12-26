@@ -382,6 +382,8 @@ page-cache-kept-after-disk-failure	tests.all	disk_failure_test.test.pieces cover
 pause-without-goodbye	tests.all	magnet_test.test.a tracker hears that a torrent was paused, before it hears that it runs again
 peer-length-in-pieces	tests.all	disk_failure_test.test.a download that ends during a recheck leaves the hashes for what the recheck finds broken
 peer-slot-no-quarantine	src.root	io.event_loop.test.a peer that closes the connection is dialed again after 30 seconds
+peer-sync-publishes-failed-rid	src.root	rpc.sync.test.peer sync publishes only complete snapshots on allocation failure
+peer-sync-repeats-key	src.root	rpc.sync.test.peer sync uses one connection per endpoint in full replies, changes and removals
 peers-not-told-new-pieces	tests.all	skipped_files_test.test.a recheck keeps the pieces that arrive after it looked for them
 peers-not-told-what-recheck-found	tests.all	skipped_files_test.test.a recheck of a running torrent tells the peers what it finds
 peers-repeat-the-work-of-a-web-seed	tests.all	received_once_test.test.a clean download gets each block once, and in the endgame twice at most
