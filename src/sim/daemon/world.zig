@@ -92,6 +92,9 @@ pub const Counter = enum {
     announces_ignored,
     announces_failed,
     dns_questions,
+    dns_fallback,
+    varlink_recovered,
+    strict_varlink_recovered,
     udp_announces,
     udp_announces_ignored,
     idle_closes,
@@ -423,6 +426,8 @@ const Semaphore = struct {
 
 pub const World = struct {
     seed: u64,
+    dns_mode: varuna.io.dns.Mode = .c_ares,
+    unix_listener: ?struct { address: net.Address, handler: Handler } = null,
     prng: std.Random.DefaultPrng,
     dns_prng: std.Random.DefaultPrng,
     now: u64 = epoch_ns,
@@ -1235,6 +1240,23 @@ pub const World = struct {
             },
             .setsockopt => self.finish(rec, .{ .setsockopt = {} }),
             .connect => |o| {
+                // A local service shares the stream machinery, including
+                // short IO and close, without a TCP port or a network route.
+                if (o.addr.any.family == posix.AF.UNIX) {
+                    const t = rec.socket orelse return self.finish(rec, .{ .connect = error.BadFileDescriptor });
+                    const listener = self.unix_listener orelse return self.finish(rec, .{ .connect = error.ConnectionRefused });
+                    if (!listener.address.eql(o.addr)) return self.finish(rec, .{ .connect = error.FileNotFound });
+                    const other = gpa.create(Tcp) catch @panic("OOM");
+                    other.* = .{ .host = host, .state = .open, .peer = t, .handler = listener.handler };
+                    t.peer = other;
+                    t.state = .open;
+                    listener.handler.onOpen(listener.handler.ctx, other);
+                    return self.finish(rec, .{ .connect = {} });
+                }
+                // Both UDP and TCP in the c-ares adapter connect first.
+                // Check before the world can drop the packet.
+                if (self.dns_mode == .varlink and o.addr.getPort() == 53)
+                    self.fail("dns-leaked", "{s} tried {f} in Varlink-only mode", .{ host.name, o.addr });
                 if (rec.udp) |u| {
                     u.remote = o.addr;
                     self.bindIfNeeded(u);

@@ -13,7 +13,7 @@ together, and above all that good things still happen after trouble.
 
 | Command | What it does |
 |---|---|
-| `zig build test-sim-daemon` | 20 short seeds, each twice, about 4 seconds. Part of `zig build test` |
+| `zig build test-sim-daemon` | 24 short seeds, each twice. Part of `zig build test` |
 | `zig build verify -- --full` | Also runs seeds 1 to 150, for a minute at most |
 | `zig build sim-daemon-long` | New seeds for 10 minutes; `-- --minutes N` changes that |
 | `zig build sim-daemon -- --seed 42` | One run, with a report at the end |
@@ -66,8 +66,13 @@ Simulated by `World` and `WorldIO`:
   resume database. This finds deadlocks, not data races.
 - **Network:** segments are delayed and cut, connects fail or get no answer,
   hosts go silent, datagrams are lost, repeated and reordered.
-- **DNS** uses the daemon's c-ares adapter. One in four seeds uses named
-  trackers and a virtual server. The short suite requires DNS questions.
+- **DNS** uses the daemon's Linux resolver. One in four seeds uses named
+  trackers. Seeds with remainder 4 or 8 modulo 16 use automatic or forced
+  Varlink respectively. The others with named trackers use c-ares directly.
+  In a fault run the simulated service answers the first request, disconnects
+  on the next and refuses connections for seven virtual seconds. The short
+  suite requires c-ares fallback and requests after recovery in both modes.
+  See the [restart checks](../progress-reports/2026-12-25-varlink-recovery.md).
   The simulator builds its own copy of `vendor/c-ares`, even when the
   daemon uses a system library. Its clock and random bytes come from the
   simulated world, so retries use virtual time and replay compares complete
@@ -149,6 +154,7 @@ or a real bug, that makes the check fail.
 
 | Operation | Must happen | Must never happen | Check | Proof |
 |---|---|---|---|---|
+| DNS | Retry Varlink after service recovery | Connect to port 53 in forced Varlink mode or bypass the healthy service before its first outage in auto mode | `dns-leaked` | seed 376 with `dns-forced-varlink-leaks` |
 | Add | The torrent is listed within 20 s | A valid torrent is refused, except while the files of the same torrent are deleted, at most 60 s | `torrent-lost`, `add-rejected` | see below |
 | Download | Complete at most 300 s after the last change without faults, 2400 s after faults stop. Every torrent has a seed and a tracker | Wrong bytes; a complete torrent without its files | `not-completed`, `wrong-content`, `file-missing` | B3, B4, B6, B9; write at a wrong offset; the bug with one-entry folders |
 | Download, no faults and no changes | | More than 110% of its size plus four pieces from seeds | `downloaded-too-much` | two real bugs, one of them with 91 times the size |
@@ -350,7 +356,9 @@ stops the daemon at every write.
 - Data races, because only one thread runs at a time.
 - Kernel behaviour outside the IO contract, and errors in the real backends.
   `tests/io_random_test.zig` compares those with `SimIO`.
-- c-ares, TLS, CPU-specific code such as SHA-1 on aarch64, stack size, speed.
+- The host's real systemd-resolved, its forwarding decisions and kernel routing.
+  `zig build test-scenarios -- bind-dns` checks real socket binding in private namespaces.
+- TLS, CPU-specific code such as SHA-1 on aarch64, stack size, speed.
 - `varuna-ctl` and the terminal client.
 - A mistake that both ends share. The seeds have no encryption, so two daemons
   with the same wrong key would agree. Fixed test vectors find that.

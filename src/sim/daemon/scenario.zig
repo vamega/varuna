@@ -144,6 +144,7 @@ pub const Run = struct {
     daemons: []*Daemon,
     clients: []*Client,
     trackers: []*tracker_mod.Tracker,
+    resolved: enum { starting, healthy, down, restarted } = .starting,
     seeds: []*seed_mod.Seed,
     /// Hostile peers. There is always an honest seed too.
     liars: []*seed_mod.Seed,
@@ -286,10 +287,16 @@ pub const Run = struct {
             self.entries[i] = alloc(Entry, self.torrents.len);
             @memset(self.entries[i], .{});
         }
-        // Keep numeric trackers in most runs. Other runs must resolve real
-        // names through c-ares before either kind of announce can work.
+        // Keep numeric trackers in most runs. Named trackers exercise all
+        // three policies, including a service restart during a lookup.
         const named_trackers = w.seed % 4 == 0;
         if (named_trackers) {
+            w.dns_mode = switch (w.seed % 16) {
+                4 => .auto,
+                8 => .varlink,
+                else => .c_ares,
+            };
+            if (w.dns_mode != .c_ares) self.listenResolved();
             const server = w.addHost("dns", @import("hooks.zig").Hooks.dns_ip);
             _ = w.bindUdp(server, 53, .{ .ctx = server, .onDatagram = answerDns });
         }
@@ -1242,6 +1249,60 @@ pub const Run = struct {
         }
     }
 
+    fn listenResolved(self: *Run) void {
+        self.world.unix_listener = .{
+            .address = varuna.io.dns.varlink.endpoint,
+            .handler = .{ .ctx = self, .onData = resolveHostname, .onClose = closeResolved },
+        };
+    }
+
+    fn closeResolved(_: *anyopaque, _: *World.Tcp) void {}
+
+    fn restartResolved(self: *Run) void {
+        self.resolved = .restarted;
+        self.listenResolved();
+    }
+
+    fn resolveHostname(ctx: *anyopaque, stream: *World.Tcp) void {
+        const self: *Run = @ptrCast(@alignCast(ctx));
+        const frame = stream.received();
+        const end = std.mem.indexOfScalar(u8, frame, 0) orelse return;
+        defer stream.close();
+        const ResolveCall = struct { method: []const u8, parameters: struct { name: []const u8 } };
+        const request = std.json.parseFromSlice(ResolveCall, gpa, frame[0..end], .{}) catch
+            self.world.fail("varlink-request", "invalid ResolveHostname call", .{});
+        defer request.deinit();
+        defer stream.consume(end + 1); // The parsed strings borrow the frame.
+        if (!std.mem.eql(u8, request.value.method, varuna.io.dns.varlink.method))
+            self.world.fail("varlink-request", "unexpected method {s}", .{request.value.method});
+        switch (self.resolved) {
+            .starting => self.resolved = .healthy,
+            .healthy => if (self.world.faults) {
+                // Drop the second request before the first reply byte.
+                self.resolved = .down;
+                self.world.unix_listener = null;
+                self.world.after(7 * sec, self, restartResolved);
+                return;
+            },
+            .down => return, // Another connection was already open.
+            .restarted => self.world.count(if (self.world.dns_mode == .varlink) .strict_varlink_recovered else .varlink_recovered),
+        }
+        const label = std.mem.cutSuffix(u8, request.value.parameters.name, ".test") orelse "";
+        for (self.trackers) |tracker| {
+            if (!std.ascii.eqlIgnoreCase(label, tracker.host.name)) continue;
+            var buf: [192]u8 = undefined;
+            var writer = std.Io.Writer.fixed(&buf);
+            // The JSON writer can turn a byte array into a string. The
+            // protocol requires an array of numbers for every address.
+            const ip = tracker.host.ip;
+            const answer = .{ .family = 2, .address = .{ ip[0], ip[1], ip[2], ip[3] } };
+            std.json.Stringify.value(.{ .parameters = .{ .addresses = .{answer} } }, .{}, &writer) catch unreachable;
+            writer.writeByte(0) catch unreachable;
+            return stream.write(writer.buffered());
+        }
+        stream.write("{\"error\":\"io.systemd.Resolve.NoSuchResourceRecord\"}\x00");
+    }
+
     fn answerDns(ctx: *anyopaque, from: net.Address, data: []const u8) void {
         const server: *World.Host = @ptrCast(@alignCast(ctx));
         if (data.len < 13 or data.len < 13 + @as(usize, data[12])) return;
@@ -1252,6 +1313,11 @@ pub const Run = struct {
         var buf: [512]u8 = undefined;
         const bytes = varuna.sim.dns.answer(&buf, data, reply) catch return;
         const w = World.world;
+        if (w.dns_mode == .auto) {
+            if (run_state.resolved == .starting or run_state.resolved == .healthy)
+                w.fail("dns-leaked", "automatic DNS bypassed a working Varlink service", .{});
+            w.count(.dns_fallback);
+        }
         w.count(.dns_questions);
         w.sendDatagram(server, 53, from, bytes);
     }

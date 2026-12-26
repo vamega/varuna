@@ -23,7 +23,8 @@ resolved is unavailable. Direct c-ares lets deployments use a specific DNS
 server without probing Varlink. Both simulators can now drive the same
 adapter through virtual sockets, so retire the separate Zig DNS transport
 and codec. Keep the shared cache and configuration parser. See the
-[simulation and mutation checks](progress-reports/2026-12-25-runtime-dns.md).
+[simulation and mutation checks](progress-reports/2026-12-25-runtime-dns.md)
+and [Varlink outage coverage](progress-reports/2026-12-25-varlink-recovery.md).
 
 ### 2026-12-25 Scope Linux DNS to the selected torrent interface
 

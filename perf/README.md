@@ -113,7 +113,7 @@ These commands build `varuna` first and then run it under the selected tool. Pas
 - `zig build test-dns-cares` (Linux)
   Exercises all three [startup policies](../docs/bind-settings.md#dns) against loopback fixtures, including a stalled service, link selection and recovery.
 - `zig build test-sim-executors` and `zig build test-sim-daemon`
-  Exercise DNS over virtual sockets with c-ares. Use `zig build test-properties -Dtest-filter=DNS` for generated Varlink disconnects and parser inputs. See [DNS simulation and mutation checks](../progress-reports/2026-12-25-runtime-dns.md).
+  Exercise DNS over virtual sockets with c-ares and a simulated Varlink service. Use `zig build test-properties -Dtest-filter=DNS` for generated disconnects, VPN replacement and parser inputs. See [Varlink restart checks](../progress-reports/2026-12-25-varlink-recovery.md).
 - `zig build perf-stat -- banner`
   Writes `perf stat` counters to `perf/output/perf-stat.txt`.
 - `zig build perf-record -- banner`

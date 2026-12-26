@@ -629,6 +629,8 @@ v2-zero-root-accepted	src.root	torrent.file_tree.test.a file tree whose names ca
 varlink-accepts-wrong-link	src.root	io.dns_varlink.test.c-ares Varlink rejects malformed frames and picks the requested interface
 varlink-downgrades-nxdomain	src.root	io.dns_varlink.test.c-ares fallback distinguishes an absent Varlink method from a resolver refusal
 varlink-downgrades-partial-reply	tests.properties.all	dns.test.DNS fallback requires auto mode and a disconnect before the first reply byte
+varlink-outage-follows-vpn	tests.properties.all	dns.test.DNS recovery retries Varlink at five seconds or immediately on a new VPN
+varlink-recovery-late	tests.properties.all	dns.test.DNS recovery retries Varlink at five seconds or immediately on a new VPN
 varlink-uses-down-link	src.root	io.dns_varlink.test.c-ares Varlink checks link state even when a down device still has an index
 waiting-candidate-forgotten	src.root	io.event_loop.test.peer candidates persist when connection capacity is exhausted
 waiting-peers-not-woken	tests.all	peer_rules_test.test.blocks whose request could not be sent are requested again
