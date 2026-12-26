@@ -56,7 +56,7 @@ pub const files =
     \\{"index":4,"name":"collection/README.txt","size":2100,"progress":1,"priority":6}]
 ;
 pub const trackers =
-    \\[{"url":"** [DHT] **","status":2,"num_seeds":4,"num_peers":9,"msg":""},
+    \\[{"url":"** [DHT] **","tier":-1,"status":2,"num_seeds":4,"num_peers":9,"msg":""},
     \\{"url":"https://torrent.ubuntu.com/announce","status":2,"num_seeds":81,"num_peers":12,"msg":""},
     \\{"url":"udp://tracker.example.org:1337/announce","status":4,"num_seeds":-1,"num_peers":-1,"msg":"Connection timed out"}]
 ;

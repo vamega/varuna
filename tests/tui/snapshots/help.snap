@@ -1,76 +1,76 @@
 size 120x36
 --- text
  ◆ varuna  ● online  127.0.0.1:8080   DHT 384   free 812 GiB                   ↓ 15.3 MiB/s of 20.0 MiB/s  ↑ 3.4 MiB/s
-╭ 1 Filters ─────────╮╭ 2 Torrents · 12 ───────────────────────────────────────────────────────────────────────────────╮
-│ STATUS             ┃│   ╭ Keys ────────────────────────────────────────────────────────────╮own          Up     Left │
-│  All            12 ┃│ ↑ │ Move                                                             │                         │
-│  Downloading     6 ┃│ ↑ │   j k ↑ ↓         one row                                        │     31.0 KiB/s          │
-│  Seeding         3 ┃│ ! │   g G home end    first, last row                                │                         │
-│  Completed       4 ┃│ ↑ │   ctrl-d ctrl-u   half a page                                    │      2.0 MiB/s          │
-│  Active          4 ┃│ ◇ │   tab h l 1 2 3   change the pane                                │                         │
-│  Stalled         2 ┃│ ‖ │   [ ]             change the details tab                         │                         │
-│  Paused          2 ┃│ ✓ │ List                                                             │                         │
-│  Checking        1 ┃│ ◌ │   /               search in name, category, tags, tracker, state │                         │
-│  Errored         1 ┃│ ↓ │   s S             next sort order, reverse                       │B/s   1.0 MiB/s    2h 7m │
-│                    ┃│ ↓ │   m M             mark, mark all shown                           │B/s   400 KiB/s   5m 12s │
-│ CATEGORIES         ┃│ ≡ │   esc             drop the marks, then the filter                │                         │
-│  no category     1 ┃│ ↓ │   x               actions for the selected torrent               │                       ∞ │
-│  archive         2 ┃│   │ Torrent, or all marked ones                                      │                         │
-│  audio           1 ┃│   │   space           pause or resume, or try again after an error   │                         │
-│  linux           5 ┃│   │   d               remove, with or without the files              │                         │
-│  video           3 ┃│   │   r               recheck the data                               │                         │
-│                    ┃│   │   R               ask the trackers for peers                     │                         │
-│ TAGS               ││   │   c t             category, tags                                 │                         │
-│  untagged        5 │╰───│   b               speed limits                                   │─────────────────────────╯
-│  books           1 │╭ 3 │   Q               queue and seeding controls                     │─────────────────────────╮
-│  cc              2 ││ ar│ Files tab                                                        │                         │
-│  iso             4 ││ Se│   space           skip the file, or want it again                │100%  1.2 GiB of 1.2 GiB │
-│  lts             1 ││   │   + -             priority: skip, normal, high, max              │                         │
-╰────────────────────╯│ Do│ General                                                          │02:53 UTC                │
-╭ Speed ─────────────╮│ Up│   a               add a magnet link, URL or file (or paste one)  │                         │
-│ ↓ 15.3 MiB/s       ││ Ra│   B               speed limits of the daemon                     │4, 1.0 MiB each          │
-│                  █ ││ Ti│   P               server preferences                             │rent.ubuntu.com/announce │
-│                  █ ││ Sw│   ctrl-r ctrl-l   refresh now, repaint                           │00000000000000000000000… │
-│ ↑ 3.4 MiB/s        ││ Ca│   q               quit                                           │                         │
-│                  █ ││ Ta╰──────────────────────────────────────────────────────────────────╯.1                       │
-│                  █ ││ Save path  /srv/torrents                        Comment    Ubuntu CD releases.ubuntu.com       │
+╭ 1 Filters ─────────╮╭ 2 ╭ Keys ────────────────────────────────────────────────────────────╮─────────────────────────╮
+│ STATUS             ┃│   │ Move                                                             │own          Up     Left │
+│  All            12 ┃│ ↑ │   j k ↑ ↓         one row                                        │                         │
+│  Downloading     6 ┃│ ↑ │   g G home end    first, last row                                │     31.0 KiB/s          │
+│  Seeding         3 ┃│ ! │   ctrl-d ctrl-u   half a page                                    │                         │
+│  Completed       4 ┃│ ↑ │   tab h l 1 2 3   change the pane                                │      2.0 MiB/s          │
+│  Active          4 ┃│ ◇ │   [ ]             change the details tab                         │                         │
+│  Stalled         2 ┃│ ‖ │ List                                                             │                         │
+│  Paused          2 ┃│ ✓ │   /               search in name, category, tags, tracker, state │                         │
+│  Checking        1 ┃│ ◌ │   s S             next sort order, reverse                       │                         │
+│  Errored         1 ┃│ ↓ │   m M             mark, mark all shown                           │B/s   1.0 MiB/s    2h 7m │
+│                    ┃│ ↓ │   esc             drop the marks, then the filter                │B/s   400 KiB/s   5m 12s │
+│ CATEGORIES         ┃│ ≡ │   x               actions for the selected torrent               │                         │
+│  no category     1 ┃│ ↓ │ Torrent, or all marked ones                                      │                       ∞ │
+│  archive         2 ┃│   │   space           pause or resume, or try again after an error   │                         │
+│  audio           1 ┃│   │   d               remove, with or without the files              │                         │
+│  linux           5 ┃│   │   r               recheck the data                               │                         │
+│  video           3 ┃│   │   R               ask the trackers for peers                     │                         │
+│                    ┃│   │   c t             category, tags                                 │                         │
+│ TAGS               ││   │   b               speed limits                                   │                         │
+│  untagged        5 │╰───│   Q               queue and seeding controls                     │─────────────────────────╯
+│  books           1 │╭ 3 │ Files tab                                                        │─────────────────────────╮
+│  cc              2 ││ ar│   space           skip the file, or want it again                │                         │
+│  iso             4 ││ Se│   + -             priority: skip, normal, high, max              │100%  1.2 GiB of 1.2 GiB │
+│  lts             1 ││   │ Trackers tab                                                     │                         │
+╰────────────────────╯│ Do│   a e del         add, edit or remove a tracker                  │02:53 UTC                │
+╭ Speed ─────────────╮│ Up│ General                                                          │                         │
+│ ↓ 15.3 MiB/s       ││ Ra│   a               add a magnet link, URL or file (or paste one)  │4, 1.0 MiB each          │
+│                  █ ││ Ti│   B               speed limits of the daemon                     │rent.ubuntu.com/announce │
+│                  █ ││ Sw│   P               server preferences                             │00000000000000000000000… │
+│ ↑ 3.4 MiB/s        ││ Ca│   ctrl-r ctrl-l   refresh now, repaint                           │                         │
+│                  █ ││ Ta│   q               quit                                           │.1                       │
+│                  █ ││ Sa╰──────────────────────────────────────────────────────────────────╯eleases.ubuntu.com       │
 ╰────────────────────╯╰────────────────────────────────────────────────────────────────────────────────────────────────╯
 
 --- styles
 .aaaaaaaa..bbcccccc..cccccccccccccc...cccccccccccccccccccccc...................d.ddddddddddcccccccccccccc..e.eeeeeeeee
-ffcccccccccfffffffffffggaaaaaaaaaaaaaaaggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
-f.cccccc.............fg...ggaaaaggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggccc..........cc.....cccc.g
-fhhhhhhhhhhhhhhhhhiihfgjkjg.aaaa.............................................................gjjjjjjjjjjjjjjjjjjjjjjjjjg
-f..................c.fg.e.g...lllllll.........ccccccc........................................g.....bbbbbbbbbb..........g
-f..................c.fg.m.g...llllllllllll....ccccccccccccccc................................g.........................g
-f..................c.fg.e.g...lllllllllllll...ccccccccccc....................................g......bbbbbbbbb..........g
-f..................c.fg.n.g...lllllllllllll...ccccccccccccccc................................g.........................g
-f..................c.fg.o.g...lll.............cccccccccccccccccccccc.........................g.........................g
-f..................c.fg.p.g.aaaa.............................................................g.........................g
-f..................c.fg.q.g...l...............cccccccccccccccccccccccccccccccccccccccccccccc.g.........................g
-f..rrrrrrr.........c.fg.d.g...lll.............cccccccccccccccccccccccc.......................gsss...bbbbbbbbb..........g
-f....................fg.d.g...lll.............cccccccccccccccccccc...........................gsss...bbbbbbbbb..........g
-f.cccccccccc.........fg.n.g...lll.............ccccccccccccccccccccccccccccccc................g.........................g
-f..ccccccccccc.....c.fg.q.g...l...............cccccccccccccccccccccccccccccccc...............g.........................g
-f..................c.fg...g.aaaaaaaaaaaaaaaaaaaaaaaaaaa......................................g.........................g
+ffcccccccccfffffffffffggaaggaaaagggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
+f.cccccc.............fg...g.aaaa.............................................................gccc..........cc.....cccc.g
+fhhhhhhhhhhhhhhhhhiihfgjkjg...lllllll.........ccccccc........................................gjjjjjjjjjjjjjjjjjjjjjjjjjg
+f..................c.fg.e.g...llllllllllll....ccccccccccccccc................................g.....bbbbbbbbbb..........g
+f..................c.fg.m.g...lllllllllllll...ccccccccccc....................................g.........................g
+f..................c.fg.e.g...lllllllllllll...ccccccccccccccc................................g......bbbbbbbbb..........g
+f..................c.fg.n.g...lll.............cccccccccccccccccccccc.........................g.........................g
+f..................c.fg.o.g.aaaa.............................................................g.........................g
+f..................c.fg.p.g...l...............cccccccccccccccccccccccccccccccccccccccccccccc.g.........................g
+f..................c.fg.q.g...lll.............cccccccccccccccccccccccc.......................g.........................g
+f..rrrrrrr.........c.fg.d.g...lll.............cccccccccccccccccccc...........................gsss...bbbbbbbbb..........g
+f....................fg.d.g...lll.............ccccccccccccccccccccccccccccccc................gsss...bbbbbbbbb..........g
+f.cccccccccc.........fg.n.g...l...............cccccccccccccccccccccccccccccccc...............g.........................g
+f..ccccccccccc.....c.fg.q.g.aaaaaaaaaaaaaaaaaaaaaaaaaaa......................................g.........................g
 f..................c.fg...g...lllll...........cccccccccccccccccccccccccccccccccccccccccccc...g.........................g
 f..................c.fg...g...l...............ccccccccccccccccccccccccccccccccc..............g.........................g
 f..................c.fg...g...l...............cccccccccccccccc...............................g.........................g
-f....................fg...g...l...............cccccccccccccccccccccccccc.....................g.........................g
-f.cccc...............fg...g...lll.............cccccccccccccc.................................g.........................g
-f..cccccccc........c.fggggg...l...............cccccccccccc...................................ggggggggggggggggggggggggggg
-f..................c.fffclg...l...............cccccccccccccccccccccccccc.....................gffffffffffffffffffffffffff
-f..................c.ff.llg.aaaaaaaaa........................................................g.........................f
-f..................c.ff.qqg...lllll...........ccccccccccccccccccccccccccccccc................g.........................f
-f..................c.ff...g...lll.............ccccccccccccccccccccccccccccccccc..............g.........................f
-fffffffffffffffffffffff.ccg.aaaaaaa..........................................................g.........................f
-ffcccccffffffffffffffff.ccg...l...............ccccccccccccccccccccccccccccccccccccccccccccc..g.........................f
-f.d.dddddddddd.......ff.ccg...l...............cccccccccccccccccccccccccc.....................g.........................f
+f..................c.fg...g...l...............cccccccccccccccccccccccccc.....................g.........................g
+f....................fg...g...lll.............cccccccccccccc.................................g.........................g
+f.cccc...............fg...g...l...............cccccccccccc...................................g.........................g
+f..cccccccc........c.fggggg...l...............cccccccccccccccccccccccccc.....................ggggggggggggggggggggggggggg
+f..................c.fffclg.aaaaaaaaa........................................................gffffffffffffffffffffffffff
+f..................c.ff.llg...lllll...........ccccccccccccccccccccccccccccccc................g.........................f
+f..................c.ff.qqg...lll.............ccccccccccccccccccccccccccccccccc..............g.........................f
+f..................c.ff...g.aaaaaaaaaaaa.....................................................g.........................f
+fffffffffffffffffffffff.ccg...lllllll.........ccccccccccccccccccccccccccccc..................g.........................f
+ffcccccffffffffffffffff.ccg.aaaaaaa..........................................................g.........................f
+f.d.dddddddddd.......ff.ccg...l...............ccccccccccccccccccccccccccccccccccccccccccccc..g.........................f
+f..................s.ff.ccg...l...............cccccccccccccccccccccccccc.....................g.........................f
 f..................s.ff.ccg...l...............cccccccccccccccccc.............................g.........................f
-f..................s.ff.ccg...lllllllllllll...cccccccccccccccccccc...........................g.........................f
-f.e.eeeeeeeee........ff.ccg...l...............cccc...........................................g.........................f
+f.e.eeeeeeeee........ff.ccg...lllllllllllll...cccccccccccccccccccc...........................g.........................f
+f..................b.ff.ccg...l...............cccc...........................................g.........................f
 f..................b.ff.ccgggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg.........................f
-f..................b.ff.ccccccccc.......................................ccccccc........................................f
 ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
 
 --- legend

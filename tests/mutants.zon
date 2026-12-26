@@ -3,6 +3,18 @@
 // in order. When the code moves on, the tool calls the entry stale: update it.
 .{
     .{
+        .name = "add-trackers-splits-url-escape",
+        .file = "src/rpc/handlers.zig",
+        .old = "std.mem.trim(u8, url, \" \\r\\t\")",
+        .new = "std.mem.trim(u8, url[0..std.mem.indexOf(u8, url, \"%0A\") orelse url.len], \" \\r\\t\")",
+    },
+    .{
+        .name = "remove-trackers-splits-url-escape",
+        .file = "src/rpc/handlers.zig",
+        .old = "std.mem.trim(u8, url, \" \\r\\t\\n\")",
+        .new = "std.mem.trim(u8, url[0..std.mem.indexOf(u8, url, \"%7C\") orelse url.len], \" \\r\\t\\n\")",
+    },
+    .{
         .name = "logging-no-console-deadline",
         .file = "src/io/real_io.zig",
         .old = "if (op.stream_timeout_ms != 0) try self.linkDeadline",

@@ -95,6 +95,7 @@ pub const File = struct {
 
 pub const Tracker = struct {
     url: []const u8 = "",
+    tier: i64 = 0,
     status: i64 = 0,
     num_peers: i64 = -1,
     num_seeds: i64 = -1,

@@ -149,6 +149,35 @@ test "addTrackers handles %0A-separated multi-URL bodies" {
     try std.testing.expectEqual(@as(usize, 2), session.tracker_overrides.added.items.len);
 }
 
+test "tracker form separators preserve escapes inside URLs" {
+    var ctx = TestCtx.init();
+    defer ctx.deinit();
+    const hash = try ctx.insertTorrent("escaped-tracker.bin");
+    const url = "https://tracker.example/announce?pass=a%0Ab%7Cc";
+    const encoded = "https%3A%2F%2Ftracker.example%2Fannounce%3Fpass%3Da%250Ab%257Cc";
+    const other = "https://other.example/announce";
+    var body_buf: [512]u8 = undefined;
+
+    const add = try std.fmt.bufPrint(&body_buf, "hash={s}&urls=" ++ encoded ++ "%0A" ++ other, .{hash});
+    {
+        const resp = ctx.handle("POST", "/api/v2/torrents/addTrackers", add);
+        defer freeBody(resp);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+    }
+    const session = ctx.sm.sessions.get(&hash) orelse return error.SessionMissing;
+    try std.testing.expectEqual(@as(usize, 2), session.tracker_overrides.added.items.len);
+    try std.testing.expect(session.hasTracker(url));
+    try std.testing.expect(session.hasTracker(other));
+
+    const remove = try std.fmt.bufPrint(&body_buf, "hash={s}&urls=" ++ encoded ++ "%7C" ++ other, .{hash});
+    {
+        const resp = ctx.handle("POST", "/api/v2/torrents/removeTrackers", remove);
+        defer freeBody(resp);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+    }
+    try std.testing.expectEqual(@as(usize, 0), session.tracker_overrides.added.items.len);
+}
+
 // ── editTracker happy path ────────────────────────────────────
 
 test "editTracker on a metainfo URL records an 'edit' override" {
