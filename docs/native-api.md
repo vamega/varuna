@@ -91,41 +91,27 @@ in diagnostics and event output. [qBittorrent preferences](https://github.com/qb
 [Bind settings](bind-settings.md).
 [Large collection benchmark](../src/automation/large_install.zig).
 
-### Share measurements with a future Prometheus endpoint
+<a id="share-measurements-with-a-future-prometheus-endpoint"></a>
 
-A dashboard may ask which torrent stalled. Monitoring usually needs to know
-how many torrents stalled and whether the number is growing. Keep the
-collection-wide measurements available even when no WebAPI client has
-requested a torrent list. These metrics are proposals.
+### Share measurements with Prometheus
 
-| Question | Suggested source and semantics |
-| --- | --- |
-| How much payload is moving? | Count bytes at [transfer accounting](../src/io/event_loop.zig) for the lifetime of the process. Keep separate counters for received payload and upload payload submitted for sending. Derive a rate in Prometheus. Rechecks, imports and removing a torrent should leave both counters alone. |
-| How many peers and data files are open? | Read the existing peer count and the [data file pool](../src/io/data_files.zig) count and capacity as gauges. The pool covers data files only. Give any slower sample of total process descriptors a timestamp. |
-| How many torrents need attention? | Keep a small set of counts by state. A transition subtracts one from the old state and adds one to the new state. Include restore, removal and failed starts. Reconcile against the session list in bounded steps as a check. |
-| Is the API healthy? | Accumulate request counts and a latency histogram with a fixed set of route names and outcomes. Keep request parameters out of the labels. |
+[Runtime metrics](metrics.md) expose aggregate measurements on the WebAPI
+listener and through `varuna-ctl metrics`. Future dashboards can reuse
+these sources. Per-torrent inspection stays in authenticated management
+queries. A scrape reads counts directly, without creating a sync response
+ID, enumerating sessions or calculating hashes.
 
-The qBittorrent transfer summary has a different lifetime. For example,
-importing 50 GiB of verified files can add 50 GiB to the displayed download
-total on a machine that received zero bytes from peers. Removing that torrent
-can lower the displayed total. Expose that value as a gauge if needed.
+The qBittorrent transfer summary has a different lifetime. Importing 50 GiB
+of verified files can add 50 GiB to the displayed download total on a
+machine that received zero bytes from peers. Removing that torrent can
+lower the displayed total. The metrics counters change only when the loop
+accounts payload from peers or web seeds or submits upload payload.
 
-An event-loop owner can update counters on the existing events and publish a
-small snapshot for multiple readers. A scrape would format the snapshot
-without traversing torrents, calculating hashes, creating a sync response ID
-or performing file I/O. For example, if a peer delivers 16 KiB, increment
-the process download counter by 16,384 bytes at the existing accounting
-point. Two scrapers can each read the same counter without resetting it.
-Only a process restart resets it. For state gauges, initialize the count on
-insertion and remove it on deletion. Centralize transitions and test that
-their totals agree with a fresh count after each simulated action.
-
-Give slower samples an age and an explicit unavailable state.
-Avoid torrent hashes, paths, tags, peer addresses and tracker URLs as
-labels. They can reveal private data and create unbounded time series.
-Keep per-torrent investigation in the authenticated management API.
-See [Prometheus instrumentation guidance](https://prometheus.io/docs/practices/instrumentation/)
-and [label guidance](https://prometheus.io/docs/practices/naming/).
+For future state gauges, initialize each count on insertion and remove it
+on deletion. Centralize transitions and check totals against a fresh count
+after simulated actions. For API latency, count a request once across retries
+and label only by fixed route group and outcome. See the
+[measurement priorities](metrics.md#what-to-measure-next).
 
 ### Compute changes incrementally
 

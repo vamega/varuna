@@ -192,10 +192,16 @@ torrent is present, so partial seeds continue to announce as peers.
 ## Varuna Extensions
 
 These endpoints are varuna-native and have no qBittorrent equivalent.
-Clients reaching them have explicitly opted into varuna's design (the
-`/varuna/` path segment makes the dependency explicit). See
+The management extensions use the `/varuna/` path segment. See
 [`progress-reports/2026-04-30-async-move-job.md`](../progress-reports/2026-04-30-async-move-job.md)
 for the design rationale.
+
+### Runtime metrics
+
+`GET /metrics` returns [Prometheus text](metrics.md) on the WebAPI listener.
+It accepts a valid session or an optional read-only `daemon.metrics_token`
+in the Authorization bearer header. No other route accepts this token.
+Use `varuna-ctl metrics` to save the same aggregate report locally.
 
 ### Logging statistics
 

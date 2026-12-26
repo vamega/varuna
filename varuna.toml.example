@@ -19,6 +19,11 @@
 # qBittorrent-compatible WebAPI listen port.
 # api_port = 8080
 
+# Optional read-only bearer credential for GET /metrics on this listener.
+# Generate with openssl rand -hex 32. Keep the file private. See docs/metrics.md.
+# Leave this unset for local reports through varuna-ctl metrics.
+# metrics_token = "<replace with 64 hex characters>"
+
 [logging]
 # Send logfmt to stderr at info and above by default. See docs/logging.md.
 # level = "info"       # debug, info, warn or error

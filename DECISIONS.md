@@ -60,6 +60,16 @@ Keep wait completions alive until their terminal callback. A rejected database t
 ### 2026-12-26 Make torrent teardown and deferred cache release independent of allocations
 
 Scan fixed peer slots during torrent removal, since an earlier allocation failure can leave the optional membership index incomplete. Link displaced seed cache buffers through their existing wrappers until queued responses release them. See the [memory safety audit](progress-reports/2026-12-26-memory-safety-audit.md).
+### 2026-12-26 Share one metrics report between operators and Prometheus
+
+Use [Prometheus text](docs/metrics.md) on the existing WebAPI listener.
+The CLI uses a session. A separate optional read-only bearer credential
+lets a scraper avoid the management login. All labels come from fixed
+sets. No collection service, daemon-side history or periodic export is
+required. Count pressure at the owning pool so short bursts survive the
+interval between scrapes. Sample CPU and resident memory on demand.
+Keep per-torrent questions in the management API and leave detailed CPU
+attribution to a profiler.
 
 ### 2026-12-26 Measure kernel send zero-copy for TCP piece batches
 
@@ -250,7 +260,7 @@ the qBittorrent byte totals shared by summaries and full torrent rows.
 
 The [polling measurements](progress-reports/2026-12-25-webapi-polling.md)
 inform the next steps. Use explicit dependencies for the current queries.
-For [future monitoring](docs/native-api.md#share-measurements-with-a-future-prometheus-endpoint),
+For [runtime monitoring](docs/metrics.md),
 count payload as it moves. The sum over current torrents can change when
 an operator imports or removes a torrent.
 
