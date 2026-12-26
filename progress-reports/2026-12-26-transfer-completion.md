@@ -26,8 +26,8 @@ busy during timing runs. The small uTP throughput difference remains
 uncertain. On loopback the zero-copy trial fell by 57.5 percent and
 all logged sends were copied by the kernel.
 
-The [safety branch handoff](../progress-reports/2026-12-26-memory-safety-audit.md)
-was reviewed using `git show fix/async-memory-lifetimes-01a2b06a`.
+The safety branch handoff was reviewed using
+`git show fix/async-memory-lifetimes-01a2b06a:progress-reports/2026-12-26-handoff.md`.
 Its recheck shutdown fix is integrated. Its peer removal and deferred
 seed cache fixes are still separate on that branch. The handoff also
 describes unproven risks involving stack-owned wait contexts, bounded
