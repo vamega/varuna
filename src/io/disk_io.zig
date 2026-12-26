@@ -15,12 +15,12 @@ const types = @import("types.zig");
 const TorrentId = types.TorrentId;
 const peer_policy = @import("peer_policy.zig");
 
-/// One span of a piece. Heap-allocated because the completion must stay in
-/// place until the kernel is done; frees itself when the span is finished.
+/// One span keeps its completion until the last short I/O or retry finishes.
 pub fn DiskOpOf(comptime EL: type) type {
     return struct {
         const Self = @This();
 
+        pub const Pool = @import("completion_pool.zig").Pool(Self);
         pub const Data = union(enum) { read: []u8, write: []const u8 };
 
         completion: io_interface.Completion = .{},
@@ -37,7 +37,7 @@ pub fn DiskOpOf(comptime EL: type) type {
         /// The `PendingWrite.write_id` or `PendingPieceRead.read_id` that
         /// owns the buffer.
         owner_id: u32,
-        /// Called once, after the op has freed itself.
+        /// Called once, after returning the op to its pool.
         on_done: *const fn (el: *EL, owner_id: u32, ok: bool) void,
         retries: u8 = 0,
 
@@ -164,7 +164,8 @@ pub fn DiskOpOf(comptime EL: type) type {
             if (self.retries > 0) {
                 if (el.getTorrentContext(self.torrent_id)) |tc| tc.disk.retrying -= 1;
             }
-            el.allocator.destroy(self);
+            // The owner may synchronously start another span in this slot.
+            el.disk_ops.release(el.allocator, self);
             on_done(el, owner_id, ok);
         }
     };
@@ -231,7 +232,7 @@ pub fn startPieceWrite(
 
     var ok = true;
     for (plan.spans) |span| {
-        const op = el.allocator.create(DiskOpOf(EL)) catch {
+        const op = el.disk_ops.acquire(el.allocator) catch {
             log.warn("out of memory writing piece", .{ .torrent_id = torrent_id, .piece = piece_index });
             ok = false;
             break;
@@ -292,4 +293,44 @@ fn finishWriteSpan(el: anytype, write_id: u32, ok: bool) void {
     // only then may the resume DB say that we have it.
     el.markPieceAwaitingDurability(done.torrent_id, done.piece_index) catch |err| log.warn("durability tracking failed", .{ .piece = done.piece_index, .torrent_id = done.torrent_id, .reason = err });
     peer_policy.onPieceVerifiedAndPersisted(el, done.torrent_id, done.piece_index);
+}
+
+test "a span is available for reuse inside its final callback" {
+    const Loop = struct {
+        const Self = @This();
+        allocator: std.mem.Allocator,
+        disk_ops: DiskOpOf(Self).Pool = .{},
+        recycled: ?*DiskOpOf(Self) = null,
+        result: ?u32 = null,
+
+        fn getTorrentContext(_: *Self, _: TorrentId) ?*types.TorrentContext {
+            return null;
+        }
+
+        fn done(self: *Self, id: u32, ok: bool) void {
+            if (ok) return;
+            self.result = id;
+            self.recycled = self.disk_ops.acquire(self.allocator) catch null;
+        }
+    };
+    var fail = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 1 });
+    var loop: Loop = .{ .allocator = fail.allocator() };
+    defer loop.disk_ops.deinit(loop.allocator);
+    const op = try loop.disk_ops.acquire(loop.allocator);
+    op.* = .{
+        .el = &loop,
+        .torrent_id = 1,
+        .piece_index = 2,
+        .file_index = 3,
+        .fd = 4,
+        .offset = 5,
+        .data = .{ .write = "bytes" },
+        .owner_id = 6,
+        .on_done = Loop.done,
+        .retries = 1,
+    };
+    op.finish(false);
+    defer if (loop.recycled) |item| loop.disk_ops.release(loop.allocator, item);
+    try std.testing.expectEqual(6, loop.result.?);
+    try std.testing.expectEqual(op, loop.recycled);
 }

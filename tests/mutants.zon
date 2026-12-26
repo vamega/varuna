@@ -4263,4 +4263,28 @@
         .old = "@memset(block_infos, BlockInfo{});",
         .new = "@memset(block_infos, BlockInfo{ .state = .requested });",
     },
+    .{
+        .name = "span-callback-loses-reuse",
+        .file = "src/io/disk_io.zig",
+        .old = "el.disk_ops.release(el.allocator, self);",
+        .new = "el.allocator.destroy(self);",
+    },
+    .{
+        .name = "file-request-misses-reuse",
+        .file = "src/io/data_files.zig",
+        .old = "r.pool.requests.release(r.pool.allocator, r);",
+        .new = "r.pool.allocator.destroy(r);",
+    },
+    .{
+        .name = "file-request-lost-on-pin-failure",
+        .file = "src/io/data_files.zig",
+        .old = "errdefer self.requests.release(self.allocator, r);",
+        .new = "errdefer self.allocator.destroy(r);",
+    },
+    .{
+        .name = "completion-pool-drops-last-slot",
+        .file = "src/io/completion_pool.zig",
+        .old = "if (self.count == self.idle.len) return allocator.destroy(item);",
+        .new = "if (self.count + 1 == self.idle.len) return allocator.destroy(item);",
+    },
 }

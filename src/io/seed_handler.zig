@@ -10,7 +10,6 @@ const BlockRequest = @import("types.zig").BlockRequest;
 const Layout = @import("../torrent/layout.zig").Layout;
 const LayoutSpan = Layout.Span;
 const utp_handler = @import("utp_handler.zig");
-const disk_io = @import("disk_io.zig");
 const peer_policy = @import("peer_policy.zig");
 const Hasher = @import("hasher.zig").Hasher;
 const TorrentContext = @import("types.zig").TorrentContext;
@@ -357,7 +356,6 @@ fn serveBlock(self: anytype, slot: u16, request: BlockRequest) void {
         return;
     };
 
-    const DiskOp = disk_io.DiskOpOf(@TypeOf(self.*));
     var ok = true;
     for (plan.spans) |span| {
         const fd = tc.shared_fds[span.file_index];
@@ -366,7 +364,7 @@ fn serveBlock(self: anytype, slot: u16, request: BlockRequest) void {
             ok = false;
             break;
         }
-        const op = self.allocator.create(DiskOp) catch |err| {
+        const op = self.disk_ops.acquire(self.allocator) catch |err| {
             log.warn("cannot allocate seed read", .{ .piece = piece_index, .reason = err });
             ok = false;
             break;

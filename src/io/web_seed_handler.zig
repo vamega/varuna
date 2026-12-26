@@ -833,6 +833,7 @@ const FakeEventLoop = struct {
     allocator: std.mem.Allocator,
     clock: FakeClock = .{},
     io: FakeIO = .{},
+    disk_ops: disk_io.DiskOpOf(FakeEventLoop).Pool = .{},
     data_files: struct {
         pub fn submit(_: *@This(), io: *FakeIO, op: anytype, c: *FakeIO.Completion, ud: ?*anyopaque, cb: FakeIO.Cb) !void {
             if (@hasField(@TypeOf(op), "write")) return io.write(op.write, c, ud, cb);

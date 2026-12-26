@@ -100,6 +100,7 @@ cidr-prefix-too-long	tests.properties.all	bans.test.any filter file and any list
 cleared-setting-comes-back	tests.all	restore_test.test.a setting that is cleared while a new torrent starts stays cleared
 closed-peer-dialed-late	src.root	io.event_loop.test.a peer that closes the connection is dialed again after 30 seconds
 completion-lost-behind-announce	tests.all	tracker_announce_test.test.the trackers hear of a completion that comes while another announce is in flight
+completion-pool-drops-last-slot	src.root	io.completion_pool.test.completion pool bounds idle storage and reuses it without allocating
 contradictory-torrent-blames-peers	src.root	io.peer_policy.test.a hybrid piece needs both hashes, and nobody is blamed if they contradict each other
 contradictory-torrent-passes-recheck	tests.all	recheck_test.test.a recheck of a hybrid torrent checks both hashes
 dead-tracker-holds-up-the-stop	tests.all	magnet_test.test.an idle daemon that stops says goodbye to its tracker, but not for long
@@ -205,6 +206,8 @@ failed-web-seed-run-goes-on	tests.all	web_seed_files_test.test.what a web seed f
 file-path-with-parent	src.root	storage.manifest.test.reject path traversal components in torrent paths
 file-pool-cancels-wrong-operation	src.io.kqueue_mmap_io	posix_file_pool.test.BlockingOpPool: takes more operations than it had room for, in order
 file-pool-queue-bounded	src.io.kqueue_mmap_io	posix_file_pool.test.BlockingOpPool: takes more operations than it had room for, in order
+file-request-lost-on-pin-failure	src.root	io.data_files.test.data file callback can reuse its request and a failed pin gives it back
+file-request-misses-reuse	src.root	io.data_files.test.data file callback can reuse its request and a failed pin gives it back
 files-created-before-skip-is-forgotten	tests.all	restore_test.test.no file is created until the database knows that skip_checking is dropped
 files-sorted-by-whole-path	src.root	torrent.create.test.each file of a padded torrent starts at a piece
 flush-enters-for-nothing	tests.all	io_backend_parity_test.test.RealIO does not enter the kernel to flush nothing
@@ -500,6 +503,7 @@ space-not-checked-before	tests.all	skipped_files_test.test.a wanted file that do
 space-of-wanted-file-not-taken	tests.all	restore_test.test.a file that is skipped takes its space when it is wanted, and moves without its holes
 space-taken-twice	tests.all	restore_test.test.a file that is skipped takes its space when it is wanted, and moves without its holes
 space-unsupported-stops-torrent	tests.all	skipped_files_test.test.a file system that reserves no space does not stop a download
+span-callback-loses-reuse	src.root	io.disk_io.test.a span is available for reuse inside its final callback
 speed-limit-forgets-debt	src.root	io.rate_limiter.test.what was spent beyond the tokens is paid back first
 spoiled-padding-stops-hybrid	src.root	io.peer_policy.test.a hybrid piece needs both hashes, and nobody is blamed if they contradict each other
 sqlite-replace-no-delete	src.root	storage.state_db.test.resume db replaceCompletePieces drops stale entries (recheck pruning)

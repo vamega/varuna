@@ -488,6 +488,7 @@ pub fn EventLoopOf(comptime IO: type) type {
         start_workers: ?*StartWorkers = null,
         hash_result_swap: std.ArrayList(Hasher.Result) = std.ArrayList(Hasher.Result).empty,
         data_files: @import("data_files.zig").Pool(IO) = .{},
+        disk_ops: disk_io.DiskOpOf(Self).Pool = .{},
         /// Jobs that read files of a torrent, which may be gone by now.
         merkle_jobs_running: u32 = 0,
         hashes_asked_at: i64 = 0,
@@ -840,6 +841,7 @@ pub fn EventLoopOf(comptime IO: type) type {
                 out.failed = true;
             };
             self.data_files.deinit();
+            self.disk_ops.deinit(self.allocator);
             self.unsaved_bans.deinit(self.allocator);
             self.file_space.deinit(self.allocator);
             // One that is left here waits for an fsync that the kernel still

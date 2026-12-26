@@ -91,6 +91,7 @@ pub fn Pool(comptime IO: type) type {
         tail: ?Key = null,
         idle: std.DoublyLinkedList = .{},
         pumping: bool = false,
+        requests: @import("completion_pool.zig").Pool(Request) = .{},
 
         pub fn init(allocator: Allocator, io: *IO, limit: usize) Self {
             return .{ .allocator = allocator, .io = io, .limit = limit };
@@ -413,7 +414,8 @@ pub fn Pool(comptime IO: type) type {
                 const cb = r.callback;
                 const c = r.completion;
                 const ud = r.userdata;
-                r.pool.allocator.destroy(r);
+                // The callback can immediately reuse this request.
+                r.pool.requests.release(r.pool.allocator, r);
                 _ = cb(ud, c, result);
             }
         };
@@ -425,8 +427,8 @@ pub fn Pool(comptime IO: type) type {
             if (key >= -1) return switch (op) {
                 inline else => |args, tag| @field(IO, @tagName(tag))(io, args, c, ud, cb),
             };
-            const r = try self.allocator.create(Request);
-            errdefer self.allocator.destroy(r);
+            const r = try self.requests.acquire(self.allocator);
+            errdefer self.requests.release(self.allocator, r);
             r.* = .{ .pool = self, .key = key, .op = op, .completion = c, .userdata = ud, .callback = cb };
             const fd = try self.pin(key, &r.wait, r, Request.acquired) orelse return;
             errdefer self.release(key);
@@ -436,6 +438,7 @@ pub fn Pool(comptime IO: type) type {
         pub fn deinit(self: *Self) void {
             if (self.limit == 0) return;
             std.debug.assert(self.count == 0 and self.cold == null and self.changes == 0);
+            self.requests.deinit(self.allocator);
             self.slots.deinit(self.allocator);
         }
     };
@@ -564,4 +567,49 @@ test "data file pool rejects a replacement inode before submitting a write" {
     try pool.submit(&io, .{ .write = .{ .fd = a, .offset = 0, .buf = "x" } }, &write.completion, &write, Trial.done);
     try testing.expectError(error.StaleFileHandle, (try write.wait(&io)).write);
     try Trial.finish(&pool, &.{a});
+}
+
+test "data file callback can reuse its request and a failed pin gives it back" {
+    const Followup = struct {
+        pool: *Pool(SimIO),
+        key: Key,
+        fail: *testing.FailingAllocator,
+        read: Trial = .{},
+        buf: [1]u8 = undefined,
+        err: ?anyerror = null,
+
+        fn done(ud: ?*anyopaque, _: *ifc.Completion, result: ifc.Result) ifc.CallbackAction {
+            const self: *@This() = @ptrCast(@alignCast(ud.?));
+            _ = result.write catch |err| {
+                self.err = err;
+                return .disarm;
+            };
+            self.fail.fail_index = self.fail.alloc_index;
+            self.pool.submit(self.pool.io, .{ .read = .{
+                .fd = self.key,
+                .offset = 0,
+                .buf = &self.buf,
+            } }, &self.read.completion, &self.read, Trial.done) catch |err| {
+                self.err = err;
+            };
+            return .disarm;
+        }
+    };
+    var io = try SimIO.init(testing.allocator, .{});
+    defer io.deinit();
+    var fail = testing.FailingAllocator.init(testing.allocator, .{});
+    var pool = Pool(SimIO).init(fail.allocator(), &io, 1);
+    const key = try pool.add("/a", try Trial.make(&io, "/a"));
+    defer Trial.finish(&pool, &.{key}) catch unreachable;
+    var next: Followup = .{ .pool = &pool, .key = key, .fail = &fail };
+    var write: ifc.Completion = .{};
+    try pool.submit(&io, .{ .write = .{ .fd = key, .offset = 0, .buf = "a" } }, &write, &next, Followup.done);
+    const result = next.read.wait(&io) catch |err| return next.err orelse err;
+    try testing.expectEqual(1, try result.read);
+    try testing.expectEqual('a', next.buf[0]);
+
+    pool.entry(key).failed = error.StaleFileHandle;
+    for (0..2) |_| {
+        try testing.expectError(error.StaleFileHandle, pool.submit(&io, .{ .fsync = .{ .fd = key } }, &write, null, Trial.done));
+    }
 }

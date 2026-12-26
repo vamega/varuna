@@ -37,3 +37,28 @@ All 72 timings passed byte comparison. TCP with 1 MiB pieces was 1.5%
 slower and the leecher peak rose 0.75 MiB. Recheck these in the final
 comparison. 124 focused tests passed, five skipped. The mutation that
 started blocks in the requested state was caught.
+
+## 2. Completion reuse
+
+Give the event loop and data file pool separate stacks of up to 32 idle
+objects each. This retains at most 13,568 bytes of objects on this host
+(304 bytes per span and 120 per file request), plus 528 bytes of stack
+metadata. Allocate on demand and free excess slots immediately. Recycle
+after the last callback or rejected submission, before invoking the
+owner, so it can submit again. Reads, writes and retries share the same
+span pool. In the small-piece TCP upload, requested bytes fell from
+452,931 to 19,059 with no cap on outstanding work.
+
+See `src/io/completion_pool.zig:7`, `src/io/disk_io.zig:160,235`,
+`src/io/seed_handler.zig:367`, `src/io/data_files.zig:413,430` and
+`src/io/event_loop.zig:843`.
+
+| Piece size and transport | Calls, seed / leech | MiB/s | CPU s | Peak MiB, seed / leech |
+|---|---:|---:|---:|---:|
+| TCP 64 KiB | 2065 / 5280 → 18 / 3271 | 1215.2 → 1207.7 | 0.120 → 0.110 | 33.21 / 34.63 → 33.25 / 34.37 |
+| TCP 1 MiB | 145 / 530 → 18 / 416 | 454.8 → 465.3 | 0.120 → 0.120 | 35.70 / 37.70 → 35.67 / 37.76 |
+| uTP 1 MiB | 166 / 932 → 39 / 816 | 159.5 → 155.0 | 0.570 → 0.565 | 35.96 / 34.00 → 35.96 / 33.95 |
+
+All 72 transfers matched. The uTP median decreased 2.8% with a slight
+decrease in CPU time. 199 focused tests passed. Four mutations were
+caught, covering capacity, callback reuse and a rejected pin.
