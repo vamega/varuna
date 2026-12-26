@@ -20,6 +20,8 @@ See [transfer allocator benchmarks](../progress-reports/2026-12-26-transfer-allo
 
 [Reuse single-span recheck storage](../progress-reports/2026-12-26-recheck-storage.md)
 
+[Keep disk records across bursts](../progress-reports/2026-12-26-disk-records.md)
+
 ## Logging costs
 
 `zig build bench -Doptimize=fast` measures `log_logfmt` and `log_json` with

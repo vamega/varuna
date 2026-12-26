@@ -8,6 +8,12 @@ pub fn Pool(comptime T: type) type {
     return SizedPool(T, 32);
 }
 
+/// A write span and its file request often finish in the same burst.
+/// On x86-64, 256 idle pairs cost 106 KiB plus two 2 KiB pointer stacks.
+pub fn DiskPool(comptime T: type) type {
+    return SizedPool(T, 256);
+}
+
 pub fn SizedPool(comptime T: type, comptime limit: usize) type {
     return struct {
         const Self = @This();
@@ -35,6 +41,19 @@ pub fn SizedPool(comptime T: type, comptime limit: usize) type {
             self.count = 0;
         }
     };
+}
+
+test "a repeated burst of disk operations needs no new allocations" {
+    var counter = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const a = counter.allocator();
+    var pool: DiskPool(u64) = .{};
+    defer pool.deinit(a);
+    var items: [256]*u64 = undefined;
+    for (0..2) |_| {
+        for (&items) |*item| item.* = try pool.acquire(a);
+        for (items) |item| pool.release(a, item);
+    }
+    try std.testing.expectEqual(items.len, counter.allocations);
 }
 
 test "completion pool bounds idle storage and reuses it without allocating" {

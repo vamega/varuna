@@ -91,7 +91,7 @@ pub fn Pool(comptime IO: type) type {
         tail: ?Key = null,
         idle: std.DoublyLinkedList = .{},
         pumping: bool = false,
-        requests: @import("completion_pool.zig").Pool(Request) = .{},
+        requests: @import("completion_pool.zig").DiskPool(Request) = .{},
 
         pub fn init(allocator: Allocator, io: *IO, limit: usize) Self {
             return .{ .allocator = allocator, .io = io, .limit = limit };

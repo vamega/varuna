@@ -3,6 +3,12 @@
 // in order. When the code moves on, the tool calls the entry stale: update it.
 .{
     .{
+        .name = "disk-burst-drops-records",
+        .file = "src/io/completion_pool.zig",
+        .old = "return SizedPool(T, 256);",
+        .new = "return SizedPool(T, 32);",
+    },
+    .{
         .name = "recheck-loses-returned-buffer",
         .file = "src/io/recheck.zig",
         .old = "spare != null and spare.?.len == plan.piece_length",

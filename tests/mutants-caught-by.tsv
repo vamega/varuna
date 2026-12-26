@@ -158,6 +158,7 @@ dialed-in-peer-owes-for-ever	src.root	io.peer_policy.test.checkPeerTimeouts remo
 directory-mode-stops-move	src.root	storage.move_job.test.MoveJob: the owner and mode of a directory do not stop a move
 disabled-web-seed-comes-back	src.root	net.web_seed.test.disable web seed permanently
 disconnect-availability-leak	tests.all	peer_rules_test.test.availability is the number of connected peers that have the piece
+disk-burst-drops-records	src.root	io.completion_pool.test.a repeated burst of disk operations needs no new allocations
 disk-write-error-ignored	tests.all	disk_failure_test.test.a full disk stops the torrent without retries
 distributed-copies-stale-after-add	src.root	torrent.piece_tracker.test.distributedCopies reports complete copies plus partial copy fraction
 distributed-copies-stale-after-disconnect	src.root	torrent.piece_tracker.test.distributedCopies reports complete copies plus partial copy fraction

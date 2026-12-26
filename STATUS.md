@@ -5,6 +5,8 @@ Update it whenever a milestone lands, the near-term backlog changes, or a new op
 
 ## Done
 
+- [Keep disk records across bursts](progress-reports/2026-12-26-disk-records.md)
+
 - [Reuse single-span recheck storage](progress-reports/2026-12-26-recheck-storage.md)
 
 - [Reuse encrypted TCP batches](progress-reports/2026-12-26-encrypted-batches.md)

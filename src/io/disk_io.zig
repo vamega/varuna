@@ -20,7 +20,7 @@ pub fn DiskOpOf(comptime EL: type) type {
     return struct {
         const Self = @This();
 
-        pub const Pool = @import("completion_pool.zig").Pool(Self);
+        pub const Pool = @import("completion_pool.zig").DiskPool(Self);
         pub const Data = union(enum) { read: []u8, write: []const u8 };
 
         completion: io_interface.Completion = .{},
