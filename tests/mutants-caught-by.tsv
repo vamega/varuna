@@ -290,6 +290,8 @@ logging-forgets-pending-write-on-tick-error	src.root	io.log_output.test.logging 
 logging-healthy-fallback	tests.all	api_endpoints_test.test.structured logging statistics require a session and polling preserves loss counts
 logging-journal-backoff	src.root	io.log_output.test.structured logging keeps the journal backlog bounded and reports overflow after recovery
 logging-journal-batch	src.root	io.log_output.test.structured logging sends a separate journal datagram for each record and priority on Linux
+logging-journal-control-lifetime	src.root	io.log_output.test.structured logging retires journal retries at every shutdown phase
+logging-journal-early-cleanup	src.root	io.log_output.test.logging defers journal cleanup while a failed wait still owns its completion
 logging-journal-idle	tests.all	api_endpoints_test.test.structured logging recovers the only output on an idle daemon and reports both transitions
 logging-journal-length	tests.properties.all	logging.test.structured logging frames arbitrary journal values without injecting fields
 logging-journal-priority	tests.properties.all	logging.test.structured logging frames arbitrary journal values without injecting fields

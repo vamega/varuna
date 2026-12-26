@@ -476,7 +476,9 @@ pub fn open(out: *Output, io: anytype, path: [:0]const u8) !void {
 /// Open both owned descriptors before publishing the consumer to the loop.
 /// A failed connection must also release a log file opened earlier.
 pub fn openJournal(out: *Output, io: anytype, path: []const u8) !void {
-    errdefer out.closeOwned(io) catch {};
+    // A failed backend tick can leave the control completion in flight.
+    // Do not reuse it for cleanup until its callback has run.
+    errdefer if (!out.control_pending) out.closeOwned(io) catch {};
     out.journal_address = try net.Address.initUnix(path);
     out.control_pending = true;
     bound_socket.openUnix(io, .datagram, &out.control, out, done) catch |err| {
@@ -1032,6 +1034,24 @@ test "structured logging closes both descriptors after journal connection failur
     try testing.expectEqual(0, io.open_fds.count());
 }
 
+test "logging defers journal cleanup while a failed wait still owns its completion" {
+    var io = try SimIO.init(testing.allocator, .{ .hostility = .none });
+    defer io.deinit();
+    var out = try init(testing.allocator, .logfmt, false, true, .native);
+    defer out.deinit(testing.allocator);
+    try out.open(&io, "/events");
+    io.fail_next_tick = true;
+    try testing.expectError(error.InjectedTickFailure, out.openJournal(&io, "/journal"));
+    try testing.expect(out.hasPendingOperations());
+    try testing.expect(out.file_fd != null);
+    try io.tick(1);
+    try testing.expect(!out.hasPendingOperations());
+    out.journal_fd = try out.result.?.socket;
+    out.result = null;
+    try out.closeOwned(&io);
+    try testing.expectEqual(0, io.open_fds.count());
+}
+
 test "structured logging reconnects to a replaced journal socket and replays in order on Linux" {
     if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
     const backend = @import("backend.zig");
@@ -1148,6 +1168,7 @@ test "structured logging keeps the journal backlog bounded and reports overflow 
 }
 
 test "structured logging retires journal retries at every shutdown phase" {
+    var saw_retry_control = false;
     for (0..5) |steps| {
         var io = try SimIO.init(testing.allocator, .{});
         defer io.deinit();
@@ -1165,8 +1186,18 @@ test "structured logging retires journal retries at every shutdown phase" {
         for (0..steps) |i| {
             if (i != 0) try io.tick(1);
             out.pump(&io, clock);
+            if (out.retry.controlPending() and out.result == null) {
+                saw_retry_control = true;
+                try testing.expect(out.hasPendingOperations());
+            }
+        }
+        if (steps == 1) {
+            io.fail_next_tick = true;
+            try testing.expectError(error.InjectedTickFailure, io.tick(1));
+            try testing.expect(out.hasPendingOperations());
         }
         try out.finish(&io);
+        try testing.expect(!out.hasPendingOperations());
         const state = out.stats().journal.?;
         try testing.expectEqual(1, state.retry_attempts);
         try testing.expectEqual(steps == 0, out.failed);
@@ -1174,4 +1205,5 @@ test "structured logging retires journal retries at every shutdown phase" {
         try testing.expectEqual(@as(u64, @intFromBool(steps != 0)), state.records_written);
         try testing.expectEqual(0, io.open_fds.count());
     }
+    try testing.expect(saw_retry_control);
 }

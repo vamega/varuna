@@ -189,6 +189,18 @@
         .new = "if (out.finished) return error.OperationCanceled; r.attempts += 1;",
     },
     .{
+        .name = "logging-journal-control-lifetime",
+        .file = "src/io/log_output.zig",
+        .old = "if (out.control_pending) return true;",
+        .new = "if (false) return true;",
+    },
+    .{
+        .name = "logging-journal-early-cleanup",
+        .file = "src/io/log_output.zig",
+        .old = "errdefer if (!out.control_pending) out.closeOwned(io) catch {};",
+        .new = "errdefer out.closeOwned(io) catch {};",
+    },
+    .{
         .name = "logging-journal-priority",
         .file = "src/logging.zig",
         .old = ".warn => '4',",
