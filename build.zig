@@ -180,7 +180,7 @@ pub fn build(b: *std.Build) void {
     addLlhttp(varuna_mod, llhttp, http_bindings);
 
     if (dns_backend == .linux) {
-        const library = if (cares_mode == .bundled) cares.create(b, target, optimize) else null;
+        const library = if (cares_mode == .bundled) cares.create(b, target, optimize, .os) else null;
         addCares(b, varuna_mod, library, target, optimize);
     }
 
@@ -1513,9 +1513,8 @@ pub fn build(b: *std.Build) void {
         addSqlite(b, sim_varuna_mod, sqlite_mode);
         // Only this separate library sees virtual time and seeded randomness.
         // Its symbols are supplied exclusively by the whole-daemon simulator.
-        const sim_cares = cares.create(b, target, optimize);
+        const sim_cares = cares.create(b, target, optimize, .simulated);
         sim_cares.lib.root_module.addCMacro("clock_gettime", "varuna_sim_dns_clock");
-        sim_cares.lib.root_module.addCMacro("arc4random_buf", "varuna_sim_dns_random");
         addCares(b, sim_varuna_mod, sim_cares, target, optimize);
         addLlhttp(sim_varuna_mod, llhttp, http_bindings);
         const sim_daemon_exe = b.addExecutable(.{

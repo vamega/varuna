@@ -1,15 +1,7 @@
 /* c-ares configuration for Linux, generated for the varuna Zig build.
  *
- * This replaces the CMake-generated ares_config.h.  It is only used when
- * building the vendored c-ares with `zig build -Ddns=c_ares` (the default
- * bundled path).  Values match what CMake would produce on a modern
- * x86-64 / aarch64 glibc Linux system.
- *
- * Unlike CMake, these values are NOT detected at build time — they are
- * hardcoded for glibc >= 2.36 on Linux.  This is the same minimum implied
- * by varuna's io_uring requirement (io_uring_setup appeared in kernel 5.1,
- * but the feature set we use — IORING_OP_PROVIDE_BUFFERS, multishot accept,
- * etc. — needs kernel >= 5.19, which ships with distros carrying glibc 2.36+).
+ * This replaces the CMake-generated ares_config.h for bundled Linux builds
+ * on x86-64 and aarch64 with glibc or musl. Both use getrandom for entropy.
  *
  * To re-validate against CMake on a given system:
  *   mkdir /tmp/cares-validate && cd /tmp/cares-validate
@@ -112,15 +104,6 @@
 #define HAVE_STRNCASECMP            1
 #define HAVE_STRNLEN                1
 #define HAVE_WRITEV                 1
-/* Zig's musl has getrandom but lacks arc4random_buf. The simulator
- * substitutes its own arc4random_buf and does not read real entropy. */
-#if defined(arc4random_buf) && defined(VARUNA_CARES_USE_GETRANDOM)
-#include <stddef.h>
-void arc4random_buf(void *, size_t);
-#endif
-#if defined(arc4random_buf) || !defined(VARUNA_CARES_USE_GETRANDOM)
-#define HAVE_ARC4RANDOM_BUF         1
-#endif
 
 /* ── Function signatures (Linux with ssize_t + socklen_t) ───────────── */
 #define RECVFROM_TYPE_RETV          ssize_t

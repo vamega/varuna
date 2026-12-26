@@ -110,6 +110,8 @@ const sources = [_][]const u8{
     "util/ares_uri.c",
 };
 
+pub const Entropy = enum { os, simulated };
+
 /// Excluded from the Linux build:
 ///   ares_android.c      — Android-only (__ANDROID__)
 ///   ares_sysconfig_mac.c — macOS-only
@@ -120,10 +122,12 @@ pub fn create(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
     optimize: std.lang.Optimize,
+    entropy: Entropy,
 ) Library {
     const lib = b.addLibrary(.{
         .name = "cares",
         .root_module = b.createModule(.{
+            .root_source_file = if (entropy == .os) b.path("src/io/dns_cares_entropy.zig") else null,
             .target = target,
             .optimize = optimize,
             .link_libc = true,
@@ -157,7 +161,8 @@ pub fn create(
     lib.root_module.addCMacro("CARES_BUILDING_LIBRARY", "1");
     lib.root_module.addCMacro("CARES_STATICLIB", "1");
     lib.root_module.addCMacro("_GNU_SOURCE", "1");
-    if (target.result.abi.isMusl()) lib.root_module.addCMacro("VARUNA_CARES_USE_GETRANDOM", "1");
+    // Supply the entropy hook from this library or from the simulator.
+    lib.root_module.addCMacro("getrandom", "varuna_cares_getrandom");
 
     // Link pthread (c-ares uses threads for the event thread)
     lib.root_module.linkSystemLibrary("pthread", .{});

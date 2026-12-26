@@ -15,6 +15,13 @@ Use [STATUS.md](STATUS.md) for the running list of completed work, next work, an
 
 ## Decision Entries
 
+### 2026-12-26 Use one bundled c-ares entropy path on Linux
+
+Use the Linux `getrandom` syscall on glibc and musl. Retry interruptions
+and stop on permanent errors because c-ares cannot report an entropy
+failure to its query caller. The simulator supplies seeded bytes at the
+same call site. See the [entropy implementation notes](progress-reports/2026-12-26-cares-linux-entropy.md).
+
 ### 2026-12-26 Bundle the daemon and clients per distribution target
 
 Build Linux releases against static musl and link macOS releases to

@@ -21,8 +21,10 @@ export fn varuna_sim_dns_clock(_: c.clockid_t, ts: *c.timespec) c_int {
     return 0;
 }
 
-export fn varuna_sim_dns_random(buf: [*]u8, len: usize) void {
+export fn varuna_cares_getrandom(buf: [*]u8, len: usize, flags: c_uint) isize {
+    std.debug.assert(flags == 0);
     World.world.dns_prng.random().bytes(buf[0..len]);
+    return @intCast(len);
 }
 
 pub const std_options: std.Options = .{ .logFn = logFn, .log_level = .debug };
