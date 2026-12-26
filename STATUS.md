@@ -5,6 +5,8 @@ Update it whenever a milestone lands, the near-term backlog changes, or a new op
 
 ## Done
 
+- [Download allocation measurements](progress-reports/2026-12-26-download-pools.md) cover separate metadata and payload pools, small control messages, uTP queue capacity and small WebAPI list polls. Idle download payloads are limited to 32 buffers and 4 MiB per event loop.
+
 - The WebAPI reports [one peer per endpoint](progress-reports/2026-12-26-peer-sync-endpoints.md) in full replies and deltas. Seeds 1142 and 1938 cover overlapping connections.
 
 - [Seed 663](progress-reports/2026-12-26-seed-663.md) exposed an overlong directory in a torrent that prevented other torrents from being deleted. Storage checks component and full path lengths before registration.

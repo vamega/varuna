@@ -1,5 +1,8 @@
 # Allocations during piece transfers
 
+The [follow-up measurements](2026-12-26-download-pools.md) separate
+payload, metadata, control message, queue and status polling costs.
+
 Follow-up to the [libc census](../perf/libc-allocations.md). Start at
 `06c7f0d6`. Zig 0.17.1 fast, system c-ares and BoringSSL, io_uring,
 glibc on Linux x86-64. Use the previous matched and allocation drivers

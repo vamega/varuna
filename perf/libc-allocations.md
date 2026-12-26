@@ -1,8 +1,10 @@
 # Where Varuna calls libc
 
 This census predates the three [transfer allocator changes](../progress-reports/2026-12-26-transfer-allocators.md).
-Use that report for current transfer costs. The original site counts,
-request sizes and line numbers below refer to the profiled builds.
+See the [subsequent download pool and polling measurements](../progress-reports/2026-12-26-download-pools.md)
+for the latest exact sizes, call counts and peak memory costs. The
+original site counts, request sizes and line numbers below refer to
+the profiled builds.
 
 Measured on December 26, 2026, Linux x86-64, Zig 0.17.1 fast, system
 BoringSSL and c-ares. See the [change-by-change transfer measurements](../progress-reports/2026-12-26-locality-implementation.md)

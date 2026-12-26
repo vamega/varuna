@@ -15,6 +15,23 @@ Use [STATUS.md](STATUS.md) for the running list of completed work, next work, an
 
 ## Decision Entries
 
+### 2026-12-26 Reuse piece storage at two different points
+
+The event loop can recycle detached metadata as soon as the hasher
+accepts a piece. The payload must survive hashing and all disk spans.
+Keep exact backing allocations so failures and shutdown can still
+free them directly. Limit idle download payloads to 32 buffers and
+4 MiB per loop, with no up-front reservation. Use a separate small
+peer message pool and size the contiguous uTP send queue for framed
+bursts. See [transfer measurements](progress-reports/2026-12-26-download-pools.md)
+for the increase in some peak memory measurements.
+
+Small torrent status replies can use each client's existing arena.
+The WebAPI peer snapshot is different. It must live past a request,
+and a single connection must represent each endpoint consistently.
+[Use the first matching slot](progress-reports/2026-12-26-peer-sync-endpoints.md)
+and publish the snapshot only after serialization succeeds.
+
 ### 2026-12-26 Reject unsupported manifest paths before registration
 
 Use the platform component and full path limits at manifest creation.

@@ -183,3 +183,109 @@ payloads still depends on the depth of the pipeline.
 | TCP 64 KiB | 18 / 215 → 18 / 174 | 1248.0 → 1240.8 | 0.110 → 0.110 | 32.82 / 35.01 → 33.04 / 33.68 |
 | TCP 1 MiB | 18 / 207 → 18 / 99 | 446.2 → 450.7 | 0.115 → 0.120 | 35.21 / 37.24 → 35.61 / 37.92 |
 | uTP 1 MiB | 37 / 641 → 37 / 102 | 155.9 → 153.3 | 0.565 → 0.570 | 35.46 / 33.65 → 35.82 / 33.91 |
+
+## Repeat comparisons
+
+The host was quieter after the first verification run. Repeat the
+64 MiB profiles three times per case, interleaving the baseline
+`3ccf6bb3` and the five changes through `2cc8496e`. Compare each timing
+on a separate 256 MiB file. Rotate the baseline, metadata, payload and
+all five changes in balanced groups, eight times per build and case.
+The tests cover one peer pair, one file, no loss and a fast tmpfs.
+They do not establish the memory cost for a multi-peer swarm or slow
+storage.
+
+| Transport and piece size | Downloader calls | Downloader requested bytes | Seeder calls | Seeder requested bytes |
+|---|---:|---:|---:|---:|
+| TCP 64 KiB | 2,257 → 172 | 67,519,688 → 1,640,821 | 18 → 18 | 19,059 → 3,174 |
+| TCP 1 MiB | 350 → 97 | 67,506,908 → 4,239,651 | 18 → 18 | 19,058 → 3,173 |
+| uTP 1 MiB | 763 → 102 | 68,114,111 → 3,218,201 | 39 → 37 | 4,257,017 → 2,598,757 |
+
+TCP with 64 KiB pieces used 16, 24 and 26 fresh payloads, plus four
+metadata allocations per run. The amount of concurrent work matters.
+Storage can have several writes outstanding while new pieces arrive.
+Each buffer can be reused only after its last owner releases it.
+
+| Transport and piece size | MiB/s | Combined CPU s | Peak MiB, seed / leech |
+|---|---:|---:|---:|
+| TCP 64 KiB | 1,505.0 → 1,589.7 | 0.460 → 0.440 | 31.75 / 37.56 → 31.64 / 38.53 |
+| TCP 1 MiB | 1,113.4 → 1,251.1 | 0.485 → 0.470 | 35.48 / 38.67 → 35.48 / 39.98 |
+| uTP 1 MiB | 161.1 → 163.5 | 2.310 → 2.245 | 35.76 / 33.93 → 35.82 / 33.85 |
+
+CPU medians fell 2.8–4.3%. Median throughput rose 1.5–12.4% with
+considerable spread on TCP. The apparent short uTP slowdown at the
+payload step did not repeat. That step went from 162.9 to 165.0 MiB/s.
+Peak TCP downloader RSS increased by 0.97 and 1.32 MiB across the
+full series. The pools reduce allocator traffic, with a tradeoff in
+retained pages. Keep the byte limits and check a multi-peer workload
+with slow writes before raising them.
+
+## Final check
+
+The long simulation also found [duplicate WebAPI peer keys](2026-12-26-peer-sync-endpoints.md)
+on the baseline. After the fix in `97eeb4d9`, all 38 checks in
+`zig build verify` passed. The second ten-minute simulation passed
+1,210 seeds, covering 186 hours of virtual time. The 27 fixed seeds
+ran twice, including 663, 1142 and 1938. All 13 targeted mutations
+were caught.
+
+After both checks finished, compare that build directly to `3ccf6bb3`.
+Eight transfers per build and case in alternating ABBA and BAAB
+groups. Same CPU pinning, no allocation instrumentation.
+
+| File, transport and piece size | MiB/s | Combined CPU s | Peak MiB, seed / leech |
+|---|---:|---:|---:|
+| 1 GiB, TCP 64 KiB | 1,576.8 → 1,556.7 | 1.825 → 1.840 | 34.46 / 38.83 → 34.30 / 41.93 |
+| 1 GiB, TCP 1 MiB | 1,393.7 → 1,410.3 | 1.850 → 1.785 | 35.36 / 40.67 → 35.39 / 43.68 |
+| 256 MiB, uTP 1 MiB | 156.2 → 159.3 | 2.350 → 2.290 | 35.65 / 33.68 → 35.66 / 33.79 |
+
+Throughput medians moved −1.3%, +1.2% and +2.0% respectively. The
+ranges overlap. There is no consistent speedup or evidence of a large
+throughput loss. A smaller effect could be hidden by timing variation.
+The 1 GiB TCP tests both showed about 3 MiB higher median peak RSS
+on the downloader. Account for this increase in memory budgets even
+though those ranges also overlapped.
+
+## Smaller pool trial
+
+Compare `97eeb4d9` with a scratch build changing only the idle
+payload limits to eight buffers and 1 MiB. Eight 1 GiB TCP transfers
+per build and piece size in alternating ABBA and BAAB groups.
+
+| TCP piece size | MiB/s | Combined CPU s | Peak MiB, downloader |
+|---|---:|---:|---:|
+| 64 KiB | 1,705.5 → 1,670.1 | 1.750 → 1.750 | 42.10 → 41.34 |
+| 1 MiB | 1,369.3 → 1,430.8 | 1.860 → 1.930 | 42.60 → 42.30 |
+
+The smaller limit recovered less than 1 MiB of median peak RSS in
+both cases, with overlapping ranges. Throughput moved in opposite
+directions and CPU time increased for 1 MiB pieces. Idle capacity
+alone does not explain the observed RSS difference. Live pieces and
+pages retained by libc can also contribute.
+
+## Final allocation counts
+
+The last 64 MiB profiles rotated the baseline, merged build and
+smaller-pool trial three times per case. The table compares the
+baseline to the merged build. Medians include all transfer activity
+and linked libraries. Bytes are cumulative requests to libc. No
+status poll on the new builds required a libc allocation in the
+separate batches of 100 polls.
+
+| Transport and piece size | Downloader calls | Downloader bytes | Seeder calls | Seeder bytes |
+|---|---:|---:|---:|---:|
+| TCP 64 KiB | 2,267 → 171 | 67,530,614 → 1,710,357 | 18 → 18 | 19,059 → 3,174 |
+| TCP 1 MiB | 288 → 97 | 67,413,465 → 4,239,651 | 18 → 18 | 19,058 → 3,173 |
+| uTP 1 MiB | 752 → 102 | 68,099,600 → 3,218,201 | 39 → 37 | 4,333,621 → 2,598,757 |
+
+Compared with the merged build, the smaller pool increased median
+payload requests for 64 KiB pieces from 25 to 54.
+Total downloader calls went from 171 to 215 and requested bytes from
+1,710,357 to 3,614,933. The 1 MiB cases had similar allocation counts
+with both budgets. Keep the 32-buffer, 4 MiB idle limit. No additional
+initial reservation or replacement of the libc allocator is needed.
+
+Across all experiments, 536 timed transfers and 99 allocation profiles
+passed byte comparison. Use the separate timings and profiles for
+each comparison. Host load, in-flight requests and the number of polls
+vary between experiments.
