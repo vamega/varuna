@@ -30,6 +30,8 @@ See [transfer allocator benchmarks](../progress-reports/2026-12-26-transfer-allo
 
 [Cancel rechecks before destroying the hasher](../progress-reports/2026-12-26-recheck-shutdown.md)
 
+[Measure direct TCP receives with header lookahead](../progress-reports/2026-12-26-receive-lookahead.md)
+
 ## Logging costs
 
 `zig build bench -Doptimize=fast` measures `log_logfmt` and `log_json` with

@@ -1,0 +1,70 @@
+--- a/src/io/peer_handler.zig
++++ b/src/io/peer_handler.zig
+@@ -502,6 +502,22 @@
+     const peer = &self.peers[slot];
+     peer.recv_pending = true;
+     errdefer peer.recv_pending = false;
++    if (peer.direct_piece != null and peer.state == .active_recv_body) {
++        peer.scatter = .{
++            .{ .base = buf.ptr, .len = buf.len },
++            .{ .base = &peer.ahead, .len = peer.ahead.len },
++        };
++        peer.scatter_msg = .{
++            .name = null,
++            .namelen = 0,
++            .iov = &peer.scatter,
++            .iovlen = peer.scatter.len,
++            .control = null,
++            .controllen = 0,
++            .flags = 0,
++        };
++        return self.io.recvmsg(.{ .fd = peer.fd, .msg = &peer.scatter_msg }, &peer.recv_completion, self, peerRecvCompleteFor(@TypeOf(self.*)));
++    }
+     try proxy_tls.transport(&self.io, peer.proxy_tls).recv(
+         .{ .fd = peer.fd, .buf = buf },
+         &peer.recv_completion,
+@@ -706,6 +722,12 @@
+             const slot: u16 = @intCast(offset / @sizeOf(Peer));
+
+             const res: i32 = switch (result) {
++                .recvmsg => |r| if (r) |n| blk: {
++                    const data_len = @min(n, peer.scatter[0].len);
++                    peer.ahead_len = n - data_len;
++                    peer.ahead_pos = 0;
++                    break :blk @intCast(data_len);
++                } else |err| errToCqeRes(err),
+                 .recv => |r| if (r) |n|
+                     std.math.cast(i32, n) orelse std.math.maxInt(i32)
+                 else |err|
+--- a/src/io/peer_steps.zig
++++ b/src/io/peer_steps.zig
+@@ -94,6 +94,15 @@
+ pub fn receiveMore(self: anytype, slot: u16) void {
+     const peer = &self.peers[slot];
+     if (peer.transport == .utp) return;
++    // Feed any bytes already read through the normal stream parser.
++    // At most 13 bytes can remain across multiple short messages.
++    if (peer.ahead_pos < peer.ahead_len) {
++        const room = receiveRoom(peer);
++        const n = @min(room.len, peer.ahead_len - peer.ahead_pos);
++        @memcpy(room[0..n], peer.ahead[peer.ahead_pos..][0..n]);
++        peer.ahead_pos += n;
++        return received(self, slot, n);
++    }
+     peer.bench_receives += 1;
+     peer_handler.submitPeerRecv(self, slot, receiveRoom(peer)) catch self.removePeer(slot);
+ }
+--- a/src/io/types.zig
++++ b/src/io/types.zig
+@@ -123,6 +123,11 @@
+     body_buf: ?[]u8 = null,
+     body_is_heap: bool = false,
+     direct_piece: ?*@import("downloading_piece.zig").DownloadingPiece = null,
++    scatter: [2]posix.iovec = undefined,
++    scatter_msg: posix.msghdr = undefined,
++    ahead: [13]u8 = undefined,
++    ahead_pos: usize = 0,
++    ahead_len: usize = 0,
+     bench_receives: u64 = 0,
+     bench_blocks: u64 = 0,
+     bench_direct: u64 = 0,

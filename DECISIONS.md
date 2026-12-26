@@ -24,7 +24,9 @@ Retire the producers of hash work before freeing the worker pool. Recheck callba
 A separate receive for the destination and another for the next
 length cost more on loopback than one block copy. Keep the buffered
 path until a design can also avoid those extra submissions.
-See the [direct receive experiment](progress-reports/2026-12-26-direct-receive.md).
+The [original experiment](progress-reports/2026-12-26-direct-receive.md)
+tripled receive submissions. [Vectored lookahead](progress-reports/2026-12-26-receive-lookahead.md)
+recovered most of them for large pieces but still cost CPU.
 
 ### 2026-12-26 Reserve verify results on admission
 

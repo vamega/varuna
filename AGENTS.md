@@ -217,6 +217,7 @@ When adding daemon I/O, use the ring or event loop and run `zig build test-sysca
 See [docs/io_uring_static_violation_analysis.md](docs/io_uring_static_violation_analysis.md) for the static analysis of current and historical violations.
 
 ## Key Docs
+- [Measure direct TCP receives with header lookahead](progress-reports/2026-12-26-receive-lookahead.md)
 - [Cancel rechecks before destroying the hasher](progress-reports/2026-12-26-recheck-shutdown.md)
 - [Test plaintext TCP receives into the piece](progress-reports/2026-12-26-direct-receive.md)
 - [Reserve hash results and bound the worker queues](progress-reports/2026-12-26-hash-queues.md)
