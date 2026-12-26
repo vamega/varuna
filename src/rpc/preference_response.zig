@@ -5,7 +5,7 @@ const preferences = @import("../daemon/preferences.zig");
 const store = @import("../storage/torrent_store_writer.zig");
 const Clock = @import("../runtime/clock.zig").Clock;
 
-const log = @import("../logging.zig").scoped(.preferences);
+const log = @import("logging").scoped(.preferences);
 
 const not_saved: server.Response = .{ .status = 503, .body = "{\"error\":\"Preferences took effect but could not be saved\"}" };
 

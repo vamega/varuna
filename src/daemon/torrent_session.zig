@@ -1,5 +1,5 @@
 const std = @import("std");
-const log = @import("../logging.zig").scoped(.torrent_session);
+const log = @import("logging").scoped(.torrent_session);
 const Clock = @import("../runtime/clock.zig").Clock;
 const posix = @import("posix_compat");
 const fs = @import("fs_compat");

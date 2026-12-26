@@ -5,6 +5,9 @@ const cli = @import("cli.zig");
 const fs = @import("fs_compat");
 
 const Writer = std.Io.Writer;
+const logging = @import("logging");
+const log = logging.scoped(.ctl);
+pub const std_options: std.Options = .{ .logFn = logging.stdLog };
 
 /// Exit code 0 only if the daemon accepted the request.
 pub fn main(init: std.process.Init.Minimal) u8 {
@@ -20,7 +23,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     const stderr = &stderr_writer.interface;
 
     var exit_code = run(arena_state.allocator(), init, &stdout_writer.interface, stderr) catch |err| blk: {
-        stderr.print("error: {t}\n", .{err}) catch {};
+        log.err("command failed", .{ .reason = err });
         break :blk 1;
     };
     stdout_writer.interface.flush() catch {
@@ -42,10 +45,12 @@ fn run(arena: std.mem.Allocator, init: std.process.Init.Minimal, stdout: *Writer
     }
 
     // Lives as long as the process.
-    const cfg = (try varuna.config.loadDefault(arena)).value.daemon;
+    const config = (try varuna.config.loadDefault(arena)).value;
+    logging.configure(try config.logging.options(), null);
+    const cfg = config.daemon;
     var options = cli.GlobalOptions{ .username = cfg.api_username, .password = cfg.api_password };
     const command_index = cli.parseGlobalOptions(args, &options) catch |err| {
-        try stderr.print("error: {t} in the options before the command\n", .{err});
+        log.err("invalid global options", .{ .reason = err });
         return 1;
     };
     if (command_index == args.len) {
@@ -54,28 +59,28 @@ fn run(arena: std.mem.Allocator, init: std.process.Init.Minimal, stdout: *Writer
     }
 
     const command = cli.find(args[command_index]) catch {
-        try stderr.print("error: unknown command: {s} (see varuna-ctl --help)\n", .{args[command_index]});
+        log.err("unknown command (see varuna-ctl --help)", .{ .command = args[command_index] });
         return 1;
     };
     const request = cli.buildRequest(arena, command, args[command_index + 1 ..], readFile) catch |err| {
-        try stderr.print("error: {t}\nusage: varuna-ctl {s} {s}\n", .{ err, command.name, command.args });
+        log.err("invalid arguments", .{ .reason = err, .command = command.name, .usage = command.args });
         return 1;
     };
 
     var client = api_client.Client{ .arena = arena, .host = cfg.apiHost(), .port = cfg.api_port };
     client.login(options.username, options.password) catch |err| {
-        try stderr.print("error: login failed ({t})\n", .{err});
+        log.err("login failed", .{ .reason = err });
         return 1;
     };
     switch (try client.send(request)) {
         .failed => |response| {
-            try stderr.print("error: HTTP {d}: {s}\n", .{ response.status, response.body });
+            log.err("HTTP request failed", .{ .status = response.status, .body = response.body });
             return 1;
         },
         .ok => |response| {
             // An add that added nothing has status 200, as in qBittorrent.
             if (std.mem.eql(u8, response.body, "Fails.")) {
-                try stderr.print("error: the daemon added nothing; is the torrent there already?\n", .{});
+                log.err("the daemon added nothing. Is the torrent there already?", .{});
                 return 1;
             }
             try printBody(arena, stdout, response.body, options.format);

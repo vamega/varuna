@@ -1,6 +1,7 @@
 //! varuna-tui: a terminal client for the daemon. This file connects the state
 //! in `model.zig` to a terminal and to the network.
 const std = @import("std");
+const log = @import("logging").scoped(.tui);
 const vaxis = @import("vaxis");
 const varuna = @import("varuna");
 const tui = @import("tui");
@@ -46,7 +47,15 @@ const Event = union(enum) {
 
 const Loop = vaxis.Loop(Event);
 
-pub fn main(init: std.process.Init) !void {
+pub fn main(init: std.process.Init) u8 {
+    start(init) catch |err| {
+        log.err("terminal client failed", .{ .reason = err });
+        return 1;
+    };
+    return 0;
+}
+
+fn start(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const io = init.io;
     const options = parseArgs(arena, io, init) catch |err| switch (err) {
@@ -57,7 +66,7 @@ pub fn main(init: std.process.Init) !void {
     run(init, options) catch |err| {
         terminal.restore();
         if (err == error.NoDevice or err == error.FileNotFound or err == error.NotATerminal) {
-            std.debug.print("varuna-tui needs a terminal.\n", .{});
+            log.err("varuna-tui needs a terminal", .{});
             std.process.exit(1);
         }
         return err;
@@ -246,6 +255,7 @@ fn parseArgs(arena: std.mem.Allocator, io: std.Io, init: std.process.Init) !Opti
         return .{ .host = host, .port = port, .username = username orelse "admin", .password = password, .depth = depth };
     }
     const config = varuna.config.loadDefault(arena) catch |err| return complain("cannot read the config file", @errorName(err));
+    @import("logging").configure(try config.value.logging.options(), null);
     const d = config.value.daemon;
     return .{
         .host = d.apiHost(),
@@ -257,6 +267,7 @@ fn parseArgs(arena: std.mem.Allocator, io: std.Io, init: std.process.Init) !Opti
 }
 
 fn complain(what: []const u8, value: []const u8) error{Reported} {
-    std.debug.print("varuna-tui: {s}: {s}\n\n{s}", .{ what, value, usage });
+    log.err(what, .{ .value = value });
+    @import("logging").report("{s}", .{usage});
     return error.Reported;
 }

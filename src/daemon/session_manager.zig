@@ -68,7 +68,7 @@ pub const TorrentListWindow = struct {
 const event_loop_mod = @import("../io/event_loop.zig");
 const DefaultEventLoop = event_loop_mod.EventLoop;
 const backend = @import("../io/backend.zig");
-const log = @import("../logging.zig").scoped(.session_manager);
+const log = @import("logging").scoped(.session_manager);
 
 /// Torrents that load at the same time, or that wait for the main loop to take
 /// them over. After a restart thousands of torrents start at once.

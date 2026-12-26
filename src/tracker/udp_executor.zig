@@ -16,7 +16,7 @@ const backend = @import("../io/backend.zig");
 const RequestQueueOf = @import("../io/request_queue.zig").RequestQueueOf;
 const RealIO = backend.RealIO;
 
-const log = @import("../logging.zig").scoped(.udp_tracker_executor);
+const log = @import("logging").scoped(.udp_tracker_executor);
 
 /// Async io_uring-based UDP tracker executor (BEP 15).
 ///

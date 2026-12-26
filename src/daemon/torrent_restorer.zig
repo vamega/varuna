@@ -24,7 +24,7 @@ const torrent_session = @import("torrent_session.zig");
 const preferences = @import("preferences.zig");
 const TrackerOverrides = torrent_session.TrackerOverrides;
 
-const log = @import("../logging.zig").scoped(.restore);
+const log = @import("logging").scoped(.restore);
 
 /// Loaded torrents that the main loop has not taken yet. More would only use
 /// memory earlier.

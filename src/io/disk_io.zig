@@ -4,7 +4,7 @@
 
 const std = @import("std");
 const posix = @import("posix_compat");
-const log = @import("../logging.zig").scoped(.disk_io);
+const log = @import("logging").scoped(.disk_io);
 const storage = @import("../storage/root.zig");
 const LayoutSpan = @import("../torrent/layout.zig").Layout.Span;
 const io_interface = @import("io_interface.zig");

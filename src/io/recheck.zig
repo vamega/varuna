@@ -1,7 +1,7 @@
 const std = @import("std");
 const posix = @import("posix_compat");
 const linux = std.os.linux;
-const log = @import("../logging.zig").scoped(.recheck);
+const log = @import("logging").scoped(.recheck);
 
 const Bitfield = @import("../bitfield.zig").Bitfield;
 const verify = @import("../storage/verify.zig");

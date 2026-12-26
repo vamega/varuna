@@ -6,6 +6,7 @@
 //! a debug build, where the functions are not inlined.
 
 const std = @import("std");
+const printReport = @import("logging").report;
 const Shell = @import("shell.zig");
 const harness = @import("harness.zig");
 const checks = @import("checks.zig");
@@ -199,7 +200,7 @@ test "reads calls with their targets and stacks" {
 pub fn run(shell: *Shell, args: []const []const u8) !void {
     if (args.len != 0) return error.InvalidArgument;
     if (try harness.findExecutable(shell, "strace") == null) {
-        std.debug.print("{s}: needs strace\n", .{checks.skipped_mark});
+        printReport("{s}: needs strace\n", .{checks.skipped_mark});
         return;
     }
     const dir = try shell.createTempDir("varuna-syscalls");
@@ -220,7 +221,7 @@ pub fn check(shell: *Shell, trace_dir: []const u8) !void {
         const text = traces.readFileAlloc(arena, file.name, 256 * 1024 * 1024) catch |err| {
             if (err != error.StreamTooLong) return err;
             // A normal one has 10 MB.
-            std.debug.print("{s}/{s} is larger than 256 MB: this thread repeats a call without end\n", .{ trace_dir, file.name });
+            printReport("{s}/{s} is larger than 256 MB: this thread repeats a call without end\n", .{ trace_dir, file.name });
             return error.ThreadSpins;
         };
         try parseThread(arena, text, &calls);
@@ -282,7 +283,7 @@ fn judge(arena: std.mem.Allocator, calls: []const Call) !void {
         }
     }
     if (counts[ruleAbout("eventfd")] == 0 or counts[ruleAbout("storage.sqlite_backend.")] == 0) {
-        std.debug.print("the trace has {d} calls and lacks those of every daemon; is this a debug build under strace -k?\n", .{calls.len});
+        printReport("the trace has {d} calls and lacks those of every daemon; is this a debug build under strace -k?\n", .{calls.len});
         return error.TraceIsIncomplete;
     }
 
@@ -290,14 +291,14 @@ fn judge(arena: std.mem.Allocator, calls: []const Call) !void {
     for (calls) |call| {
         if (call.thread == .event_loop and std.mem.eql(u8, call.name, "read") and rules[ruleAbout("eventfd")].matches(call)) loop_reads += 1;
     }
-    for (rules, counts) |rule, count| std.debug.print("{d:>7} calls: {s}\n", .{ count, rule.reason });
+    for (rules, counts) |rule, count| printReport("{d:>7} calls: {s}\n", .{ count, rule.reason });
     for (violations.keys(), violations.values()) |key, group| {
-        std.debug.print("error: {d} calls outside io_uring: {s}, for example\n  {s}\n", .{ group.count, key, group.example.line });
-        for (group.example.stack) |function| std.debug.print("    {s}\n", .{function});
+        printReport("error: {d} calls outside io_uring: {s}, for example\n  {s}\n", .{ group.count, key, group.example.line });
+        for (group.example.stack) |function| printReport("    {s}\n", .{function});
     }
     if (violations.count() > 0) return error.IoPolicyViolation;
     if (loop_reads > max_loop_reads) {
-        std.debug.print("error: the event loop read an eventfd or a signalfd {d} times; does it do so in every pass?\n", .{loop_reads});
+        printReport("error: the event loop read an eventfd or a signalfd {d} times; does it do so in every pass?\n", .{loop_reads});
         return error.LoopPolls;
     }
 }

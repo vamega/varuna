@@ -45,6 +45,7 @@
 //! is exercised end-to-end without waiting on the new accessor.
 
 const std = @import("std");
+const printReport = @import("logging").report;
 const fs = @import("fs_compat");
 const net = @import("net_compat");
 const testing = std.testing;
@@ -370,7 +371,7 @@ test "multi-source: 3 peers all hold full piece, picker spreads load (8 seeds)" 
     };
     for (seeds) |seed| {
         runScenario(seed, .{}) catch |err| {
-            std.debug.print("\n  multi-source full-bitfield SEED 0x{x} FAILED: {any}\n", .{ seed, err });
+            printReport("\n  multi-source full-bitfield SEED 0x{x} FAILED: {any}\n", .{ seed, err });
             return err;
         };
     }
@@ -402,7 +403,7 @@ test "multi-source: peer disconnect mid-piece, survivors complete (8 seeds)" {
         runScenario(seed, .{
             .disconnect_peer_after = .{ .peer_index = 1, .blocks = 8 },
         }) catch |err| {
-            std.debug.print("\n  multi-source disconnect SEED 0x{x} FAILED: {any}\n", .{ seed, err });
+            printReport("\n  multi-source disconnect SEED 0x{x} FAILED: {any}\n", .{ seed, err });
             return err;
         };
     }

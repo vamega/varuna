@@ -2,7 +2,7 @@ const std = @import("std");
 const posix = @import("posix_compat");
 const net = @import("net_compat");
 const linux = std.os.linux;
-const log = @import("../logging.zig").scoped(.metadata_handler);
+const log = @import("logging").scoped(.metadata_handler);
 
 const types = @import("types.zig");
 

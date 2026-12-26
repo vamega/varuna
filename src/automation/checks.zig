@@ -2,6 +2,7 @@
 //! short summary. Each check writes to its own log.
 
 const std = @import("std");
+const printReport = @import("logging").report;
 const builtin = @import("builtin");
 const Shell = @import("shell.zig");
 const fs = @import("fs_compat");
@@ -42,16 +43,16 @@ pub const KnownBug = struct {
 /// bug: another error is a new problem, and a pass means that the mark must go.
 pub fn expectKnownBug(name: []const u8, bug: KnownBug, result: anyerror!void) !void {
     if (result) |_| {
-        if (bug.sometimes) return std.debug.print("{s} passed, although it has a bug that shows sometimes: {s}\n", .{ name, bug.reason });
-        std.debug.print("{s} passes now; remove its known_bug mark\n", .{name});
+        if (bug.sometimes) return printReport("{s} passed, although it has a bug that shows sometimes: {s}\n", .{ name, bug.reason });
+        printReport("{s} passes now; remove its known_bug mark\n", .{name});
         return error.KnownBugIsFixed;
     } else |err| {
         if (err != bug.err) {
-            std.debug.print("{s} FAILED: {t}, but its known bug gives {t}\n", .{ name, err, bug.err });
+            printReport("{s} FAILED: {t}, but its known bug gives {t}\n", .{ name, err, bug.err });
             return err;
         }
         // `verify` would take the mark for a bug of the unit tests.
-        if (!builtin.is_test) std.debug.print("{s} in {s} ({t}): {s}\n", .{ known_bug_mark, name, err, bug.reason });
+        if (!builtin.is_test) printReport("{s} in {s} ({t}): {s}\n", .{ known_bug_mark, name, err, bug.reason });
     }
 }
 
@@ -103,7 +104,7 @@ pub fn run(shell: *Shell, title: []const u8, checks: []const Check, options: Opt
     var failed: usize = 0;
     var known: usize = 0;
     var skipped: usize = 0;
-    std.debug.print("\n{s}\n", .{title});
+    printReport("\n{s}\n", .{title});
     for (checks, outcomes, logs) |check, outcome, log| {
         switch (outcome.status) {
             .passed => {},
@@ -111,13 +112,13 @@ pub fn run(shell: *Shell, title: []const u8, checks: []const Check, options: Opt
             .failed, .timed_out => failed += 1,
             .skipped => skipped += 1,
         }
-        std.debug.print("  {s:<9} {s:<34} {d:>6.1} s  {s}\n", .{ statusName(outcome.status), check.name, outcome.seconds, log });
+        printReport("  {s:<9} {s:<34} {d:>6.1} s  {s}\n", .{ statusName(outcome.status), check.name, outcome.seconds, log });
         if (nestedKnownBugs(shell, log)) |counts| {
-            std.debug.print("            {s}\n", .{counts});
+            printReport("            {s}\n", .{counts});
         } else printReasons(log, outcome.status);
-        if (outcome.missing) |program| std.debug.print("            needs {s}, which is not on PATH; use `nix develop .#performance-tools`\n", .{program});
+        if (outcome.missing) |program| printReport("            needs {s}, which is not on PATH; use `nix develop .#performance-tools`\n", .{program});
     }
-    std.debug.print("{s}: {d} passed, {d} failed, {d} with a known bug, {d} not run, in {d:.0} s\n", .{
+    printReport("{s}: {d} passed, {d} failed, {d} with a known bug, {d} not run, in {d:.0} s\n", .{
         if (failed == 0) "OK" else "FAILED", checks.len - failed - known - skipped, failed, known, skipped, Shell.nowSeconds() - begin,
     });
     if (failed > 0) return error.ChecksFailed;
@@ -153,7 +154,7 @@ fn tryOne(shell: *Shell, check: Check, log: []const u8, timeout_seconds: u32) Ou
         if (!isOnPath(shell, program)) return .{ .status = .skipped, .missing = program };
     }
     return runOne(shell, check, log, timeout_seconds) catch |err| {
-        std.debug.print("{s} could not run: {t}\n", .{ check.name, err });
+        printReport("{s} could not run: {t}\n", .{ check.name, err });
         return .{};
     };
 }
@@ -253,7 +254,7 @@ fn printReasons(path: []const u8, status: @FieldType(Outcome, "status")) void {
     var left: usize = 3;
     while (lines.next()) |line| {
         if (!matches(line)) continue;
-        std.debug.print("            {s}\n", .{line[0..@min(line.len, 220)]});
+        printReport("            {s}\n", .{line[0..@min(line.len, 220)]});
         left -= 1;
         if (left == 0) return;
     }

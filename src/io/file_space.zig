@@ -10,7 +10,7 @@
 //! that moment would make it wrong.
 
 const std = @import("std");
-const log = @import("../logging.zig").scoped(.file_space);
+const log = @import("logging").scoped(.file_space);
 const posix = @import("posix_compat");
 const disk_space = @import("../storage/disk_space.zig");
 const disk_failure = @import("disk_failure.zig");

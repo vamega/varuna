@@ -3,6 +3,7 @@
 //! `EventLoopOf(SimIO)` the way the daemon's main loop does.
 
 const std = @import("std");
+const printReport = @import("logging").report;
 const fs = @import("fs_compat");
 const posix = @import("posix_compat");
 const net = @import("net_compat");
@@ -131,7 +132,7 @@ const World = struct {
             if (t.session.torrent_id_in_shared != null) return;
             if (t.session.state == .@"error") break;
         }
-        std.debug.print("{t}: {s}\n", .{ t.session.state, t.session.error_message orelse "" });
+        printReport("{t}: {s}\n", .{ t.session.state, t.session.error_message orelse "" });
         return error.TorrentDidNotAttach;
     }
 
@@ -229,7 +230,7 @@ const World = struct {
             std.mem.indexOf(u8, msg, op_and_cause) == null or
             std.mem.indexOf(u8, msg, t.session.name) == null)
         {
-            std.debug.print("unexpected reason: {s}\n", .{msg});
+            printReport("unexpected reason: {s}\n", .{msg});
             return error.UnexpectedReason;
         }
         try testing.expectEqual(0, stats.peers_connected);

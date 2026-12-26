@@ -22,7 +22,7 @@ const backend = @import("backend.zig");
 const RequestQueueOf = @import("request_queue.zig").RequestQueueOf;
 const RealIO = backend.RealIO;
 
-const log = @import("../logging.zig").scoped(.http_executor);
+const log = @import("logging").scoped(.http_executor);
 
 /// Generic async multiplexed HTTP(S) client over io_uring.
 ///

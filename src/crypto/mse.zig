@@ -24,7 +24,7 @@ const Rc4 = backend.Rc4;
 const Random = @import("../runtime/random.zig").Random;
 const peer_wire = @import("../net/peer_wire.zig");
 
-const log = @import("../logging.zig").scoped(.mse);
+const log = @import("logging").scoped(.mse);
 
 // ── BEP 6 constants ───────────────────────────────────────
 

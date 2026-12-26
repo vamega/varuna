@@ -3,6 +3,7 @@
 //! are slow. Every block that a source sends is counted.
 
 const std = @import("std");
+const printReport = @import("logging").report;
 const net = @import("net_compat");
 const posix = @import("posix_compat");
 const testing = std.testing;
@@ -614,7 +615,7 @@ test "a web seed keeps to the download limit" {
 
 test "what a web seed fails to send does not count against the download limit" {
     for ([_]bool{ false, true }) |cuts| {
-        errdefer std.debug.print("cuts: {}\n", .{cuts});
+        errdefer printReport("cuts: {}\n", .{cuts});
         var d: Download = undefined;
         try d.init(.{ .pieces = 16, .piece_size = 4 * block_size, .web_seed = true });
         defer d.deinit();

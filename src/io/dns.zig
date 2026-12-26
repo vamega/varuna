@@ -33,7 +33,7 @@ fn needsBindingWarning(resolver: @TypeOf(backend_tag), source: *const bound_sock
 
 /// Called on bound startup and after a successful interface change.
 pub fn reportBinding(source: *const bound_socket.Source, history: *StatusLog, now: i64) void {
-    const log = @import("../logging.zig").scoped(.dns);
+    const log = @import("logging").scoped(.dns);
     if (needsBindingWarning(backend_tag, source)) {
         const message = if (blocksSystemLookup(source))
             history.add(now, .warning, "Varuna disabled system DNS for {f}. This build cannot bind getaddrinfo. Use the Linux default (-Ddns=linux) for hostname lookups.", .{source.*})

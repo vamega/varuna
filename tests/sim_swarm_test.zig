@@ -1,4 +1,5 @@
 const std = @import("std");
+const printReport = @import("logging").report;
 const posix = @import("posix_compat");
 const varuna = @import("varuna");
 const fs = @import("fs_compat");
@@ -161,7 +162,7 @@ test "VirtualPeer seeder transfers a piece to EventLoop downloader" {
     var ticks: u32 = 0;
     while (ticks < max_ticks) : (ticks += 1) {
         el.tick() catch |err| {
-            std.debug.print("tick {d} error: {s}\n", .{ ticks, @errorName(err) });
+            printReport("tick {d} error: {s}\n", .{ ticks, @errorName(err) });
             break;
         };
         if (tracker.completedCount() >= 1) break;
@@ -172,13 +173,13 @@ test "VirtualPeer seeder transfers a piece to EventLoop downloader" {
 
     // ── 10. Report seeder-side errors ───────────────────────────
     if (ctx.err) |e| {
-        std.debug.print("seeder thread error: {s}\n", .{@errorName(e)});
+        printReport("seeder thread error: {s}\n", .{@errorName(e)});
         return error.SeederFailed;
     }
 
     // ── 11. Verify piece was transferred ────────────────────────
     if (tracker.completedCount() < 1) {
-        std.debug.print("FAIL: piece not received after {d} ticks\n", .{ticks});
+        printReport("FAIL: piece not received after {d} ticks\n", .{ticks});
         return error.TestUnexpectedResult;
     }
 

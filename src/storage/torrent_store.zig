@@ -23,7 +23,7 @@ pub const InfoHash = [20]u8;
 pub const TrackerOverride = state_db.TrackerOverride;
 pub const TransferStats = state_db.TransferStats;
 
-const log = @import("../logging.zig").scoped(.torrent_store);
+const log = @import("logging").scoped(.torrent_store);
 
 /// What the user wants. A torrent that waits in the queue is `running`, and so
 /// is one that an error stopped; see `Torrent.error_message`.

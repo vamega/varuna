@@ -2,6 +2,7 @@
 //! does not.
 
 const std = @import("std");
+const printReport = @import("logging").report;
 const fs = @import("fs_compat");
 const net = @import("net_compat");
 const posix = @import("posix_compat");
@@ -107,7 +108,7 @@ const World = struct {
             if (self.pieces.completedCount() == piece_count) return;
             try self.tick();
         }
-        std.debug.print("{d} of {d} pieces\n", .{ self.pieces.completedCount(), piece_count });
+        printReport("{d} of {d} pieces\n", .{ self.pieces.completedCount(), piece_count });
         return error.TestTimedOut;
     }
 };

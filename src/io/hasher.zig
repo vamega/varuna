@@ -1,5 +1,5 @@
 const std = @import("std");
-const log = @import("../logging.zig").scoped(.hasher);
+const log = @import("logging").scoped(.hasher);
 const posix = @import("posix_compat");
 const fs = @import("fs_compat");
 const sync = @import("sync_compat");

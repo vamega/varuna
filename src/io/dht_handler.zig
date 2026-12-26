@@ -1,6 +1,6 @@
 const std = @import("std");
 const net = @import("net_compat");
-const log = @import("../logging.zig").scoped(.dht_handler);
+const log = @import("logging").scoped(.dht_handler);
 const DhtEngine = @import("../dht/dht.zig").DhtEngine;
 const EventLoop = @import("event_loop.zig").EventLoop;
 const utp_handler = @import("utp_handler.zig");

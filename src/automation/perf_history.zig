@@ -7,6 +7,7 @@
 //! more than `threshold`: a single slow run proves nothing.
 
 const std = @import("std");
+const printReport = @import("logging").report;
 const Shell = @import("shell.zig");
 const harness = @import("harness.zig");
 const Fixture = @import("fixture.zig");
@@ -84,7 +85,7 @@ pub fn run(shell: *Shell, args: []const []const u8) !void {
         } else if (std.mem.eql(u8, args[i], "--strace")) {
             with_strace = true;
         } else {
-            std.debug.print("unknown argument: {s}\n{s}", .{ args[i], usage_text });
+            printReport("unknown argument: {s}\n{s}", .{ args[i], usage_text });
             return error.InvalidArgument;
         }
     }
@@ -112,13 +113,13 @@ pub fn run(shell: *Shell, args: []const []const u8) !void {
         }
     }
     if (history.items.len == 0) {
-        std.debug.print("no measurements in {s}\n", .{file});
+        printReport("no measurements in {s}\n", .{file});
         return;
     }
     const regressions = try compareLast(arena, history.items);
     const page = try shell.path(&.{ dir, "history.html" });
     if (!discard) try shell.writeFile(page, try renderPage(arena, history.items));
-    std.debug.print("history: {s}\npage: {s}\n", .{ file, page });
+    printReport("history: {s}\npage: {s}\n", .{ file, page });
     if (regressions > 0) return error.PerformanceRegression;
 }
 
@@ -234,8 +235,8 @@ fn metricNamed(id: []const u8) ?Metric {
 /// Prints the last measurement and returns how many metrics became worse.
 fn compareLast(arena: std.mem.Allocator, rows: []const Row) !usize {
     const last = rows[rows.len - 1];
-    std.debug.print("\n{s} on {s}, load {d:.2}\n", .{ last.commit, last.machine, last.load });
-    std.debug.print("  {s:<46} {s:>10} {s:>21}  {s:>10}\n", .{ "", "median", "lowest to highest", "before" });
+    printReport("\n{s} on {s}, load {d:.2}\n", .{ last.commit, last.machine, last.load });
+    printReport("  {s:<46} {s:>10} {s:>21}  {s:>10}\n", .{ "", "median", "lowest to highest", "before" });
     var worse: usize = 0;
     for (rows) |row| {
         if (row.time != last.time) continue;
@@ -244,15 +245,15 @@ fn compareLast(arena: std.mem.Allocator, rows: []const Row) !usize {
         const now: Spread = .of(row.values);
         const verdict = judge(metric, before, row.values);
         if (verdict == .worse) worse += 1;
-        std.debug.print("  {s:<46} {d:>10.2} {d:>10.2} {d:>10.2}  ", .{ metric.title, now.median, now.min, now.max });
-        if (before.len > 0) std.debug.print("{d:>10.2}", .{Spread.of(before).median}) else std.debug.print("{s:>10}", .{"-"});
-        std.debug.print("  {s}{s}\n", .{ metric.unit, switch (verdict) {
+        printReport("  {s:<46} {d:>10.2} {d:>10.2} {d:>10.2}  ", .{ metric.title, now.median, now.min, now.max });
+        if (before.len > 0) printReport("{d:>10.2}", .{Spread.of(before).median}) else printReport("{s:>10}", .{"-"});
+        printReport("  {s}{s}\n", .{ metric.unit, switch (verdict) {
             .first, .same => "",
             .better => "  better",
             .worse => "  WORSE",
         } });
     }
-    if (last.load > 0.25) std.debug.print("  The machine was busy, so take throughput with care.\n", .{});
+    if (last.load > 0.25) printReport("  The machine was busy, so take throughput with care.\n", .{});
     return worse;
 }
 
@@ -352,7 +353,7 @@ const MetricId = blk: {
 fn measure(shell: *Shell, zig_exe: []const u8, runs: usize, with_strace: bool, history: *std.ArrayList(Row)) !void {
     const arena = shell.arena.allocator();
     const prefix = try shell.path(&.{ shell.root, "perf/output/release" });
-    std.debug.print("building the release version\n", .{});
+    printReport("building the release version\n", .{});
     try shell.exec(&.{ zig_exe, "build", "install", "-Doptimize=ReleaseFast", "--prefix", prefix }, .{});
     const program = try shell.path(&.{ prefix, "bin/varuna" });
     try shell.env.put("VARUNA_PROGRAM", program);
@@ -371,7 +372,7 @@ fn measure(shell: *Shell, zig_exe: []const u8, runs: usize, with_strace: bool, h
     // The first run fills the caches of the kernel and is not counted.
     for (0..runs + 1) |i| {
         const result = try transfer(shell, dir, fixture, .none);
-        std.debug.print("run {d}: {d:.0} MiB/s\n", .{ i, result.throughput });
+        printReport("run {d}: {d:.0} MiB/s\n", .{ i, result.throughput });
         if (i == 0) continue;
         try samples.getPtr(.throughput).append(arena, result.throughput);
         try samples.getPtr(.cpu_seed).append(arena, result.seeder.cpu_seconds / payload_gb);
@@ -381,12 +382,12 @@ fn measure(shell: *Shell, zig_exe: []const u8, runs: usize, with_strace: bool, h
     }
     // Runs of their own, since strace makes every call slower.
     const with_perf = try perfCanCount(shell);
-    if (!with_perf) std.debug.print("perf may not count system calls here, see perf/README.md\n", .{});
+    if (!with_perf) printReport("perf may not count system calls here, see perf/README.md\n", .{});
     const blocks = payload_bytes / (16 * 1024);
     if (with_perf) for (0..3) |_| {
         const result = try transfer(shell, dir, fixture, .perf);
         for ([_][]const u8{ "seeder", "leecher" }, [_]Usage{ result.seeder, result.leecher }) |name, usage| {
-            std.debug.print("the {s}, for each block of 16 KiB: {d:.2} calls, {d:.2} of them io_uring_enter; {d:.2} receives\n", .{
+            printReport("the {s}, for each block of 16 KiB: {d:.2} calls, {d:.2} of them io_uring_enter; {d:.2} receives\n", .{
                 name, usage.syscalls / blocks, usage.enters / blocks, usage.receives / blocks,
             });
         }
@@ -395,16 +396,16 @@ fn measure(shell: *Shell, zig_exe: []const u8, runs: usize, with_strace: bool, h
     };
     if (!with_perf or with_strace) {
         if (try harness.findExecutable(shell, "strace") == null) {
-            std.debug.print("strace is missing, so it does not count system calls\n", .{});
+            printReport("strace is missing, so it does not count system calls\n", .{});
         } else for (0..3) |i| {
             const result = try transfer(shell, dir, fixture, .strace);
             if (i == 0) for ([_][]const u8{ "seeder", "leecher" }, [_]Usage{ result.seeder, result.leecher }) |name, usage| {
-                std.debug.print("system calls of the {s} for each block of 16 KiB:", .{name});
+                printReport("system calls of the {s} for each block of 16 KiB:", .{name});
                 for (try callsByName(arena, usage.calls_table)) |call| {
                     const per_block = call.count / blocks;
-                    if (per_block >= 0.01) std.debug.print(" {s} {d:.2}", .{ call.name, per_block });
+                    if (per_block >= 0.01) printReport(" {s} {d:.2}", .{ call.name, per_block });
                 }
-                std.debug.print("\n", .{});
+                printReport("\n", .{});
             };
             try samples.getPtr(.syscalls_seed).append(arena, result.seeder.syscalls / (1000 * payload_gb));
             try samples.getPtr(.syscalls_leech).append(arena, result.leecher.syscalls / (1000 * payload_gb));
@@ -691,7 +692,7 @@ fn measureIdle(shell: *Shell, parent: []const u8, samples: *Samples) !void {
         };
         if (done == idle_torrents) break;
         if (Shell.nowSeconds() > deadline) {
-            std.debug.print("only {d} of {d} torrents seed\n", .{ done, idle_torrents });
+            printReport("only {d} of {d} torrents seed\n", .{ done, idle_torrents });
             return error.Timeout;
         }
     }

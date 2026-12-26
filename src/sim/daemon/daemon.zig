@@ -3,6 +3,7 @@
 //! simulated machine. This follows `runDaemonWithBackend` in `src/main.zig`.
 
 const std = @import("std");
+const printReport = @import("logging").report;
 const varuna = @import("varuna");
 const net = @import("net_compat");
 const World = @import("world.zig");
@@ -203,8 +204,8 @@ pub const Daemon = struct {
     /// that got no answer.
     pub fn describeApi(self: *Daemon) void {
         const p = self.program orelse return;
-        for (p.server.listeners) |*l| std.debug.print("  the API server listens on {d}, accept in flight: {}\n", .{ l.fd, World.world.ops.contains(@intFromPtr(&l.completion)) });
-        for (&p.server.clients, 0..) |*c, i| if (c.fd >= 0) std.debug.print("  API connection {d}: descriptor {d}, {d} bytes received, answer of {d} bytes\n", .{ i, c.fd, c.recv_offset, c.header_offset });
+        for (p.server.listeners) |*l| printReport("  the API server listens on {d}, accept in flight: {}\n", .{ l.fd, World.world.ops.contains(@intFromPtr(&l.completion)) });
+        for (&p.server.clients, 0..) |*c, i| if (c.fd >= 0) printReport("  API connection {d}: descriptor {d}, {d} bytes received, answer of {d} bytes\n", .{ i, c.fd, c.recv_offset, c.header_offset });
     }
 
     /// As SIGTERM. The daemon leaves its swarms and exits by itself.

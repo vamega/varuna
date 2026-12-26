@@ -15,7 +15,7 @@ const posix = @import("posix_compat");
 const net = @import("net_compat");
 const ifc = @import("io_interface.zig");
 const applyBindDevice = @import("../net/socket.zig").applyBindDevice;
-const log = @import("../logging.zig").scoped(.bind);
+const log = @import("logging").scoped(.bind);
 
 /// Room for the name of an interface and a zero.
 const max_device_len = 16;

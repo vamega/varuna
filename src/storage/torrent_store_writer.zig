@@ -13,7 +13,7 @@ const store_mod = @import("torrent_store.zig");
 const TorrentStore = store_mod.TorrentStore;
 const Change = store_mod.Change;
 
-const log = @import("../logging.zig").scoped(.torrent_store);
+const log = @import("logging").scoped(.torrent_store);
 
 /// Say again that saving fails, so that it is not missed in a long log. This is
 /// about once a minute with the default delay.

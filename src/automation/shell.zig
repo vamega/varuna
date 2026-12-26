@@ -9,6 +9,7 @@
 //! allowed to use blocking stdlib I/O; daemon code is not.
 
 const std = @import("std");
+const printReport = @import("logging").report;
 
 const fs = @import("fs_compat");
 const net = @import("net_compat");
@@ -106,7 +107,7 @@ pub fn envPortOrFree(self: *Shell, name: []const u8) !u16 {
 pub fn portOrFree(self: *Shell, chosen: ?u16) !u16 {
     const port = chosen orelse return try self.ports.take();
     if (!PortAllocator.isFree(port)) {
-        std.debug.print("port {d} is already in use; choose another or leave it unset\n", .{port});
+        printReport("port {d} is already in use; choose another or leave it unset\n", .{port});
         return error.AddressInUse;
     }
     self.ports.reserve(port);
@@ -200,7 +201,7 @@ pub const SpawnOptions = struct {
 /// process has been stopped.
 pub fn checkFaults(self: *const Shell) !void {
     if (self.faults == 0) return;
-    std.debug.print("{d} fault(s) in the processes of this run, see FAULT above\n", .{self.faults});
+    printReport("{d} fault(s) in the processes of this run, see FAULT above\n", .{self.faults});
     return error.ProcessFault;
 }
 
@@ -216,7 +217,7 @@ pub fn finish(self: *Shell) !void {
 pub fn printKeptDirs(self: *const Shell) void {
     for (self.temp_dirs.items) |dir| {
         fs.cwd().access(dir, .{}) catch continue;
-        std.debug.print("kept: {s}\n", .{dir});
+        printReport("kept: {s}\n", .{dir});
     }
 }
 
@@ -283,14 +284,14 @@ pub fn waitForService(self: *Shell, process: *ManagedProcess, port: u16, timeout
         } else |_| false;
         if (process.hasExited()) {
             process.stop();
-            std.debug.print("{s} exited before serving port {d}\n", .{ process.name, port });
+            printReport("{s} exited before serving port {d}\n", .{ process.name, port });
             process.printLogs();
             return error.ServiceExited;
         }
         if (connected) return;
         thread.sleep(50 * std.time.ns_per_ms);
     }
-    std.debug.print("{s} did not serve port {d} within {d} ms\n", .{ process.name, port, timeout_ms });
+    printReport("{s} did not serve port {d} within {d} ms\n", .{ process.name, port, timeout_ms });
     process.printLogs();
     return error.Timeout;
 }
@@ -306,7 +307,7 @@ pub fn printTail(path_name: []const u8, line_count: usize) void {
         if (bytes[start] == '\n') lines += 1;
     }
     if (start < bytes.len and bytes[start] == '\n') start += 1;
-    std.debug.print("--- tail {s} ---\n{s}\n", .{ path_name, bytes[start..] });
+    printReport("--- tail {s} ---\n{s}\n", .{ path_name, bytes[start..] });
 }
 
 pub fn nowSeconds() f64 {
@@ -377,7 +378,7 @@ pub const ManagedProcess = struct {
         const begin = nowSeconds();
         defer {
             const seconds = nowSeconds() - begin;
-            if (seconds > 3) std.debug.print("{s} took {d:.1} s to stop\n  log: {s}\n", .{ self.name, seconds, self.stderr_log });
+            if (seconds > 3) printReport("{s} took {d:.1} s to stop\n  log: {s}\n", .{ self.name, seconds, self.stderr_log });
         }
         if (self.hasExited() and !self.asked_to_end) {
             self.reportFault(faults, "ended by itself", .{});
@@ -404,7 +405,7 @@ pub const ManagedProcess = struct {
 
     fn reportFault(self: *ManagedProcess, faults: *usize, comptime format: []const u8, args: anytype) void {
         faults.* += 1;
-        std.debug.print("FAULT: {s} " ++ format ++ "\n  log: {s}\n", .{self.name} ++ args ++ .{self.stderr_log});
+        printReport("FAULT: {s} " ++ format ++ "\n  log: {s}\n", .{self.name} ++ args ++ .{self.stderr_log});
     }
 
     fn reportLogFaults(self: *ManagedProcess, faults: *usize) void {
@@ -442,7 +443,7 @@ const LogFaults = struct {
 /// Finds panics, crashes and the reports of the debug allocator in a log.
 fn findLogFaults(log: []const u8) LogFaults {
     // The allocator reports leaks, double frees and invalid frees as errors.
-    const marks = [_][]const u8{ "error(DebugAllocator)", "panic: ", "Segmentation fault", "General protection", "Bus error", "Illegal instruction" };
+    const marks = [_][]const u8{ "error(DebugAllocator)", "level=error scope=DebugAllocator ", "\"level\":\"error\",\"scope\":\"DebugAllocator\"", "panic: ", "Segmentation fault", "General protection", "Bus error", "Illegal instruction" };
     var result: LogFaults = .{};
     var lines = std.mem.splitScalar(u8, log, '\n');
     while (lines.next()) |line| {
@@ -504,30 +505,30 @@ fn drainToFile(input_file: fs.File, output_path: []const u8, open_outputs: *std.
 }
 
 fn printCommand(argv: []const []const u8) void {
-    std.debug.print("$", .{});
+    printReport("$", .{});
     for (argv) |arg| {
-        std.debug.print(" {s}", .{arg});
+        printReport(" {s}", .{arg});
     }
-    std.debug.print("\n", .{});
+    printReport("\n", .{});
 }
 
 fn checkTerm(argv: []const []const u8, term: std.process.Child.Term, stderr: []const u8) !void {
     switch (term) {
         .exited => |code| {
             if (code == 0) return;
-            std.debug.print("command exited with code {d}: {s}\n{s}\n", .{ code, argv[0], stderr });
+            printReport("command exited with code {d}: {s}\n{s}\n", .{ code, argv[0], stderr });
             return error.CommandFailed;
         },
         .signal => |signal| {
-            std.debug.print("command killed by signal {d}: {s}\n{s}\n", .{ signal, argv[0], stderr });
+            printReport("command killed by signal {d}: {s}\n{s}\n", .{ signal, argv[0], stderr });
             return error.CommandFailed;
         },
         .stopped => |signal| {
-            std.debug.print("command stopped by signal {d}: {s}\n{s}\n", .{ signal, argv[0], stderr });
+            printReport("command stopped by signal {d}: {s}\n{s}\n", .{ signal, argv[0], stderr });
             return error.CommandFailed;
         },
         .unknown => |status| {
-            std.debug.print("command ended with unknown status {d}: {s}\n{s}\n", .{ status, argv[0], stderr });
+            printReport("command ended with unknown status {d}: {s}\n{s}\n", .{ status, argv[0], stderr });
             return error.CommandFailed;
         },
     }

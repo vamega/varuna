@@ -19,7 +19,7 @@ const protocol = @import("protocol.zig");
 const Waiter = @import("data_files.zig").Waiter;
 const hasher_mod = @import("hasher.zig");
 
-const log = @import("../logging.zig").scoped(.hash_messages);
+const log = @import("logging").scoped(.hash_messages);
 
 const Request = hash_exchange.Request;
 

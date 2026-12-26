@@ -9,6 +9,7 @@
 //! pointers, whatever the system's address randomisation does.
 
 const std = @import("std");
+const printReport = @import("logging").report;
 const World = @import("world.zig");
 const linux = std.os.linux;
 
@@ -127,7 +128,7 @@ pub const Memory = struct {
     pub fn reportLeaks(self: *Memory) usize {
         for (self.live.keys(), self.live.values(), 0..) |_, block, i| {
             if (i >= 3) break;
-            std.debug.print("leaked {d} bytes, allocated at 0x{x}\n", .{ block.len, block.return_address });
+            printReport("leaked {d} bytes, allocated at 0x{x}\n", .{ block.len, block.return_address });
             var addresses = [_]usize{block.return_address};
             const trace: std.debug.StackTrace = .{ .return_addresses = &addresses, .skipped = .none };
             std.debug.dumpStackTrace(&trace);

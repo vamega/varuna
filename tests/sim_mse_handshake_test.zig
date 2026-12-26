@@ -39,6 +39,7 @@
 //!     audited in this round close the equivalent gap on RealIO.
 
 const std = @import("std");
+const log = @import("logging").scoped(.mse_test);
 const net = @import("net_compat");
 const testing = std.testing;
 const posix = @import("posix_compat");
@@ -208,7 +209,7 @@ const PeerMseDriver = struct {
             .responder => self.responder.?.feedRecv(n),
         };
         self.applyAction(action) catch |err| {
-            std.log.err("PeerMseDriver applyAction error: {s}", .{@errorName(err)});
+            log.err("PeerMseDriver applyAction failed", .{ .reason = err });
             self.outcome = .failed;
             self.failure = .internal;
         };
@@ -240,7 +241,7 @@ const PeerMseDriver = struct {
             .responder => self.responder.?.feedSend(),
         };
         self.applyAction(action) catch |err| {
-            std.log.err("PeerMseDriver applyAction error: {s}", .{@errorName(err)});
+            log.err("PeerMseDriver applyAction failed", .{ .reason = err });
             self.outcome = .failed;
             self.failure = .internal;
         };
@@ -422,14 +423,10 @@ test "MSE simultaneous inbound+outbound handshake completes (single seed sanity)
     const result = try runSimultaneous(0xdead_beef);
 
     if (result.out_outcome == .failed) {
-        std.log.err("outbound peer-side failed: {?s}", .{
-            if (result.out_failure) |f| @tagName(f) else null,
-        });
+        log.err("outbound peer-side failed", .{ .reason = result.out_failure });
     }
     if (result.in_outcome == .failed) {
-        std.log.err("inbound peer-side failed: {?s}", .{
-            if (result.in_failure) |f| @tagName(f) else null,
-        });
+        log.err("inbound peer-side failed", .{ .reason = result.in_failure });
     }
 
     try testing.expectEqual(PeerMseDriver.Outcome.complete, result.out_outcome);
@@ -670,10 +667,7 @@ test "MSE handshake under recv-error injection (8 seeds × 0.05 fault prob)" {
             .connection_closed => resets_seen += 1,
             .vc_not_found, .req1_not_found => {
                 state_corruption_seen += 1;
-                std.log.warn(
-                    "seed=0x{x}: out_failure={s} — possible state corruption",
-                    .{ seed, @tagName(f) },
-                );
+                log.warn("possible outbound state corruption", .{ .seed = seed, .reason = f });
             },
             else => resets_seen += 1, // other MSE errors are valid under reset
         };
@@ -681,19 +675,13 @@ test "MSE handshake under recv-error injection (8 seeds × 0.05 fault prob)" {
             .connection_closed => resets_seen += 1,
             .vc_not_found, .req1_not_found => {
                 state_corruption_seen += 1;
-                std.log.warn(
-                    "seed=0x{x}: in_failure={s} — possible state corruption",
-                    .{ seed, @tagName(f) },
-                );
+                log.warn("possible inbound state corruption", .{ .seed = seed, .reason = f });
             },
             else => resets_seen += 1,
         };
     }
 
-    std.log.warn(
-        "MSE recv-fault summary: {d}/{d} clean, {d} resets observed, {d} state-corruption candidates",
-        .{ clean_runs, seeds.len, resets_seen, state_corruption_seen },
-    );
+    log.warn("MSE receive fault summary", .{ .clean = clean_runs, .seeds = seeds.len, .resets = resets_seen, .suspect = state_corruption_seen });
 
     // The race fix is asserted by: zero state-corruption candidates.
     // (Resets are expected; what we don't tolerate is the historical
@@ -742,25 +730,19 @@ test "MSE simultaneous inbound+outbound handshake — 32 seed sweep" {
                 if (f == .vc_not_found) vc_not_found_count += 1;
                 if (f == .req1_not_found) req1_not_found_count += 1;
             }
-            std.log.warn(
-                "seed=0x{x} out_outcome={s} out_failure={?s} in_outcome={s} in_failure={?s} el_out_completed={} el_in_completed={}",
-                .{
-                    seed,
-                    @tagName(result.out_outcome),
-                    if (result.out_failure) |f| @tagName(f) else null,
-                    @tagName(result.in_outcome),
-                    if (result.in_failure) |f| @tagName(f) else null,
-                    result.el_outbound_completed,
-                    result.el_inbound_completed,
-                },
-            );
+            log.warn("simultaneous MSE handshake failed", .{
+                .seed = seed,
+                .out_outcome = result.out_outcome,
+                .out_failure = result.out_failure,
+                .in_outcome = result.in_outcome,
+                .in_failure = result.in_failure,
+                .out_completed = result.el_outbound_completed,
+                .in_completed = result.el_inbound_completed,
+            });
         }
     }
 
-    std.log.warn(
-        "MSE simultaneous handshake summary: {d}/{d} seeds OK, {d} vc_not_found, {d} req1_not_found",
-        .{ seeds.len - failures, seeds.len, vc_not_found_count, req1_not_found_count },
-    );
+    log.warn("MSE simultaneous handshake summary", .{ .passed = seeds.len - failures, .seeds = seeds.len, .vc_not_found = vc_not_found_count, .req1_not_found = req1_not_found_count });
 
     try testing.expectEqual(@as(u32, 0), failures);
 }

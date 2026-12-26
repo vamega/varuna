@@ -7,7 +7,7 @@ const protocol = @import("protocol.zig");
 const pw = @import("../net/peer_wire.zig");
 const Bitfield = @import("../bitfield.zig").Bitfield;
 
-const log = @import("../logging.zig").scoped(.have);
+const log = @import("logging").scoped(.have);
 
 /// Pieces that one peer is told about in one pass.
 const max_per_pass = 1024;

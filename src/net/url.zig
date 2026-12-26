@@ -1,6 +1,7 @@
 //! The only URL parser for trackers, web seeds and downloads.
 
 const std = @import("std");
+const printReport = @import("logging").report;
 const net = @import("net_compat");
 const Writer = std.Io.Writer;
 
@@ -161,7 +162,7 @@ test "Url.parse splits valid URLs" {
         .{ "http://h/caf\xe9", .http, "h", 80, "/caf\xe9", "h" },
     };
     for (cases) |case| {
-        errdefer std.debug.print("url: {s}\n", .{case[0]});
+        errdefer printReport("url: {s}\n", .{case[0]});
         const url = try Url.parse(case[0]);
         try testing.expectEqual(case[1], url.scheme);
         try testing.expectEqualStrings(case[2], url.host);
@@ -185,7 +186,7 @@ test "Url.parse rejects bad URLs" {
         "http://t/a\x00", "http://t\r\nX: y/a",  "http://u\r\n@t/",   "http://t/#\nX: y", "://t/",
         &long_host,       "magnet:?xt=urn:btih",
     }) |bad| {
-        errdefer std.debug.print("url: {s}\n", .{bad});
+        errdefer printReport("url: {s}\n", .{bad});
         try testing.expectError(error.InvalidUrl, Url.parse(bad));
     }
 }

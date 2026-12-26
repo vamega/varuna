@@ -4,6 +4,7 @@
 //!
 //! Arguments: varuna-tui varuna varuna-tools [directory for pictures]
 const std = @import("std");
+const printReport = @import("logging").report;
 const tui = @import("tui");
 const Shell = @import("shell");
 const pty = @import("pty.zig");
@@ -31,13 +32,13 @@ pub fn main(init: std.process.Init) !void {
         .dir = try shell.createTempDir("varuna-tui-test"),
     };
     t.run() catch |err| {
-        std.debug.print("FAILED while: {s}\nfiles are in {s}\n", .{ t.doing, t.dir });
+        printReport("FAILED while: {s}\nfiles are in {s}\n", .{ t.doing, t.dir });
         if (t.p) |p| p.deinit();
         for (&t.processes) |*slot| if (slot.*) |*x| x.stop();
         return err;
     };
     shell.removeTree(t.dir);
-    std.debug.print("test-tui-pty: all {d} steps passed\n", .{t.steps});
+    printReport("test-tui-pty: all {d} steps passed\n", .{t.steps});
 }
 
 const Daemon = struct { dir: []const u8, data: []const u8, api: u16, peer: u16 };
@@ -59,7 +60,7 @@ const Test = struct {
     fn step(self: *Test, what: []const u8) void {
         self.doing = what;
         self.steps += 1;
-        std.debug.print("[tui] {s}\n", .{what});
+        printReport("[tui] {s}\n", .{what});
     }
 
     fn run(self: *Test) !void {
@@ -453,7 +454,7 @@ const Test = struct {
         const expected: ?linux.SIG = if (signal == .SEGV) .ABRT else signal;
         const right = if (expected) |s| linux.W.IFSIGNALED(status) and linux.W.TERMSIG(status) == s else linux.W.IFEXITED(status) and linux.W.EXITSTATUS(status) == 0;
         if (!right) {
-            std.debug.print("wait status is 0x{x}\n", .{status});
+            printReport("wait status is 0x{x}\n", .{status});
             return error.UnexpectedEnd;
         }
         if (!try p.isRestored()) return error.TerminalNotRestored;

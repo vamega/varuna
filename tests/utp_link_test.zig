@@ -4,6 +4,7 @@
 //! longer than `max_silence` until the next one does.
 
 const std = @import("std");
+const printReport = @import("logging").report;
 const varuna = @import("varuna");
 const net = @import("net_compat");
 const utp = varuna.net.utp;
@@ -297,7 +298,7 @@ fn transfer(scenario: Scenario) !struct { time: u64, packets: usize } {
     var world = try World.create(scenario);
     defer world.destroy();
     world.run() catch |err| {
-        std.debug.print("{t} after {d} ms: {any}\n", .{ err, (world.now - scenario.start) / ms, scenario });
+        printReport("{t} after {d} ms: {any}\n", .{ err, (world.now - scenario.start) / ms, scenario });
         return err;
     };
     return .{ .time = world.now - scenario.start, .packets = world.packets_sent };
@@ -357,7 +358,7 @@ test "every byte arrives over a bad link, and never late" {
         };
     }
     if (failed > 0) {
-        std.debug.print("{d} of {d} seeds failed\n", .{ failed, seeds });
+        printReport("{d} of {d} seeds failed\n", .{ failed, seeds });
         return error.SeedsFailed;
     }
 }
@@ -368,7 +369,7 @@ test "a loss costs a round trip, not a timeout" {
     const sends = [_]Send{.{ .at = 0, .from = 0, .len = len }};
     const clean = try transfer(.{ .sends = &sends });
     const lossy = try transfer(.{ .sends = &sends, .link = .{ .loss = 0.01 }, .data_resends = 255 });
-    errdefer std.debug.print("{d} ms and {d} packets, with losses {d} ms and {d}\n", .{ clean.time / ms, clean.packets, lossy.time / ms, lossy.packets });
+    errdefer printReport("{d} ms and {d} packets, with losses {d} ms and {d}\n", .{ clean.time / ms, clean.packets, lossy.time / ms, lossy.packets });
     try std.testing.expect(clean.time < 1 * s);
     try std.testing.expect(lossy.time < 8 * s);
     try std.testing.expect(lossy.packets < clean.packets * 5 / 4);

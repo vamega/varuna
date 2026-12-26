@@ -2,6 +2,7 @@
 //! kernel still uses. `rpc_server_stress_test.zig` uses real sockets.
 
 const std = @import("std");
+const printReport = @import("logging").report;
 const testing = std.testing;
 const net = @import("net_compat");
 const posix = @import("posix_compat");
@@ -123,7 +124,7 @@ test "nothing uses the server after deinit" {
     for (std.enums.values(Stage)) |stage| {
         for (0..32) |seed| {
             endServer(stage, seed) catch |err| {
-                std.debug.print("stage {t}, seed {d}\n", .{ stage, seed });
+                printReport("stage {t}, seed {d}\n", .{ stage, seed });
                 return err;
             };
         }

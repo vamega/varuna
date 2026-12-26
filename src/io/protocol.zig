@@ -1,6 +1,6 @@
 const std = @import("std");
 const posix = @import("posix_compat");
-const log = @import("../logging.zig").scoped(.protocol);
+const log = @import("logging").scoped(.protocol);
 const pw = @import("../net/peer_wire.zig");
 const ext = @import("../net/extensions.zig");
 const pex_mod = @import("../net/pex.zig");

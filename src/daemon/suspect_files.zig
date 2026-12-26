@@ -22,7 +22,7 @@ const fs = @import("fs_compat");
 const posix = @import("posix_compat");
 const torrent_store = @import("../storage/torrent_store.zig");
 const TorrentStoreWriter = @import("../storage/torrent_store_writer.zig").TorrentStoreWriter;
-const log = @import("../logging.zig").scoped(.suspect_files);
+const log = @import("logging").scoped(.suspect_files);
 
 pub const SuspectFiles = struct {
     allocator: std.mem.Allocator,

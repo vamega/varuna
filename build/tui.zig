@@ -114,6 +114,7 @@ pub fn add(b: *std.Build, options: Options) void {
         }
     };
     const harness_imports = [_]std.Build.Module.Import{
+        .{ .name = "logging", .module = tui.import_table.get("logging").? },
         .{ .name = "tui", .module = tui },
         .{ .name = "vaxis", .module = vaxis },
         .{ .name = "ghostty-vt", .module = vt },

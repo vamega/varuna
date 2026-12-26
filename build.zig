@@ -133,7 +133,14 @@ pub fn build(b: *std.Build) void {
     // layout is written down in Zig.
     const system_c_mod = translateHeader(b, "system", target, optimize).createModule();
 
+    // Also used by the command-line harnesses, which do not link the daemon.
+    const logging_mod = b.createModule(.{
+        .root_source_file = b.path("src/logging.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
     const compat_import = [_]std.Build.Module.Import{
+        .{ .name = "logging", .module = logging_mod },
         .{ .name = "system_c", .module = system_c_mod },
         .{ .name = "net_compat", .module = net_compat_mod },
         .{ .name = "sync_compat", .module = sync_compat_mod },
@@ -149,6 +156,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .link_libcpp = tls_backend == .system_boringssl,
         .imports = &.{
+            .{ .name = "logging", .module = logging_mod },
             .{ .name = "toml", .module = toml_mod },
             .{ .name = "system_c", .module = system_c_mod },
             .{ .name = "net_compat", .module = net_compat_mod },
@@ -203,6 +211,7 @@ pub fn build(b: *std.Build) void {
     }
 
     const varuna_import = [_]std.Build.Module.Import{
+        .{ .name = "logging", .module = logging_mod },
         .{ .name = "varuna", .module = varuna_mod },
         .{ .name = "net_compat", .module = net_compat_mod },
         .{ .name = "sync_compat", .module = sync_compat_mod },

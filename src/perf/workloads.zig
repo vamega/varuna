@@ -1,4 +1,5 @@
 const std = @import("std");
+const printReport = @import("logging").report;
 const posix = @import("posix_compat");
 const fs = @import("fs_compat");
 const net = @import("net_compat");
@@ -1991,19 +1992,19 @@ fn runRestoreTorrents(alloc_counter: *CountingAllocator, config: Config) !Result
 
     var timer = try BenchTimer.start();
     try fillTorrentStore(db_path, config.torrents, @intCast(config.scale));
-    std.debug.print("save: {d} ms\n", .{timer.read() / 1_000_000});
+    printReport("save: {d} ms\n", .{timer.read() / 1_000_000});
 
     if (@import("builtin").os.tag == .linux) {
         const file = try fs.cwd().openFile(db_path, .{});
         defer file.close();
         _ = linux.fadvise(file.handle, 0, 0, linux.POSIX_FADV.DONTNEED);
         const stat = try file.stat();
-        std.debug.print("database: {d} MiB\n", .{stat.size >> 20});
+        printReport("database: {d} MiB\n", .{stat.size >> 20});
     }
     timer = try BenchTimer.start();
     const checksum = try restoreTorrents(db_path, config.torrents, @intCast(config.scale));
     const result = makeResult("restore_torrents", config.torrents, &timer, checksum, alloc_counter);
-    std.debug.print("again, from the page cache:\n", .{});
+    printReport("again, from the page cache:\n", .{});
     _ = try restoreTorrents(db_path, config.torrents, @intCast(config.scale));
     return result;
 }
@@ -2080,7 +2081,7 @@ fn restoreTorrents(db_path: [*:0]const u8, torrent_count: usize, piece_count: u3
         var finished = try Bitfield.init(arena, piece_count);
         if (try db.loadCompletePieces(info_hash, &finished) != piece_count) return error.PiecesLost;
     }
-    std.debug.print("  list, load and parse: {d} ms, of which parse {d} ms; finished pieces: {d} ms\n", .{
+    printReport("  list, load and parse: {d} ms, of which parse {d} ms; finished pieces: {d} ms\n", .{
         restore_ns / 1_000_000, parse_ns / 1_000_000, timer.read() / 1_000_000,
     });
     return checksum;

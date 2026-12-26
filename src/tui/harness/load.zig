@@ -6,6 +6,7 @@
 //!
 //! Arguments: varuna-tui [torrents] [deltas of each kind]
 const std = @import("std");
+const printReport = @import("logging").report;
 const net = @import("net_compat");
 const posix = @import("posix_compat");
 const varuna = @import("varuna");
@@ -33,7 +34,7 @@ pub fn main(init: std.process.Init) !void {
     var text: [40]u8 = undefined;
     try p.waitFor(try std.fmt.bufPrint(&text, "Torrents · {d}", .{count}), true, patience_ms);
     const shown = server.now();
-    std.debug.print("torrents: {d}\nfirst list: {d:.1} MiB, on the screen {d} ms after the start and {d} ms after the request\n", .{
+    printReport("torrents: {d}\nfirst list: {d:.1} MiB, on the screen {d} ms after the start and {d} ms after the request\n", .{
         count, mib(server.answer.bytes), shown - begin, shown - server.answer.asked,
     });
     try memory(p, "after the first list");
@@ -56,7 +57,7 @@ pub fn main(init: std.process.Init) !void {
             worst = @max(worst, took);
         }
         const n: i64 = @intCast(deltas);
-        std.debug.print("delta with {d} changed torrents: {d:.2} MiB, on the screen {d} ms after the request, at worst {d} ms; {d} ms of processor time in the client\n", .{
+        printReport("delta with {d} changed torrents: {d:.2} MiB, on the screen {d} ms after the request, at worst {d} ms; {d} ms of processor time in the client\n", .{
             changed, mib(server.answer.bytes), @divTrunc(sum, n), worst, @divTrunc(try cpuMs(p) - cpu, n),
         });
     }
@@ -96,7 +97,7 @@ fn proc(p: *Program, file: []const u8, buf: []u8) ![]const u8 {
 fn memory(p: *Program, when: []const u8) !void {
     var buf: [4096]u8 = undefined;
     const status = try proc(p, "status", &buf);
-    std.debug.print("memory {s}: {d} MiB now, {d} MiB at the peak\n", .{ when, try kib(status, "VmRSS:") / 1024, try kib(status, "VmHWM:") / 1024 });
+    printReport("memory {s}: {d} MiB now, {d} MiB at the peak\n", .{ when, try kib(status, "VmRSS:") / 1024, try kib(status, "VmHWM:") / 1024 });
 }
 
 fn kib(status: []const u8, name: []const u8) !usize {
@@ -149,7 +150,7 @@ const Server = struct {
         while (true) {
             const fd = posix.accept(self.fd, null, null, posix.SOCK.CLOEXEC) catch return;
             defer posix.close(fd);
-            self.serve(fd) catch |err| std.debug.print("load server: {t}\n", .{err});
+            self.serve(fd) catch |err| printReport("load server: {t}\n", .{err});
         }
     }
 

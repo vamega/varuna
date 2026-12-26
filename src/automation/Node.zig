@@ -1,6 +1,7 @@
 //! A varuna daemon with one torrent, in a transfer scenario.
 
 const std = @import("std");
+const printReport = @import("logging").report;
 const Shell = @import("shell.zig");
 const harness = @import("harness.zig");
 const Fixture = @import("fixture.zig");
@@ -137,13 +138,13 @@ pub fn waitForProgress(self: *Node, wanted: f64, timeout_seconds: u64) !void {
     while (Shell.nowSeconds() < deadline) {
         last = try self.progress();
         if (last >= wanted) {
-            std.debug.print("{s} is at {d:.3} after {d:.1} s\n", .{ self.name, last, Shell.nowSeconds() - begin });
+            printReport("{s} is at {d:.3} after {d:.1} s\n", .{ self.name, last, Shell.nowSeconds() - begin });
             return;
         }
         if (self.process.?.hasExited()) return error.DaemonExited;
         thread.sleep(50 * std.time.ns_per_ms);
     }
-    std.debug.print("{s} is at {d:.4} instead of {d:.4} after {d} s\n", .{ self.name, last, wanted, timeout_seconds });
+    printReport("{s} is at {d:.4} instead of {d:.4} after {d} s\n", .{ self.name, last, wanted, timeout_seconds });
     self.process.?.printLogs();
     return error.Timeout;
 }
@@ -183,7 +184,7 @@ pub fn waitForProperty(self: *Node, key: []const u8, minimum: u64, timeout_secon
         if (try self.property(key) >= minimum) return;
         thread.sleep(50 * std.time.ns_per_ms);
     }
-    std.debug.print("{s}: {s} did not reach {d} in {d} s\n", .{ self.name, key, minimum, timeout_seconds });
+    printReport("{s}: {s} did not reach {d} in {d} s\n", .{ self.name, key, minimum, timeout_seconds });
     self.process.?.printLogs();
     return error.Timeout;
 }

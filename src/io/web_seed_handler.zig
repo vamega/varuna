@@ -1,6 +1,6 @@
 const std = @import("std");
 const posix = @import("posix_compat");
-const log = @import("../logging.zig").scoped(.web_seed);
+const log = @import("logging").scoped(.web_seed);
 
 const TorrentContext = @import("types.zig").TorrentContext;
 const TorrentId = @import("types.zig").TorrentId;

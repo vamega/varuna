@@ -13,7 +13,7 @@ const RealIO = backend.RealIO;
 const scratch = @import("scratch.zig");
 const BodyStream = @import("body_stream.zig").BodyStream;
 
-const log = @import("../logging.zig").scoped(.rpc_server);
+const log = @import("logging").scoped(.rpc_server);
 
 const max_api_clients = 64;
 const recv_buf_size = 8192;

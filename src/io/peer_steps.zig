@@ -8,7 +8,7 @@
 //!   stream (`sentAtOnce`).
 
 const std = @import("std");
-const log = @import("../logging.zig").scoped(.peer_steps);
+const log = @import("logging").scoped(.peer_steps);
 const pw = @import("../net/peer_wire.zig");
 const ext = @import("../net/extensions.zig");
 const mse = @import("../crypto/mse.zig");

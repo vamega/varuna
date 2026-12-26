@@ -1,6 +1,6 @@
 const std = @import("std");
 const posix = @import("posix_compat");
-const log = @import("../logging.zig").scoped(.seed_handler);
+const log = @import("logging").scoped(.seed_handler);
 const storage = @import("../storage/root.zig");
 const EventLoop = @import("event_loop.zig").EventLoop;
 const buffer_pools = @import("buffer_pools.zig");

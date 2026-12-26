@@ -2,7 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const fs = @import("fs_compat");
-const log = @import("../logging.zig").scoped(.tls);
+const log = @import("logging").scoped(.tls);
 
 /// TLS client using BoringSSL memory BIOs.
 ///

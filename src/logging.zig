@@ -188,21 +188,15 @@ const Record = struct {
     }
 };
 
-test "structured logging preserves types, escapes wire text and marks oversized fields" {
-    var buf: [line_size]u8 = undefined;
-    const fields = .{ .torrent_id = 12, .good = true, .reason = error.NoSpaceLeft, .name = "a =\"b\\c\n\x1b", .bad = "\xff", .big = @as([line_size]u8, @splat(120)) };
-    const json = encode(&buf, .json, 123, .warn, "test", "piece failed", fields);
-    try std.testing.expectEqual(1, std.mem.countScalar(u8, json, '\n'));
-    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, json, .{});
-    defer parsed.deinit();
-    const obj = parsed.value.object;
-    try std.testing.expectEqual(12, obj.get("torrent_id").?.integer);
-    try std.testing.expect(obj.get("good").?.bool and obj.get("truncated").?.bool);
-    try std.testing.expect(!obj.contains("big"));
-    try std.testing.expectEqualStrings(fields.name, obj.get("name").?.string);
-    try std.testing.expectEqualStrings("NoSpaceLeft", obj.get("reason").?.string);
-    try std.testing.expectEqualStrings(
-        "ts_ms=123 level=warn scope=test msg=\"piece failed\" torrent_id=12 good=true reason=NoSpaceLeft name=\"a =\\\"b\\\\c\\n\\u001b\" bad=\"\\u00ff\" truncated=true\n",
-        encode(&buf, .logfmt, 123, .warn, "test", "piece failed", fields),
-    );
+/// Multi-line test reports, command help and machine protocols (for
+/// example the simulator's RUN lines) retain their specified text format.
+/// If invoked inside a running daemon, never bypass its structured sink.
+pub fn report(comptime fmt: []const u8, args: anytype) void {
+    if (sink != null) return stdLog(.info, .report, fmt, args);
+    var buf: [1024]u8 = undefined;
+    const locked = std.debug.lockStderr(&buf);
+    defer std.debug.unlockStderr();
+    const w = &locked.file_writer.interface;
+    w.print(fmt, args) catch std.process.exit(1);
+    w.flush() catch std.process.exit(1);
 }

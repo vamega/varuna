@@ -1,5 +1,6 @@
 const std = @import("std");
-const logging = @import("logging.zig");
+const printReport = @import("logging").report;
+const logging = @import("logging");
 const toml = @import("toml");
 const preferences = @import("daemon/preferences.zig");
 const mse = @import("crypto/mse.zig");
@@ -936,7 +937,7 @@ test "the WebAPI settings take one string or a list" {
         var loaded = try loadText(try std.fmt.bufPrint(&buf, "[daemon]\n{s}\nmax_ratio = 2\n", .{case.text}));
         defer loaded.deinit();
         const daemon = &loaded.value.daemon;
-        errdefer std.debug.print("{s}\n", .{case.text});
+        errdefer printReport("{s}\n", .{case.text});
         try std.testing.expectEqualDeep(case.api_bind, daemon.api_bind);
         try std.testing.expectEqualDeep(case.api_device, daemon.api_device);
         try std.testing.expectEqualStrings(case.host, daemon.apiHost());

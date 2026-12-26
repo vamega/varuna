@@ -9,7 +9,7 @@ const Source = @import("bound_socket.zig").Source;
 const ifc = @import("io_interface.zig");
 const resolv = @import("dns_resolv_conf.zig");
 const Allocator = std.mem.Allocator;
-const log = @import("../logging.zig").scoped(.dns);
+const log = @import("logging").scoped(.dns);
 
 pub const Snapshot = struct {
     hosts: Hosts = .{},

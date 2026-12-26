@@ -4,6 +4,7 @@
 //! really used them. All peers are on loopback, with DHT, PEX and LSD off.
 
 const std = @import("std");
+const printReport = @import("logging").report;
 const Shell = @import("shell.zig");
 const harness = @import("harness.zig");
 const checks = @import("checks.zig");
@@ -108,7 +109,7 @@ pub fn run(shell: *Shell, args: []const []const u8) !void {
             try runCell(shell, cell);
             break;
         } else {
-            std.debug.print("unknown qBittorrent cell: {s}\n", .{arg});
+            printReport("unknown qBittorrent cell: {s}\n", .{arg});
             return error.InvalidArgument;
         }
     }
@@ -127,7 +128,7 @@ fn runCell(shell: *Shell, cell: Cell) !void {
         return;
     }
     transfer(shell, dir, cell) catch |err| {
-        std.debug.print("cell {s} FAILED: {t}; work dir: {s}\n", .{ cell.name, err, dir });
+        printReport("cell {s} FAILED: {t}; work dir: {s}\n", .{ cell.name, err, dir });
         return err;
     };
     try shell.checkFaults();
@@ -146,11 +147,11 @@ fn printState(shell: *Shell, qbt: *Client, node: *Node, questions: []const []con
         for (questions) |what| {
             const path = shell.fmt("/api/v2/{s}hash={s}", .{ what, side.hash }) catch return;
             const answer = harness.apiGet(shell, side.port, side.sid, path) catch |err| {
-                std.debug.print("{s} {s}: {t}\n", .{ side.name, path, err });
+                printReport("{s} {s}: {t}\n", .{ side.name, path, err });
                 continue;
             };
             defer shell.allocator.free(answer);
-            std.debug.print("{s} {s}: {s}\n", .{ side.name, path, answer });
+            printReport("{s} {s}: {s}\n", .{ side.name, path, answer });
         }
     }
     printUdpSocket(shell, "varuna", node.config.ports.peer);
@@ -167,7 +168,7 @@ fn printUdpSocket(shell: *Shell, name: []const u8, port: u16) void {
         const table = shell.allocator.alloc(u8, 1024 * 1024) catch return;
         defer shell.allocator.free(table);
         const socket = udpSocket(table[0 .. file.readAll(table) catch continue], port) orelse continue;
-        std.debug.print("{s} UDP socket: {d} bytes wait to be read, {d} datagrams dropped\n", .{ name, socket.unread, socket.dropped });
+        printReport("{s} UDP socket: {d} bytes wait to be read, {d} datagrams dropped\n", .{ name, socket.unread, socket.dropped });
     }
 }
 
@@ -275,13 +276,13 @@ fn transfer(shell: *Shell, dir: []const u8, cell: Cell) !void {
         };
         const elapsed = Shell.nowSeconds() - begin;
         if (elapsed >= next_report) {
-            std.debug.print("{d:>3.0} s: {d:.3}\n", .{ elapsed, progress });
+            printReport("{d:>3.0} s: {d:.3}\n", .{ elapsed, progress });
             next_report = @max(elapsed * 1.5, elapsed + 0.5);
         }
         try qbt.observePeers(cell);
         if (progress >= 1) break;
         if (cell.restart and !restarted and progress > 0.3) {
-            std.debug.print("restarting varuna with the leecher at {d:.2}\n", .{progress});
+            printReport("restarting varuna with the leecher at {d:.2}\n", .{progress});
             node.stop();
             // libtorrent refuses a new connection from an address and port that it
             // still has one with (`peer_list::update_peer_port`). It reads at its
@@ -301,7 +302,7 @@ fn transfer(shell: *Shell, dir: []const u8, cell: Cell) !void {
             defer harness.freeSnapshots(shell.allocator, snapshots);
             const state = snapshots[0].state;
             if (ours < 1 and @abs(ours - progress) < 1e-4 and !std.mem.startsWith(u8, state, "checking")) {
-                std.debug.print("both have {d:.4}; repairing the damaged piece\n", .{ours});
+                printReport("both have {d:.4}; repairing the damaged piece\n", .{ours});
                 // It counts a piece with a wrong hash as wasted.
                 const wasted = harness.jsonU64((try qbt.get(try shell.fmt("/api/v2/torrents/properties?hash={s}", .{(try qbt.torrent()).hash}))).object.get("total_wasted"));
                 if (wasted >= Fixture.piece_length) return error.GotDamagedPiece;
@@ -317,12 +318,12 @@ fn transfer(shell: *Shell, dir: []const u8, cell: Cell) !void {
             last_change = now;
             reports = 0;
         } else if (reports < quiet_reports.len and now - last_change > quiet_reports[reports]) {
-            std.debug.print("nothing moved for {d:.1} s, the leecher is at {d:.3}\n", .{ quiet_reports[reports], progress });
+            printReport("nothing moved for {d:.1} s, the leecher is at {d:.3}\n", .{ quiet_reports[reports], progress });
             printState(shell, &qbt, &node, &.{peers_question});
             reports += 1;
         }
         if (now - last_change > longest_stall or now - begin > transfer_timeout_seconds) {
-            std.debug.print("the leecher is at {d:.3} after {d:.0} s\n", .{ progress, now - begin });
+            printReport("the leecher is at {d:.3} after {d:.0} s\n", .{ progress, now - begin });
             node.process.?.printLogs();
             qbt.process.printLogs();
             printState(shell, &qbt, &node, &.{ "torrents/trackers?", peers_question });
@@ -330,13 +331,13 @@ fn transfer(shell: *Shell, dir: []const u8, cell: Cell) !void {
         }
         thread.sleep(20 * std.time.ns_per_ms);
     }
-    std.debug.print("transferred in {d:.1} s\n", .{Shell.nowSeconds() - begin});
+    printReport("transferred in {d:.1} s\n", .{Shell.nowSeconds() - begin});
 
     try qbt.expectHashes(hashes);
     // qBittorrent makes no v1 torrent with padding.
     if (cell.maker == .varuna and cell.version == .hybrid) {
         const other = try torrentHashes(shell, theirs);
-        std.debug.print("hashes of the torrent from varuna {s} {s}, from qBittorrent {s} {s}\n", .{ hashes.v1, hashes.v2, other.v1, other.v2 });
+        printReport("hashes of the torrent from varuna {s} {s}, from qBittorrent {s} {s}\n", .{ hashes.v1, hashes.v2, other.v1, other.v2 });
         if (!std.mem.eql(u8, hashes.v1, other.v1) or !std.mem.eql(u8, hashes.v2, other.v2)) return error.TorrentsDiffer;
     }
     try fixture.expectIn(shell, if (cell.varuna == .seeds) qbt.data_dir else node.data_dir);
@@ -367,7 +368,7 @@ fn expectCounts(qbt: *Client, node: *Node, cell: Cell) !void {
         const good = stands and isAbout(theirs_moved, size) and (isAbout(ours_moved, size) or loses_blocks);
         const is_late = Shell.nowSeconds() > deadline;
         if (good or is_late or (stands and theirs_moved > size)) {
-            std.debug.print("bytes moved: payload {d}, qBittorrent counted {d}, varuna counted {d}\n", .{ size, theirs_moved, ours_moved });
+            printReport("bytes moved: payload {d}, qBittorrent counted {d}, varuna counted {d}\n", .{ size, theirs_moved, ours_moved });
             if (good) return;
             return error.WrongByteCount;
         }
@@ -502,7 +503,7 @@ const Client = struct {
             speed_limit_kib,
         }));
         const bin = try harness.findExecutable(shell, "qbittorrent-nox") orelse {
-            std.debug.print("qbittorrent-nox not found; use nix develop .#performance-tools\n", .{});
+            printReport("qbittorrent-nox not found; use nix develop .#performance-tools\n", .{});
             return error.MissingQbittorrent;
         };
         var process = try shell.spawnLogged(&.{ bin, try shell.fmt("--profile={s}/profile", .{dir}) }, .{
@@ -521,7 +522,7 @@ const Client = struct {
         defer self.shell.allocator.free(body);
         // Kept until the end of the run, like other small strings here.
         return std.json.parseFromSliceLeaky(std.json.Value, self.shell.arena.allocator(), body, .{ .allocate = .alloc_always }) catch |err| {
-            std.debug.print("qBittorrent answered {s} with: {s}\n", .{ path, body });
+            printReport("qBittorrent answered {s} with: {s}\n", .{ path, body });
             return err;
         };
     }
@@ -584,7 +585,7 @@ const Client = struct {
         const v1 = object.get("infohash_v1").?.string;
         const v2 = object.get("infohash_v2").?.string;
         if (std.mem.eql(u8, v1, hashes.v1) and std.mem.eql(u8, v2, hashes.v2)) return;
-        std.debug.print("qBittorrent shows the hashes {s} {s}, expected {s} {s}\n", .{ v1, v2, hashes.v1, hashes.v2 });
+        printReport("qBittorrent shows the hashes {s} {s}, expected {s} {s}\n", .{ v1, v2, hashes.v1, hashes.v2 });
         return error.WrongHashes;
     }
 
@@ -616,7 +617,7 @@ const Client = struct {
             };
             thread.sleep(50 * std.time.ns_per_ms);
         }
-        std.debug.print("qBittorrent has not announced in 30 s: {s}\n", .{last});
+        printReport("qBittorrent has not announced in 30 s: {s}\n", .{last});
         return error.Timeout;
     }
 
@@ -660,10 +661,10 @@ const Client = struct {
             const is_encrypted = std.mem.indexOfScalar(u8, flags, 'E') != null;
             const has_handshake_only = std.mem.indexOfScalar(u8, flags, 'e') != null;
             if (is_utp != (cell.transport == .utp) or is_encrypted != (cell.encryption == .required) or has_handshake_only) {
-                std.debug.print("a peer moved data over {s} with flags {s}\n", .{ connection, flags });
+                printReport("a peer moved data over {s} with flags {s}\n", .{ connection, flags });
                 return error.WrongProtocolUsed;
             }
-            if (!self.saw_expected_peer) std.debug.print("peer: {s}, flags {s}\n", .{ connection, flags });
+            if (!self.saw_expected_peer) printReport("peer: {s}, flags {s}\n", .{ connection, flags });
             self.saw_expected_peer = true;
         }
     }

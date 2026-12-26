@@ -1,7 +1,8 @@
 const std = @import("std");
+const printReport = @import("logging").report;
 const posix = @import("posix_compat");
 const net = @import("net_compat");
-const log = @import("../logging.zig").scoped(.utp_handler);
+const log = @import("logging").scoped(.utp_handler);
 const pw = @import("../net/peer_wire.zig");
 const utp_mod = @import("../net/utp.zig");
 const utp_mgr = @import("../net/utp_manager.zig");
@@ -1079,7 +1080,7 @@ test "a uTP peer that starts with an MSE handshake gets an encrypted answer" {
         .{ .mode = .forced, .encrypted = true, .like_plaintext = true, .answered = true },
         .{ .mode = .forced, .encrypted = false, .answered = false },
     }) |case| {
-        errdefer std.debug.print("case: {any}\n", .{case});
+        errdefer printReport("case: {any}\n", .{case});
         const seeder = try TestSeeder.create();
         defer seeder.destroy();
         seeder.el.encryption_mode = case.mode;

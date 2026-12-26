@@ -1,4 +1,4 @@
-pub const logging = @import("logging.zig");
+pub const logging = @import("logging");
 pub const app = @import("app.zig");
 pub const bitfield = @import("bitfield.zig");
 pub const config = @import("config.zig");

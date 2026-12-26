@@ -2,6 +2,7 @@
 //! checks what is true of every answer: it comes, in time, and it parses.
 
 const std = @import("std");
+const printReport = @import("logging").report;
 const World = @import("world.zig");
 const Daemon = @import("daemon.zig").Daemon;
 const api_port = @import("daemon.zig").api_port;
@@ -87,7 +88,7 @@ pub const Client = struct {
         if (self.number != watch.number or !self.busy) return;
         if (self.daemon.program == null) return;
         const c = self.current();
-        if (self.tcp) |t| std.debug.print("  the client is {s}, has {d} bytes of the answer, and the daemon {s} the connection\n", .{
+        if (self.tcp) |t| printReport("  the client is {s}, has {d} bytes of the answer, and the daemon {s} the connection\n", .{
             @tagName(t.state), self.inbox.items.len, if (t.peer == null) "never took" else "took",
         });
         self.daemon.describeApi();

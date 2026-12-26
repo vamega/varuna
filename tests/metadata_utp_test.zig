@@ -2,6 +2,7 @@
 //! loops too, and the packets between them are carried by hand.
 
 const std = @import("std");
+const printReport = @import("logging").report;
 const varuna = @import("varuna");
 const net = @import("net_compat");
 
@@ -253,7 +254,7 @@ test "a magnet link gets its metadata over uTP when TCP fails" {
         .{ .v2 = true, .encryption = .preferred },
         .{ .transport = .utp_only, .encryption = .preferred, .seed_encryption = .disabled },
     }) |options| {
-        errdefer std.debug.print("with {any}\n", .{options});
+        errdefer printReport("with {any}\n", .{options});
         var w: World = undefined;
         try w.init(options);
         defer w.deinit();
@@ -297,7 +298,7 @@ test "in a full daemon a magnet link has one connection, and gets its metadata" 
         .{ .half_open = 0, .peers = 0, .expected = 1 },
         .{ .half_open = 2, .peers = 0, .expected = 2 },
     }) |case| {
-        errdefer std.debug.print("with {any}\n", .{case});
+        errdefer printReport("with {any}\n", .{case});
         var w: World = undefined;
         // The seed comes last, after peers that take their time.
         try w.init(.{ .seeds = 1, .silent = 3, .transport = .utp_only });
@@ -455,7 +456,7 @@ test "each connection of a magnet link counts as half open until it exists or en
         // Only TCP can be refused by the socket, and only uTP needs UDP.
         if (over_tcp and (how == .reset or how == .no_udp or how == .success)) continue;
         if (!over_tcp and how == .refused) continue;
-        errdefer std.debug.print("{t}, over TCP: {}\n", .{ how, over_tcp });
+        errdefer printReport("{t}, over TCP: {}\n", .{ how, over_tcp });
         var bans: BanList = .init(a);
         defer bans.deinit();
         var w: World = undefined;

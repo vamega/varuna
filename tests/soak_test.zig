@@ -1,4 +1,5 @@
 const std = @import("std");
+const printReport = @import("logging").report;
 const posix = @import("posix_compat");
 const varuna = @import("varuna");
 const Clock = varuna.runtime.Clock;
@@ -94,7 +95,7 @@ fn soakIteration(
     for (0..num_torrents) |i| {
         const completed = trackers[i].completedCount();
         if (completed > pieces_per_torrent) {
-            std.debug.print("SOAK FAIL: torrent {d} iteration {d}: completed {d} > total {d}\n", .{
+            printReport("SOAK FAIL: torrent {d} iteration {d}: completed {d} > total {d}\n", .{
                 i, iteration, completed, pieces_per_torrent,
             });
             return error.PieceTrackerCorruption;
@@ -179,7 +180,7 @@ pub fn main() !void {
     defer {
         const status = gpa.deinit();
         if (status == .leak) {
-            std.debug.print("SOAK FAIL: GeneralPurposeAllocator detected memory leak!\n", .{});
+            printReport("SOAK FAIL: GeneralPurposeAllocator detected memory leak!\n", .{});
             std.process.exit(1);
         }
     }
@@ -192,11 +193,11 @@ pub fn main() !void {
     var snapshots = std.ArrayList(ResourceSnapshot).empty;
     defer snapshots.deinit(allocator);
 
-    std.debug.print("=== Varuna Soak Test ===\n", .{});
-    std.debug.print("Duration: {d}s | Torrents: {d} | Pieces/torrent: {d}\n", .{
+    printReport("=== Varuna Soak Test ===\n", .{});
+    printReport("Duration: {d}s | Torrents: {d} | Pieces/torrent: {d}\n", .{
         soak_duration_secs, num_torrents, pieces_per_torrent,
     });
-    std.debug.print("Initial FDs: {d}\n\n", .{start_fd_count});
+    printReport("Initial FDs: {d}\n\n", .{start_fd_count});
 
     var iteration: usize = 0;
     var max_latency_us: i64 = 0;
@@ -239,10 +240,10 @@ pub fn main() !void {
     const elapsed_ms = Clock.realClock().nowMs() - start_time;
 
     // ── Report ──────────────────────────────────────────────
-    std.debug.print("\n=== Soak Test Results ===\n", .{});
-    std.debug.print("Elapsed: {d}ms | Iterations: {d}\n", .{ elapsed_ms, iteration });
-    std.debug.print("Max tick latency: {d}us\n", .{max_latency_us});
-    std.debug.print("FD count: start={d} end={d} delta={d}\n", .{
+    printReport("\n=== Soak Test Results ===\n", .{});
+    printReport("Elapsed: {d}ms | Iterations: {d}\n", .{ elapsed_ms, iteration });
+    printReport("Max tick latency: {d}us\n", .{max_latency_us});
+    printReport("FD count: start={d} end={d} delta={d}\n", .{
         start_fd_count,
         end_fd_count,
         @as(i64, @intCast(end_fd_count)) - @as(i64, @intCast(start_fd_count)),
@@ -253,14 +254,14 @@ pub fn main() !void {
         const first = snapshots.items[0];
         const last = snapshots.items[snapshots.items.len - 1];
 
-        std.debug.print("\nAllocator bytes: first={d} last={d}\n", .{
+        printReport("\nAllocator bytes: first={d} last={d}\n", .{
             first.allocator_bytes_used,
             last.allocator_bytes_used,
         });
 
         // Check for FD leaks
         if (end_fd_count > start_fd_count + 5) {
-            std.debug.print("WARNING: FD count increased by {d} (possible leak)\n", .{
+            printReport("WARNING: FD count increased by {d} (possible leak)\n", .{
                 end_fd_count - start_fd_count,
             });
         }
@@ -269,20 +270,20 @@ pub fn main() !void {
     // ── Assertions ──────────────────────────────────────────
     // FD leak check: allow a small delta for transient state
     if (end_fd_count > start_fd_count + 10) {
-        std.debug.print("FAIL: FD leak detected ({d} -> {d})\n", .{ start_fd_count, end_fd_count });
+        printReport("FAIL: FD leak detected ({d} -> {d})\n", .{ start_fd_count, end_fd_count });
         std.process.exit(1);
     }
 
     // Tick responsiveness: no single tick should take > 500ms (debug mode is slow)
     if (max_latency_us > 500_000) {
-        std.debug.print("FAIL: tick latency exceeded 500ms (max={d}us)\n", .{max_latency_us});
+        printReport("FAIL: tick latency exceeded 500ms (max={d}us)\n", .{max_latency_us});
         std.process.exit(1);
     }
 
     // ── Phase 4: Socket create/close cycle ────────────────
     // Verify that rapidly creating and closing sockets does not leak fds.
     {
-        std.debug.print("\n--- Socket create/close cycle ---\n", .{});
+        printReport("\n--- Socket create/close cycle ---\n", .{});
         const before_fds = countOpenFds();
         for (0..100) |_| {
             const fd = posix.socket(posix.AF.INET, posix.SOCK.STREAM | posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK, posix.IPPROTO.TCP) catch continue;
@@ -290,16 +291,16 @@ pub fn main() !void {
         }
         const after_fds = countOpenFds();
         if (after_fds > before_fds + 2) {
-            std.debug.print("FAIL: socket cycle leaked {d} fds\n", .{after_fds - before_fds});
+            printReport("FAIL: socket cycle leaked {d} fds\n", .{after_fds - before_fds});
             std.process.exit(1);
         }
-        std.debug.print("  socket cycle: {d} fds before, {d} after (OK)\n", .{ before_fds, after_fds });
+        printReport("  socket cycle: {d} fds before, {d} after (OK)\n", .{ before_fds, after_fds });
     }
 
     // ── Phase 5: PieceTracker add/remove cycle ──────────────
     // Rapidly create and destroy PieceTrackers to catch allocation leaks.
     {
-        std.debug.print("\n--- PieceTracker create/destroy cycle ---\n", .{});
+        printReport("\n--- PieceTracker create/destroy cycle ---\n", .{});
         const before_fds = countOpenFds();
         for (0..50) |_| {
             var initial_bf = try Bitfield.init(allocator, 100);
@@ -309,11 +310,11 @@ pub fn main() !void {
         }
         const after_fds = countOpenFds();
         if (after_fds > before_fds + 2) {
-            std.debug.print("FAIL: tracker cycle leaked {d} fds\n", .{after_fds - before_fds});
+            printReport("FAIL: tracker cycle leaked {d} fds\n", .{after_fds - before_fds});
             std.process.exit(1);
         }
-        std.debug.print("  tracker cycle: {d} create/destroy, no fd leak (OK)\n", .{@as(u32, 50)});
+        printReport("  tracker cycle: {d} create/destroy, no fd leak (OK)\n", .{@as(u32, 50)});
     }
 
-    std.debug.print("\nSOAK TEST PASSED\n", .{});
+    printReport("\nSOAK TEST PASSED\n", .{});
 }

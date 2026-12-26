@@ -3,6 +3,7 @@
 //! back. Every test here catches a seeded bug that the rest of the suite missed.
 
 const std = @import("std");
+const printReport = @import("logging").report;
 const testing = std.testing;
 const net = @import("net_compat");
 const posix = @import("posix_compat");
@@ -1260,7 +1261,7 @@ test "blocks downloaded for a removed torrent are not used for the next one" {
 
 test "a hash result does not count for or against the next peer in the slot" {
     for ([_]bool{ true, false }) |good| {
-        errdefer std.debug.print("good: {}\n", .{good});
+        errdefer printReport("good: {}\n", .{good});
         const s = try Swarm.create(.{ .pieces = 1 });
         defer s.destroy();
         s.el.hasher.?.sim.setFaults(.{ .verify_result_delay_ticks_min = 400, .verify_result_delay_ticks_max = 400 });

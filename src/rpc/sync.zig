@@ -1,4 +1,5 @@
 const std = @import("std");
+const printReport = @import("logging").report;
 const Clock = @import("../runtime/clock.zig").Clock;
 const TorrentStats = @import("../daemon/torrent_session.zig").Stats;
 const SessionManager = @import("../daemon/session_manager.zig").SessionManager;
@@ -1066,7 +1067,7 @@ const FakeClient = struct {
 
 test "clients whose responses overlap miss no change" {
     for (0..200) |seed| {
-        errdefer std.debug.print("seed {d}\n", .{seed});
+        errdefer printReport("seed {d}\n", .{seed});
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena.deinit();
         const a = arena.allocator();

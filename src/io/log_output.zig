@@ -2,7 +2,7 @@
 //! at most one batch to the backend, even if the other destination stalls.
 const std = @import("std");
 const posix = @import("posix_compat");
-const logging = @import("../logging.zig");
+const logging = @import("logging");
 const ifc = @import("io_interface.zig");
 const Output = @This();
 
@@ -289,4 +289,23 @@ test "structured logging falls back to stderr when a file stops accepting writes
         try testing.expectEqual(1, std.mem.count(u8, bytes, "msg=important\n"));
         try testing.expectEqual(1, std.mem.count(u8, bytes, "destination=file reason=NoSpaceLeft"));
     }
+}
+
+test "structured logging preserves types, escapes wire text and marks oversized fields" {
+    var buf: [logging.line_size]u8 = undefined;
+    const fields = .{ .torrent_id = 12, .good = true, .reason = error.NoSpaceLeft, .name = "a =\"b\\c\n\x1b", .bad = "\xff", .big = @as([logging.line_size]u8, @splat(120)) };
+    const json = logging.encode(&buf, .json, 123, .warn, "test", "piece failed", fields);
+    try std.testing.expectEqual(1, std.mem.countScalar(u8, json, '\n'));
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, json, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    try std.testing.expectEqual(12, obj.get("torrent_id").?.integer);
+    try std.testing.expect(obj.get("good").?.bool and obj.get("truncated").?.bool);
+    try std.testing.expect(!obj.contains("big"));
+    try std.testing.expectEqualStrings(fields.name, obj.get("name").?.string);
+    try std.testing.expectEqualStrings("NoSpaceLeft", obj.get("reason").?.string);
+    try std.testing.expectEqualStrings(
+        "ts_ms=123 level=warn scope=test msg=\"piece failed\" torrent_id=12 good=true reason=NoSpaceLeft name=\"a =\\\"b\\\\c\\n\\u001b\" bad=\"\\u00ff\" truncated=true\n",
+        logging.encode(&buf, .logfmt, 123, .warn, "test", "piece failed", fields),
+    );
 }

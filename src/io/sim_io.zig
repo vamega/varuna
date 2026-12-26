@@ -46,6 +46,7 @@
 //! See `docs/io-abstraction-plan.md` for the broader design.
 
 const std = @import("std");
+const printReport = @import("logging").report;
 const builtin = @import("builtin");
 const posix = @import("posix_compat");
 const address_mod = @import("../net/address.zig");
@@ -1051,7 +1052,7 @@ pub const SimIO = struct {
     pub fn checkNothingLent(self: *const SimIO) void {
         if (self.loans.items.len == 0) return;
         for (self.loans.items) |*loan| {
-            std.debug.print("still in flight: {f}\n", .{loan});
+            printReport("still in flight: {f}\n", .{loan});
             loan.printCallback();
         }
         std.debug.panic("IO contract broken: {d} operations are still in flight at the end of the simulation", .{self.loans.items.len});
@@ -1064,7 +1065,7 @@ pub const SimIO = struct {
         self.checkNothingLent();
         if (self.open_fds.count() == 0) return;
         for (self.open_fds.keys(), self.open_fds.values()) |fd, info| {
-            std.debug.print("never closed: fd {d}, made by {t}\n", .{ fd, info.made_by });
+            printReport("never closed: fd {d}, made by {t}\n", .{ fd, info.made_by });
         }
         std.debug.panic("{d} descriptors were never closed", .{self.open_fds.count()});
     }
@@ -1081,7 +1082,7 @@ pub const SimIO = struct {
             }
             try self.advance(std.time.ns_per_s);
         }
-        std.debug.print("callbacks keep submitting new operations\n", .{});
+        printReport("callbacks keep submitting new operations\n", .{});
         self.checkNothingLent();
     }
 
