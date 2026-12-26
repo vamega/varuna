@@ -37,6 +37,8 @@ Update it whenever a milestone lands, the near-term backlog changes, or a new op
 
 ### Structured logging on 2026-12-26
 
+- [Linux journal output](docs/logging.md#systemd-journal) supports native fields or JSON and logfmt in `MESSAGE`. Every mode sets `PRIORITY`. See the [collector settings](docs/logging.md#forwarding-journal-priority-to-loki) and [verification notes](progress-reports/2026-12-26-journal-output.md).
+
 - [Queue priorities](progress-reports/2026-12-26-log-priorities.md) reserve the last 16 slots for warnings and errors, including eight for errors alone. Authenticated clients can poll [delivery statistics](docs/logging.md#monitoring-delivery) at `GET /api/v2/varuna/log/stats`.
 
 - [Daemon logging](docs/logging.md) supports logfmt and JSON, a minimum level, stderr and an append file. Each destination has a bounded queue. Overflows, truncated records and output failures have explicit signals. The authenticated main log reports loss of all outputs. See [tests and follow-up](progress-reports/2026-12-26-structured-logging.md).

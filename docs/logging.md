@@ -11,10 +11,10 @@ console = true
 file = "/var/log/varuna/events.log"
 ```
 
-Both destinations use the same format and threshold. Levels in increasing
+Stderr and the file share a format. All outputs share a level threshold. Levels in increasing
 order are `debug`, `info`, `warn` and `error`. Formats are `logfmt` and `json`.
-Omit `file` for stderr alone. Set `console = false` for file alone. Disabling
-both is a configuration error.
+Omit `file` for stderr alone. Set `console = false` for file alone. At least
+one of stderr, a file or the [systemd journal](#systemd-journal) must be enabled.
 
 Create the parent directory first and give the daemon write access. Paths
 are literal, relative to the working directory unless absolute. The daemon
@@ -59,27 +59,164 @@ then prints them and any overflow count when the screen is restored.
 The terminal buffer leaves 4 KiB for each higher severity. Redirect stderr
 to see diagnostics as they happen.
 
+## Systemd journal
+
+On Linux, set `journal` under `[logging]` to send records directly to
+journald. This example keeps a JSON file alongside native journal entries.
+
+```toml
+[logging]
+level = "info"
+console = false
+journal = "native"
+format = "json"
+file = "/var/log/varuna/events.log"
+```
+
+Omit `file` for the journal alone. Leave `console` on only if you want a
+second copy on stderr. Many systemd units already send stderr to the
+journal, so both can appear in the same journal with different priorities.
+
+| `journal` | What journald receives |
+|---|---|
+| `"off"` (default) | No direct journal traffic. |
+| `"native"` | Human-readable `MESSAGE`, plus individual `VARUNA_*` fields. |
+| `"json"` | One JSON object in `MESSAGE`. |
+| `"logfmt"` | One logfmt line in `MESSAGE`. |
+
+All three enabled modes set `SYSLOG_IDENTIFIER=varuna` and the standard
+[PRIORITY field](https://www.freedesktop.org/software/systemd/man/latest/systemd.journal-fields.html).
+The journal adds fields such as `_SYSTEMD_UNIT` and `_PID`. The mode is
+independent of the console and file `format`.
+
+| Varuna level | Journal priority | Alloy keyword |
+|---|---|---|
+| `debug` | 7 | `debug` |
+| `info` | 6 | `info` |
+| `warn` | 4 | `warning` |
+| `error` | 3 | `error` |
+
+Native mode uses `MESSAGE` for `msg`. Each other key gets the prefix
+`VARUNA_` and an uppercase name. For example, a tracker warning has
+`PRIORITY=4`, `VARUNA_LEVEL=warn`, `VARUNA_SCOPE=tracker`,
+`VARUNA_TS_MS=1798000000000`, `VARUNA_TORRENT_ID=42` and
+`VARUNA_REASON=Timeout`. Journal values are bytes. Choose JSON if downstream
+software needs number and boolean types in the message.
+
+```sh
+# Warnings and errors in any journal mode
+journalctl -u varuna.service -p warning
+
+# Exact field matches in native mode
+journalctl -u varuna.service VARUNA_SCOPE=tracker VARUNA_TORRENT_ID=42
+
+# Parse the message in JSON mode
+journalctl -u varuna.service -o cat | jq 'select(.scope == "tracker")'
+```
+
+Varuna connects to `/run/systemd/journal/socket` during startup. To use a
+different local receiver, set `journal_socket` to its absolute Unix datagram
+socket path. The daemon fails startup if it cannot connect to an explicitly
+configured journal. A runtime write error or timeout disables that
+destination until restart. Other configured outputs continue, and the
+[statistics endpoint](#monitoring-delivery) reports the failure.
+
+The daemon uses the [native protocol](https://systemd.io/JOURNAL_NATIVE_PROTOCOL/)
+on the shared I/O backend. Each write carries one complete entry of at most
+4096 bytes including the envelope. A value containing a newline or NUL
+uses a length prefix in native mode. A successful write means the socket
+accepted the entry. Journald may still [rate limit](https://man7.org/linux/man-pages/man5/journald.conf.5.html)
+or rotate records. Track collector failures separately from Varuna counters.
+
+## Forwarding journal priority to Loki
+
+All three journal inputs read `PRIORITY`. What reaches Loki depends on
+the pipeline. The examples below preserve priority explicitly. Keep
+high-cardinality values such as torrent IDs and peer addresses in the
+message or [structured metadata](https://grafana.com/docs/loki/latest/get-started/labels/structured-metadata/).
+Limit the journal fields you forward when logs contain private data.
+
+### Grafana Alloy
+
+[Alloy's journal source](https://grafana.com/docs/alloy/latest/reference/components/loki/loki.source.journal/)
+forwards `MESSAGE` by default. It removes internal journal labels before
+forwarding. Apply the rules on the source to retain the numeric priority
+and level name. Replace the receiver with your Loki writer.
+
+```hcl
+loki.relabel "priority" {
+    forward_to = []
+    rule {
+        source_labels = ["__journal_priority"]
+        target_label  = "priority"
+    }
+    rule {
+        source_labels = ["__journal_priority_keyword"]
+        target_label  = "level"
+    }
+}
+
+loki.source.journal "varuna" {
+    matches       = "_SYSTEMD_UNIT=varuna.service"
+    relabel_rules = loki.relabel.priority.rules
+    forward_to    = [loki.write.default.receiver]
+}
+```
+
+For native mode, set `format_as_json = true` on the source to include the
+whole journal entry, or selectively relabel fields like
+`__journal_varuna_scope`. For JSON and logfmt modes, leave it false to keep
+the original line ready for LogQL's `| json` or `| logfmt`. The example
+uses `level="warning"` for priority 4. The original line uses `level=warn`.
+
+### Vector
+
+[Vector's journald source](https://vector.dev/docs/reference/configuration/sources/journald/)
+retains `PRIORITY` and the native fields. A text-only output keeps just
+the message unless you map the fields separately. In a
+[Vector Loki sink](https://vector.dev/docs/reference/configuration/sinks/loki/)
+using TOML, add this setting to attach the priority to each line.
+
+```toml
+structured_metadata.priority = "{{ PRIORITY }}"
+```
+
+### Fluent Bit
+
+[Fluent Bit's systemd input](https://docs.fluentbit.io/manual/data-pipeline/inputs/systemd)
+retains `PRIORITY` and the native fields. Add the following to the
+[Loki output](https://docs.fluentbit.io/manual/data-pipeline/outputs/loki)
+in classic configuration. Use `$priority` instead if the input lowercases keys.
+
+```ini
+Structured_Metadata priority=$PRIORITY
+```
+
 ## Overload and failure
 
-- Each destination has room for 128 records and one 32 KiB batch. A record
-  fits in 4096 bytes including its newline. If a field overflows, the
-  encoder omits it and subsequent fields and adds `truncated=true`. An
-  oversized message gets a short replacement.
+- Each destination has room for 128 records and a 32 KiB staging buffer.
+  Each record fits in 4096 bytes including framing. If a field overflows,
+  the encoder omits it and subsequent fields and adds `truncated=true`
+  (`VARUNA_TRUNCATED=true` in native mode). An oversized message gets a
+  short replacement.
 - Each destination admits records according to its current queue depth.
   Debug stops at 96 occupied slots, info at 112 and warnings at 120. Errors
   can use all 128 slots. This leaves room for eight warnings and eight
   errors during an info flood. Accepted records keep their order. Once
   the queue drains below a level's threshold it accepts that level again.
-- A rejected record increments that destination's overflow count. The next
-  batch reports `scope=logging`, `msg="log queue full"`, `destination`,
+- A rejected record increments that destination's overflow count. A
+  diagnostic reports `scope=logging`, `msg="log queue full"`, `destination`,
   `dropped` and `dropped_debug`, `dropped_info`, `dropped_warn`, `dropped_error`.
   These are counts since the previous report. The report has severity
   `error` if any error was lost and `warn` otherwise. It bypasses the level
-  filter and the queue, even if no more records arrive.
-- A short write retries the remaining bytes. A zero write or an error
-  disables that destination. A console write has a one-second deadline on
-  Linux io_uring. The readiness backends use a timed poll in their existing
-  file pool. The remaining destination reports `msg="log write failed"`,
+  filter and the queue, even if no more records arrive. During sustained
+  overload the journal alternates notices with queued records.
+- A short console or file write retries the remaining bytes. A short
+  journal write fails the destination so a suffix can never become a new
+  entry. A zero write or an error disables that destination. Console and
+  journal writes have a one-second deadline on Linux io_uring. The
+  readiness backends use a timed poll in their existing
+  file pool. Each surviving destination reports `msg="log write failed"`,
   including the reason, unwritten bytes and queued record count. If a file
   was the sole destination, the daemon switches to stderr and replays
   from the first unfinished record. A failed file can end with a partial
@@ -88,8 +225,8 @@ to see diagnostics as they happen.
   status history gains a critical entry and the daemon exits nonzero on
   shutdown. No logger can deliver a loss count to an unwritable destination.
   On normal shutdown the daemon drains accepted batches and closes the
-  file. There is no per-record fsync. A crash, forced exit or power loss
-  can lose records, including pending warnings.
+  file and journal socket. There is no per-record fsync. A crash, forced
+  exit or power loss can lose records, including pending warnings.
 
 ## Monitoring delivery
 
@@ -99,7 +236,7 @@ occupancy and loss by level for each configured destination.
 
 ```sh
 curl -fsS -b cookies.txt http://127.0.0.1:8080/api/v2/varuna/log/stats |
-  jq '.queue_capacity as $size | {console, file} | to_entries[] |
+  jq '.queue_capacity as $size | {console, file, journal} | to_entries[] |
       select(.value != null) | {destination: .key, state: .value.state,
         percent_full: (100 * .value.queue_depth / $size),
         losses: .value.dropped_by_level}'
@@ -109,8 +246,8 @@ Counters start at zero each time the daemon starts. Reading them never
 acknowledges an overflow or resets a counter. The snapshot includes
 `queue_capacity`, `admission_limits`, and `offered_by_level`. The latter
 counts each record once after level filtering, before fan-out. Each of
-`console` and `file` is either `null` for an unconfigured output or an object
-with the following fields.
+`console`, `file` and `journal` is either `null` for an unconfigured output
+or an object with the following fields.
 
 | Fields | Meaning |
 |---|---|
@@ -124,7 +261,7 @@ with the following fields.
 
 Compare consecutive counts to detect new losses. A record can reach one
 destination while the other drops it. Adding their losses can count the
-same record twice. A fallback replay counts a completed record once.
+same record more than once. A fallback replay counts a completed record once.
 Producers can log during a poll, so counts can briefly differ across
 destinations. Responses contain no path, message text or raw log fields.
 
@@ -139,10 +276,11 @@ Use a stable message and pass values as named fields. Keep identifiers
 first so they survive an oversized detail field. Avoid expensive argument
 construction since Zig evaluates arguments before the level check.
 [The facade](../src/logging.zig) filters and encodes on the calling thread
-using fixed storage. A `Sink` gets the severity and borrows one complete
-line until its `send` returns. An adapter that retains it must copy the
-bytes. A different encoder can replace `encode` without changing callers.
-The standard logger bridge also handles messages from dependencies.
+using fixed storage. A `Sink` gets the severity and borrows the requested
+line and journal datagram until its `send` returns. An adapter that retains
+either must copy the bytes. A different encoder can replace `encode`
+without changing callers. The standard logger bridge also handles
+messages from dependencies.
 
 ## Design choices
 
@@ -178,11 +316,3 @@ We reviewed three libraries.
 
 Varuna uses a small local implementation so completion lifetime, reporting
 and shutdown stay under the existing event loop's control.
-
-A systemd service with `StandardError=journal` can already forward these
-lines as [journal messages](https://man7.org/linux/man-pages/man7/systemd.journal-fields.7.html).
-A collector can parse `MESSAGE` as JSON or logfmt. Native journal fields
-are deferred. They would need an adapter before line encoding to map
-`msg` to `MESSAGE`, severity to `PRIORITY` and application fields to
-`VARUNA_*`, plus backend-managed transport. A byte sink alone lacks those
-typed fields.

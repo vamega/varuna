@@ -91,6 +91,16 @@ proxy connection. Use SOCKS5 UDP ASSOCIATE for tracker datagrams, uTP and DHT.
 UDP waits for a live relay, and HTTP CONNECT supports only TCP. The WebAPI
 keeps its own binding. See the [proxy configuration and limits](docs/proxy.md).
 
+### 2026-12-26 Send journal entries through the daemon backend
+
+Use the [native journal protocol](docs/logging.md#systemd-journal) directly
+on Linux. A connected Unix datagram socket keeps each entry atomic, avoids
+a libsystemd dependency and allows the backend to bound the wait. Keep the
+journal opt-in. Encode typed fields before line formatting for native mode.
+Offer JSON and logfmt in `MESSAGE` for collectors which forward only that
+field. Set `PRIORITY` in every mode. A write completion reports socket
+acceptance. Journald retention and downstream delivery are independent.
+
 ### 2026-12-26 Reserve log capacity by severity
 
 Keep one FIFO per destination. Use [admission limits](docs/logging.md#overload-and-failure)
@@ -126,13 +136,13 @@ not cap process RSS. See the [implementation measurements](progress-reports/2026
 
 ### 2026-12-26 Use the shared backend for daemon diagnostics
 
-Use [typed log fields and a small sink interface](docs/logging.md). Encode once
+Use [typed log fields and a small sink interface](docs/logging.md). Encode per format
 and copy to preallocated queues. Submit at most one batch per destination
 after transfer work. This keeps writers off the event loop's critical path
 without a second ring or a logging thread. A synchronous wait on the loop
 could prevent its own completion. Bound memory and report every queue
 overflow with a count. The daemon drains on orderly shutdown. Crash durability
-and native journal fields remain outside this contract.
+remains outside this contract.
 
 ### 2026-12-25 Select Linux DNS at startup
 

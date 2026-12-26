@@ -18,9 +18,14 @@
 # Send logfmt to stderr at info and above by default. See docs/logging.md.
 # level = "info"       # debug, info, warn or error
 # format = "logfmt"    # logfmt or json
-# console = true       # set false only with a file
+# console = true       # set false with a file or journal to disable stderr
 # Append to a path in an existing directory. The daemon must be able to open it.
 # file = "/var/log/varuna/events.log"
+# Linux journal output always sets PRIORITY. Native mode sends VARUNA_* fields.
+# json and logfmt put the complete line in MESSAGE, independently of format.
+# Set console = false when systemd already captures stderr to avoid duplicates.
+# journal = "off"      # off, native, json or logfmt
+# journal_socket = "/run/systemd/journal/socket"
 
 [storage]
 # Linux data file cache. 0 means up to 512 handles. At most half of the

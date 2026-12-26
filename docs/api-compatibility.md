@@ -91,7 +91,7 @@ Request the full history after reconnecting. Polling does not create entries.
 This is a bounded history. An old warning can remain after it clears. See
 [active warnings in the native API proposal](native-api.md#show-active-warnings-and-explain-dns-routing).
 [Daemon diagnostics](logging.md) go to stderr by default and optionally to a
-file. The peer log remains empty.
+file and the [systemd journal](logging.md#systemd-journal). The peer log remains empty.
 See [implementation and test notes](../progress-reports/2026-12-25-webapi-status-log.md).
 
 ### Transfer
@@ -204,7 +204,9 @@ for the current daemon. It requires a session (403 without one). Other
 application methods return 405. A missing logging backend returns 503.
 A configured backend with failed destinations still returns 200 so
 operators can inspect the counters. Polling leaves `/api/v2/log/main`
-and pending loss reports unchanged.
+and pending loss reports unchanged. The `console`, `file` and `journal` fields
+are null for unconfigured outputs. A journal write counts as delivered
+when the kernel accepts the datagram.
 
 ### Async file-move
 

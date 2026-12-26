@@ -40,9 +40,9 @@ See [transfer allocator benchmarks](../progress-reports/2026-12-26-transfer-allo
 
 ## Logging costs
 
-`zig build bench -Doptimize=fast` measures `log_logfmt` and `log_json` with
-the same tracker warning and a varying torrent ID. These measure encoding
-alone. For transfer comparisons, keep [the logging settings](../docs/logging.md)
+`zig build bench -Doptimize=fast` measures `log_logfmt`, `log_json` and
+`log_journal_native` with the same tracker warning and a varying torrent
+ID. These measure encoding alone. For transfer comparisons, keep [the logging settings](../docs/logging.md)
 and stderr consumer the same across runs. Each enabled destination reserves
 512 KiB for record data and 32 KiB for staging, plus queue metadata. Look
 for `scope=logging` and `dropped` when measuring a slow consumer. Compare
@@ -54,6 +54,14 @@ On 2026-12-26 one x86_64 run (Intel Core i5-1235U, Zig 0.17.1, 100,000
 records per format) took 457 ns per logfmt record and 849 ns per JSON
 record. Other builds were running. Repeat on an idle machine before using
 these numbers as a performance threshold.
+
+With the [journal encoder](../docs/logging.md#systemd-journal) enabled in
+the benchmark, a separate x86_64 run of `zig build bench -Doptimize=fast
+-Dtls=system_boringssl -j1` measured 157 ns for logfmt, 178 ns for JSON
+and 107 ns for native journal fields (100,000 records each, Zig 0.17.1).
+Other builds were running. The native packet averaged 204 bytes. The
+benchmark excludes the socket write per entry, queue contention, journald
+and collection. Enabling both line and journal outputs runs both encoders.
 
 ## Large collections
 
