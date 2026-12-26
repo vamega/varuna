@@ -201,6 +201,24 @@
         .new = "config.network.dns == .c_ares and config.network.bind_address != null",
     },
     .{
+        .name = "dns-reload-keeps-cache",
+        .file = "src/io/dns_cares_async.zig",
+        .old = "state.generation = files.generation;\n                state.retry_varlink_at = 0;\n                state.cache.clearAll(state.allocator);",
+        .new = "state.generation = files.generation;\n                state.retry_varlink_at = 0;",
+    },
+    .{
+        .name = "dns-reload-keeps-query",
+        .file = "src/io/dns_cares_async.zig",
+        .old = "state.cancelQueries();\n                var job = state.jobs;",
+        .new = "var job = state.jobs;",
+    },
+    .{
+        .name = "dns-reload-keeps-answer",
+        .file = "src/io/dns_cares_async.zig",
+        .old = "item.result = null;",
+        .new = "if (item.result == null or item.result.? != .resolved) item.result = null;",
+    },
+    .{
         .name = "varlink-outage-follows-vpn",
         .file = "src/io/dns_cares_async.zig",
         .old = "fn resetSource(state: *State) void {\n                state.retry_varlink_at = 0;",

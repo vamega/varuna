@@ -169,6 +169,9 @@ dns-misses-virtual-deadline	tests.all	sim_executors_test.test.c-ares SimIO deliv
 dns-missing-timer	src.root	io.dns_cares_async_test.test.c-ares SimIO leaves no pending lookup when the timer cannot be submitted
 dns-ndots-boundary	src.root	io.dns_files.test.c-ares search, domain and ndots are replaced together
 dns-public-fallback	src.root	io.dns_files.test.c-ares missing DNS configuration can only use loopback
+dns-reload-keeps-answer	tests.properties.all	dns.test.DNS reload rejects old replies when systemd-resolved returns
+dns-reload-keeps-cache	tests.properties.all	dns.test.DNS reload rejects old replies when systemd-resolved returns
+dns-reload-keeps-query	tests.properties.all	dns.test.DNS reload rejects old replies when systemd-resolved returns
 dns-retries-after-interface-loss	src.root	io.dns_cares_async_test.test.c-ares stops pending Varlink requests and cannot retry through a missing device
 dns-warning-has-info-level	tests.all	bound_socket_test.test.live network interface changes replace both binds and keep the WebAPI socket
 dns-warning-misses-address	src.root	io.dns.test.system DNS warns only for a torrent interface or source address

@@ -25,8 +25,8 @@ With `dns-forced-varlink-leaks` injected, seed 376 reported `dns-leaked`
 and the Linux capture caught a UDP packet to port 53 on the VPN. Even
 bound DNS violates the forced policy. Automatic mode permits bound
 fallback. These tests cannot observe where a real local proxy forwards
-requests. A future test could deliver old DNS answers while the service
-restarts and the nameserver list changes together.
+requests. A [follow-up property](2026-12-26-dns-stale-answers.md) delivers
+old DNS answers as the service restarts and the nameserver list changes.
 
 Key code is in `src/sim/daemon/world.zig:1259`,
 `src/sim/daemon/scenario.zig:1266`, `tests/properties/dns.zig:55` and
