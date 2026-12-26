@@ -281,40 +281,50 @@ pub fn UdpTrackerExecutorOf(comptime IO: type) type {
         /// until the operations that were still in flight have completed;
         /// the last one frees the memory.
         pub fn destroy(self: *Self) void {
-            self.running.store(false, .release);
+            self.finish(false);
+        }
 
+        /// Stop both tracker executors before waiting on their shared IO.
+        /// Their callbacks can run while the other executor drains.
+        pub fn stopRequests(self: *Self) void {
+            if (!self.running.swap(false, .acq_rel)) return;
             for (self.slots) |*slot| {
                 if (slot.state == .free) continue;
                 slot.state = .closing;
                 self.closeSlot(slot);
             }
+        }
+
+        /// On daemon shutdown the loop may never tick again. Even when DNS
+        /// has drained, a canceled socket operation can still own a slot.
+        pub fn destroyAndDrain(self: *Self) void {
+            self.finish(true);
+        }
+
+        fn finish(self: *Self, comptime wait: bool) void {
+            self.stopRequests();
+            const drain = if (wait and dns_mod.uses_cares) self.dns_resolver.holdForDrain() else {};
             // Threadpool DNS joins its workers before we close the eventfd.
             self.dns_resolver.deinit(self.allocator);
-            // Closing it also ends the poll on it.
             if (self.dns_event_fd >= 0) self.io.closeSocket(self.dns_event_fd);
-
-            // Not earlier: the callbacks may run inside the calls above.
+            if (wait) {
+                if (dns_mod.uses_cares) drain.wait();
+                while (self.hasPending()) self.io.tick(1) catch break;
+            }
+            // Until now callbacks could release slots, but never the executor.
             self.destroying = true;
             self.freeIfUnused();
         }
 
-        /// Daemon shutdown runs before the IO backend is destroyed.
-        pub fn destroyAndDrainDns(self: *Self) void {
-            if (comptime dns_mod.uses_cares) {
-                const drain = self.dns_resolver.holdForDrain();
-                self.destroy();
-                drain.wait();
-            } else {
-                self.destroy();
-            }
+        fn hasPending(self: *const Self) bool {
+            if (self.dns_poll_in_flight) return true;
+            for (self.slots) |*slot| if (slot.state != .free) return true;
+            return false;
         }
 
         /// After this call `self` may be gone.
         fn freeIfUnused(self: *Self) void {
-            if (!self.destroying or self.dns_poll_in_flight) return;
-            for (self.slots) |*slot| {
-                if (slot.state != .free) return;
-            }
+            if (!self.destroying or self.hasPending()) return;
             self.allocator.free(self.slots);
             self.pending_jobs.deinit(self.allocator);
             self.queue.deinit(self.allocator);

@@ -1077,6 +1077,28 @@ fn submitTo(executor: anytype, counter: *Counter, host: []const u8, port: u16) !
     }
 }
 
+test "tracker shutdown drains a stalled connect after DNS without another event loop tick" {
+    const a = testing.allocator;
+    inline for (.{ HttpExecutor, UdpExecutor }) |Executor| {
+        var io = try SimIO.init(a, .{ .faults = .{ .connect_stall_probability = 1 } });
+        defer io.deinit();
+        var random = Random.simRandom(5);
+        const executor = if (Executor == HttpExecutor) try Executor.create(a, &io, .{}) else try Executor.create(a, &io, &random, .{});
+        var result: Counter = .{};
+        try submitTo(executor, &result, "192.0.2.41", 80);
+        executor.tick();
+        try io.tick(0);
+        try testing.expect(io.pending_len != 0);
+        executor.destroyAndDrain();
+        // The event loop can stop as soon as the executor returns.
+        const remaining = io.pending_len;
+        if (remaining != 0) try io.tick(1);
+        try testing.expectEqual(0, remaining);
+        try testing.expectEqual(0, result.answered + result.failed);
+        io.checkAllReturned();
+    }
+}
+
 test "c-ares SimIO resolves tracker names for both executors and drops pending callbacks on destruction" {
     if (!dns.uses_cares) return error.SkipZigTest;
     const a = testing.allocator;
@@ -1110,7 +1132,7 @@ test "c-ares SimIO resolves tracker names for both executors and drops pending c
         }
         try testing.expect(servers.dns_count > before);
         try testing.expectEqual(0, pending.answered + pending.failed);
-        executor.destroyAndDrainDns();
+        executor.destroyAndDrain();
         servers.stop();
         for (0..10) |_| try io.advance(std.time.ns_per_s);
         try testing.expectEqual(0, pending.answered + pending.failed);

@@ -740,16 +740,17 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 sb.deinit();
                 self.allocator.destroy(sb);
             }
-            // The event loop outlives them, and ticks the operations of theirs
-            // that the backend still holds.
+            // Ticking the shared backend for HTTP can run UDP callbacks.
+            // End both sets of requests before waiting on either one.
+            if (self.udp_tracker_executor) |executor| executor.stopRequests();
             if (self.tracker_executor) |executor| {
                 if (self.shared_event_loop) |el| el.http_executor = null;
-                executor.destroyAndDrainDns();
+                executor.destroyAndDrain();
                 self.tracker_executor = null;
             }
             if (self.udp_tracker_executor) |executor| {
                 if (self.shared_event_loop) |el| el.udp_tracker_executor = null;
-                executor.destroyAndDrainDns();
+                executor.destroyAndDrain();
                 self.udp_tracker_executor = null;
             }
             self.destroyRemoteTorrentFetchesForDeinit();

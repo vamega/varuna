@@ -224,13 +224,7 @@ pub const Daemon = struct {
         p.server.deinit();
         p.handler.peer_sync_state.deinit();
         p.handler.sync_state.deinit();
-        const http = if (p.sessions.tracker_executor) |x| @intFromPtr(x) else 0;
-        const udp = if (p.sessions.udp_tracker_executor) |x| @intFromPtr(x) else 0;
         p.sessions.deinit();
-        // An executor frees itself when its last operation ends. After the last
-        // turn of the loop nothing ends any more, and the end of the process
-        // gives the memory back.
-        const waiting = self.memory.live.contains(http) or self.memory.live.contains(udp);
         const a = self.memory.allocator();
         if (p.dht_engine) |engine| {
             engine.deinit();
@@ -241,14 +235,9 @@ pub const Daemon = struct {
         self.program = null;
         self.running = false;
         const open = self.host.openFdCount();
-        // Its socket closes with the process.
-        if (waiting) w.closeAll(self.host) else if (open != 0) w.fail("descriptors-leaked", "{s} exited with {d} open descriptors", .{ self.host.name, open });
+        if (open != 0) w.fail("descriptors-leaked", "{s} exited with {d} open descriptors", .{ self.host.name, open });
         const blocks = self.memory.live.count();
-        if (waiting) {
-            self.memory.abandon();
-        } else if (blocks == 0) {
-            w.count(.clean_exits);
-        } else {
+        if (blocks != 0) {
             _ = self.memory.reportLeaks();
             w.fail("memory-leaked", "{s} exited with {d} blocks ({d} bytes) allocated", .{ self.host.name, blocks, self.memory.live_bytes });
         }
