@@ -136,6 +136,8 @@ pub fn tryAssignWebSeedPieces(el: anytype) void {
         // Try to fill free web seed slots
         for (&el.web_seed_slots) |*slot| {
             if (slot.state != .free) continue;
+            const jobs = el.verificationRoom();
+            if (jobs == 0) return;
             const room = el.download_budget.webRoom();
             const max_bytes = @min(room, el.web_seed_max_request_bytes, max_run_bytes, el.allowance(torrent_id, .download));
             if (max_bytes == 0) break;
@@ -168,6 +170,7 @@ pub fn tryAssignWebSeedPieces(el: anytype) void {
             var files = wsm.fileRanges(run_start);
             while (sess.layout.pieceSize(first_piece + run_count)) |size| {
                 if (run_count > 0) {
+                    if (run_count >= jobs) break;
                     if (run_bytes >= max_bytes or size > room -| run_bytes or size > max_run_bytes or file_count >= enough_files) break;
                     if (claimed == null or !wsm.seedHas(seed_index, first_piece + run_count) or !pt.claimSpecificPiece(first_piece + run_count)) break;
                 }
@@ -855,6 +858,10 @@ const FakeEventLoop = struct {
     rechecks: std.ArrayList(*@import("recheck.zig").AsyncRecheck) = .empty,
     /// The pieces that the handler wanted to write to disk.
     written: Bitfield = undefined,
+
+    pub fn verificationRoom(_: *const FakeEventLoop) usize {
+        return std.math.maxInt(usize);
+    }
 
     pub fn dropDownloadingPiece(_: *FakeEventLoop, _: TorrentId, _: u32) void {}
 

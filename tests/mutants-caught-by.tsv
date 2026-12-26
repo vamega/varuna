@@ -232,9 +232,11 @@ half-open-counted-off-twice	tests.all	peer_rules_test.test.a failed connect is n
 hash-always-valid	src.root	io.hasher.test.hasher pool verifies pieces correctly
 hash-answers-without-limit	src.root	io.hash_messages.test.a peer that reads no answers does not get any number of them
 hash-does-not-wake-loop	tests.all	io_backend_parity_test.test.a finished hash wakes a loop that waits for something else
+hash-queue-repeats-head	src.root	io.hasher.test.job queue wraps without moving waiting jobs
 hash-request-beyond-the-root	src.root	net.hash_exchange.test.a request must fit the tree of the file
 hash-request-off-the-grid	src.root	net.hash_exchange.test.a request must fit the tree of the file
 hash-result-charged-to-next-peer	tests.all	peer_rules_test.test.a hash result does not count for or against the next peer in the slot
+hash-results-overwritten	src.root	io.hasher.test.hasher reserves every result and leaves full queue submissions with the caller
 hashes-not-proven	src.root	io.hash_messages.test.another peer is asked if one does not give the hashes
 hashes-of-a-lost-peer-forgotten	src.root	io.hash_messages.test.another peer is asked if one does not give the hashes
 hashes-of-any-length	src.root	net.hash_exchange.test.an answer must be as long as it says

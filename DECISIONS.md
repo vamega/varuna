@@ -15,6 +15,14 @@ Use [STATUS.md](STATUS.md) for the running list of completed work, next work, an
 
 ## Decision Entries
 
+### 2026-12-26 Reserve verify results on admission
+
+Use a fixed FIFO for 2,048 piece jobs with two result buffers. A worker
+can always publish an accepted job, even when the backing allocator
+fails. Leave 64 positions when adding download claims, count pending
+reads and web runs, and let partial pieces finish. Reassess if stalled
+hashing hurts seed reads or rechecks. See the [queue measurements](progress-reports/2026-12-26-hash-queues.md).
+
 ### 2026-12-26 Bound encrypted upload reuse
 
 Pool exact two- and three-block frames for encrypted TCP. They stay

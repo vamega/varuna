@@ -264,6 +264,8 @@ fn getOrCreateDownloadingPiece(self: anytype, torrent_id: u32, piece_index: u32,
     // A stalled disk must stop new claims, but never block joining an
     // existing piece. Partials alone cannot block a fresh primary claim.
     if (self.download_budget.downstream() >= self.download_budget.limit) return error.DownloadBackpressure;
+    // Leave space for seed reads and rechecks even with many partial pieces.
+    if (self.verificationRoom() <= 64) return error.DownloadBackpressure;
     const dp = try dp_mod.createPiece(self.allocator, &self.download_pool, piece_index, torrent_id, piece_size, @intCast(block_count));
     errdefer dp_mod.destroyDownloadingPieceFull(self.allocator, dp);
     dp.started_at = self.clock.now();
@@ -1916,6 +1918,10 @@ test "tryFillPipeline prefetches enough small pieces to fill request depth" {
         sent_bytes: usize = 0,
         refill_needed: bool = false,
         draining: bool = false,
+
+        fn verificationRoom(_: *const @This()) usize {
+            return std.math.maxInt(usize);
+        }
 
         fn allowance(_: *@This(), _: u32, comptime _: anytype) u64 {
             return std.math.maxInt(u64);

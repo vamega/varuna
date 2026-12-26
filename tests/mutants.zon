@@ -3,6 +3,18 @@
 // in order. When the code moves on, the tool calls the entry stale: update it.
 .{
     .{
+        .name = "hash-results-overwritten",
+        .file = "src/io/hasher.zig",
+        .old = "self.writing ^= 1;",
+        .new = "self.writing ^= 0;",
+    },
+    .{
+        .name = "hash-queue-repeats-head",
+        .file = "src/io/hasher.zig",
+        .old = "self.head = (self.head + 1) % limit;",
+        .new = "self.head = self.head % limit;",
+    },
+    .{
         .name = "download-keeps-cold-capacity",
         .file = "src/io/downloading_piece.zig",
         .old = "const spare = b.low;",
@@ -3882,8 +3894,8 @@
     .{
         .name = "recheck-buffers-without-limit",
         .file = "src/io/recheck.zig",
-        .old = "self.reads < self.max_reads and self.bytes < self.max_bytes;",
-        .new = "self.reads < self.max_reads;",
+        .old = "self.reads >= self.max_reads or self.bytes >= self.max_bytes",
+        .new = "self.reads >= self.max_reads",
     },
     .{
         .name = "ended-recheck-keeps-its-room",

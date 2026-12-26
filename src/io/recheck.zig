@@ -19,6 +19,10 @@ const disk_failure = @import("disk_failure.zig");
 /// blocks the event loop in `io_uring_enter` until there is room.
 pub const Budget = struct {
     max_reads: u32 = 64,
+    admission: ?struct {
+        context: *anyopaque,
+        ready: *const fn (*anyopaque) bool,
+    } = null,
     max_bytes: u64 = 64 * 1024 * 1024,
     /// Of the pieces that are read or hashed. The last piece may go beyond the
     /// limits, so that a piece of any size can be checked.
@@ -26,7 +30,9 @@ pub const Budget = struct {
     bytes: u64 = 0,
 
     pub fn hasRoom(self: *const Budget) bool {
-        return self.reads < self.max_reads and self.bytes < self.max_bytes;
+        if (self.reads >= self.max_reads or self.bytes >= self.max_bytes) return false;
+        if (self.admission) |check| return check.ready(check.context);
+        return true;
     }
 
     fn take(self: *Budget, reads: u32, bytes: u64) void {

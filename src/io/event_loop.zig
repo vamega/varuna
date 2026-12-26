@@ -3269,6 +3269,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             rc.id = self.next_recheck_id;
             self.next_recheck_id +%= 1;
             rc.candidates = candidates;
+            self.recheck_budget.admission = .{ .context = self, .ready = canVerifyRecheck };
             rc.budget = &self.recheck_budget;
             rc.data_files = &self.data_files;
             rc.open_count = &self.open_rechecks;
@@ -3278,6 +3279,22 @@ pub fn EventLoopOf(comptime IO: type) type {
                 return err;
             };
             rc.start();
+        }
+
+        /// Count every possible producer before admitting more I/O. Reads
+        /// already hashing can be counted twice. This only defers new work.
+        pub fn verificationRoom(self: *const Self) usize {
+            const h = self.hasher orelse return std.math.maxInt(usize);
+            var room = h.verifyRoom() -| self.downloading_pieces.count() -| self.pending_reads.items.len -| self.recheck_budget.reads;
+            if (self.download_budget.web_reserved != 0) {
+                for (&self.web_seed_slots) |*slot| room -|= slot.piece_count;
+            }
+            return room;
+        }
+
+        fn canVerifyRecheck(context: *anyopaque) bool {
+            const self: *Self = @ptrCast(@alignCast(context));
+            return self.verificationRoom() != 0;
         }
 
         /// Give the room in the budget to the first rechecks that want it.

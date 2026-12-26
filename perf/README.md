@@ -24,6 +24,8 @@ See [transfer allocator benchmarks](../progress-reports/2026-12-26-transfer-allo
 
 [Adapt idle download storage to recent demand](../progress-reports/2026-12-26-adaptive-payloads.md)
 
+[Reserve hash results and bound the worker queues](../progress-reports/2026-12-26-hash-queues.md)
+
 ## Logging costs
 
 `zig build bench -Doptimize=fast` measures `log_logfmt` and `log_json` with

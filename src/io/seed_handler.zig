@@ -209,11 +209,12 @@ fn hasUploadRoom(self: anytype, slot: u16, request: BlockRequest) bool {
         }
     }
     const pool = &self.piece_buffer_pool;
-    if (pool.live_bytes < pool.live_limit) return true;
+    const can_read = self.verificationRoom() != 0;
+    if (can_read and pool.live_bytes < pool.live_limit) return true;
     if (self.cached_piece) |cached| {
         if (cached.torrent_id == peer.torrent_id and cached.piece_index == request.piece_index) return true;
         const buf = self.cached_piece_buffer.?;
-        if (buf.ref_count == 1 and buf.storage.len == pool.live_bytes) return true;
+        if (can_read and buf.ref_count == 1 and buf.storage.len == pool.live_bytes) return true;
     }
     for (self.pending_reads.items) |pending| {
         if (pending.torrent_id == peer.torrent_id and pending.piece_index == request.piece_index) return true;

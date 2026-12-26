@@ -1,5 +1,4 @@
 const std = @import("std");
-const log = @import("logging").scoped(.hasher);
 const posix = @import("posix_compat");
 const fs = @import("fs_compat");
 const sync = @import("sync_compat");
@@ -13,6 +12,29 @@ const HashType = verify.HashType;
 const merkle = @import("../torrent/merkle.zig");
 
 const default_thread_count = 4;
+
+/// The queue mutex protects both ends. Popping a job never moves its neighbours.
+fn JobQueue(comptime T: type, comptime limit: usize) type {
+    return struct {
+        entries: [limit]T = undefined,
+        head: usize = 0,
+        len: usize = 0,
+
+        fn push(self: *@This(), job: T) void {
+            std.debug.assert(self.len < limit);
+            self.entries[(self.head + self.len) % limit] = job;
+            self.len += 1;
+        }
+
+        fn pop(self: *@This()) T {
+            std.debug.assert(self.len > 0);
+            const job = self.entries[self.head];
+            self.head = (self.head + 1) % limit;
+            self.len -= 1;
+            return job;
+        }
+    };
+}
 
 /// Threadpool-based piece hasher for parallel SHA-1 verification.
 /// The event loop submits pieces; the pool processes them concurrently;
@@ -35,14 +57,20 @@ pub const RealHasher = struct {
     // Job queue: event loop pushes, worker threads pop
     queue_mutex: sync.Mutex = .{},
     queue_cond: sync.Condition = .{},
-    pending_jobs: std.ArrayList(Job),
+    pending_jobs: JobQueue(Job, capacity) = .{},
+
+    // Only the event loop submits and drains. Every job owns a result
+    // slot from admission through collection, even across a buffer swap.
+    outstanding: usize = 0,
 
     // Result queue: worker threads push, event loop pops
     result_mutex: sync.Mutex = .{},
-    completed_results: std.ArrayList(Result),
+    results: [2][capacity]Result = undefined,
+    writing: u1 = 0,
+    completed: usize = 0,
 
     // Merkle tree building: separate queues to avoid conflating with piece verify
-    merkle_jobs: std.ArrayList(MerkleJob),
+    merkle_jobs: JobQueue(MerkleJob, merkle_capacity) = .{},
     merkle_results: std.ArrayList(MerkleResult),
     /// Jobs that have reserved space for a result. Guarded by `result_mutex`.
     merkle_result_reservations: usize = 0,
@@ -53,6 +81,9 @@ pub const RealHasher = struct {
     // Count of jobs currently being processed by worker threads
     // (dequeued from pending_jobs but not yet added to completed_results).
     in_flight: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+
+    const capacity = 2048;
+    const merkle_capacity = 256;
 
     pub const Job = struct {
         slot: u16,
@@ -124,12 +155,10 @@ pub const RealHasher = struct {
     pub fn create(allocator: std.mem.Allocator, thread_count: ?u32) !*RealHasher {
         const count = thread_count orelse default_thread_count;
         const self = try allocator.create(RealHasher);
+        errdefer allocator.destroy(self);
         self.* = .{
             .allocator = allocator,
             .threads = try allocator.alloc(std.Thread, count),
-            .pending_jobs = std.ArrayList(Job).empty,
-            .completed_results = std.ArrayList(Result).empty,
-            .merkle_jobs = std.ArrayList(MerkleJob).empty,
             .merkle_results = std.ArrayList(MerkleResult).empty,
         };
 
@@ -139,7 +168,6 @@ pub const RealHasher = struct {
             self.queue_cond.broadcast();
             for (self.threads[0..spawned]) |t| t.join();
             allocator.free(self.threads);
-            allocator.destroy(self);
         }
 
         for (self.threads) |*t| {
@@ -167,29 +195,17 @@ pub const RealHasher = struct {
         self.stopWorkers();
         self.allocator.free(self.threads);
 
-        for (self.pending_jobs.items) |job| {
+        while (self.pending_jobs.len > 0) {
+            const job = self.pending_jobs.pop();
             if (job.read_id == 0) self.allocator.free(job.piece_buf);
         }
-        self.pending_jobs.deinit(self.allocator);
 
-        // Defensive: free EVERY piece_buf in completed_results, not
-        // just the invalid ones. In the production path,
-        // peer_policy.processHashResults drains valid results into
-        // pending_writes (and that loop frees the bufs after the disk
-        // write fires). But on shutdown — tests calling deinit directly,
-        // graceful drains that timed out, crash paths — completed_results
-        // may still hold valid bufs the EL never got around to processing.
-        // Without this defensive free, those bufs leak (EventLoop.deinit
-        // destroys the RealHasher before its own drain phase can run).
-        // Losing the verified data on disk is acceptable in shutdown;
-        // leaking the buffer is not.
-        for (self.completed_results.items) |result| {
+        // The other result buffer already belongs to the consumer.
+        for (self.results[self.writing][0..self.completed]) |result| {
             if (result.read_id == 0) self.allocator.free(result.piece_buf);
         }
-        self.completed_results.deinit(self.allocator);
 
         // Clean up Merkle job/result queues
-        self.merkle_jobs.deinit(self.allocator);
         for (self.merkle_results.items) |result| {
             if (result.hashes) |hashes| {
                 self.allocator.free(hashes);
@@ -251,34 +267,39 @@ pub const RealHasher = struct {
             .read_id = opts.read_id,
         };
 
+        if (self.outstanding == capacity) return error.HashQueueFull;
         if (self.isInline()) {
-            // Process synchronously on the caller's thread and push the
-            // result directly. Sim tests drain via `drainResultsInto`
-            // on the next tick.
-            const outcome = computeOutcome(job);
-            self.result_mutex.lock();
-            defer self.result_mutex.unlock();
-            try self.completed_results.append(self.allocator, .{
-                .slot = job.slot,
-                .piece_index = job.piece_index,
-                .piece_buf = job.piece_buf,
-                .valid = outcome.valid,
-                .is_contradiction = outcome.is_contradiction,
-                .actual_hash_v2 = outcome.actual_hash_v2,
-                .torrent_id = job.torrent_id,
-                .is_recheck = job.is_recheck,
-                .slot_generation = job.slot_generation,
-                .read_id = job.read_id,
-            });
-            if (self.waker) |waker| waker.wake();
+            self.outstanding += 1;
+            self.verifyJob(job);
+            self.wakeLoop();
             return;
         }
 
         self.queue_mutex.lock();
         defer self.queue_mutex.unlock();
-
-        try self.pending_jobs.append(self.allocator, job);
+        if (!self.running.load(.acquire)) return error.Canceled;
+        self.outstanding += 1;
+        self.pending_jobs.push(job);
         self.queue_cond.signal();
+    }
+
+    fn verifyJob(self: *RealHasher, job: Job) void {
+        const outcome = computeOutcome(job);
+        self.result_mutex.lock();
+        defer self.result_mutex.unlock();
+        self.results[self.writing][self.completed] = .{
+            .slot = job.slot,
+            .piece_index = job.piece_index,
+            .piece_buf = job.piece_buf,
+            .valid = outcome.valid,
+            .is_contradiction = outcome.is_contradiction,
+            .actual_hash_v2 = outcome.actual_hash_v2,
+            .torrent_id = job.torrent_id,
+            .is_recheck = job.is_recheck,
+            .slot_generation = job.slot_generation,
+            .read_id = job.read_id,
+        };
+        self.completed += 1;
     }
 
     fn computeOutcome(job: Job) verify.Check {
@@ -290,12 +311,13 @@ pub const RealHasher = struct {
         self.queue_mutex.lock();
         errdefer self.queue_mutex.unlock();
         if (!self.running.load(.acquire)) return error.Canceled;
-        if (!self.isInline()) try self.merkle_jobs.ensureUnusedCapacity(self.allocator, 1);
+
         {
             self.result_mutex.lock();
             defer self.result_mutex.unlock();
             // A worker must be able to report even a failed hash because
             // the result returns ownership of the file lease.
+            if (self.merkle_results.items.len + self.merkle_result_reservations >= merkle_capacity) return error.HashQueueFull;
             try self.merkle_results.ensureUnusedCapacity(self.allocator, self.merkle_result_reservations + 1);
             self.merkle_result_reservations += 1;
         }
@@ -305,26 +327,21 @@ pub const RealHasher = struct {
             self.wakeLoop();
             return;
         }
-        self.merkle_jobs.appendAssumeCapacity(job);
+        self.merkle_jobs.push(job);
         self.queue_cond.signal();
         self.queue_mutex.unlock();
     }
 
-    /// Atomically drain completed results into a caller-owned buffer.
-    /// Called from the event loop thread. The returned slice is valid until
-    /// the next call to drainResultsInto (which reuses the swap buffer).
-    /// This avoids the TOCTOU race of the old drainResults+clearResults pair.
-    pub fn drainResultsInto(self: *RealHasher, swap_buf: *std.ArrayList(Result)) []const Result {
+    /// The event loop owns the returned buffer until the next drain.
+    /// Workers write to the other half. Capacity is fixed before they start.
+    pub fn drainResults(self: *RealHasher) []const Result {
         self.result_mutex.lock();
         defer self.result_mutex.unlock();
-
-        // Swap: caller gets the completed results, hasher gets the (empty) swap buffer.
-        // This is O(1) and lock-free for the caller's processing loop.
-        const tmp = self.completed_results;
-        self.completed_results = swap_buf.*;
-        swap_buf.* = tmp;
-
-        return swap_buf.items;
+        const ready = self.results[self.writing][0..self.completed];
+        self.outstanding -= self.completed;
+        self.writing ^= 1;
+        self.completed = 0;
+        return ready;
     }
 
     pub fn popMerkleResult(self: *RealHasher) ?MerkleResult {
@@ -341,14 +358,14 @@ pub const RealHasher = struct {
         {
             self.queue_mutex.lock();
             defer self.queue_mutex.unlock();
-            if (self.pending_jobs.items.len > 0) return true;
-            if (self.merkle_jobs.items.len > 0) return true;
+            if (self.pending_jobs.len > 0) return true;
+            if (self.merkle_jobs.len > 0) return true;
         }
         if (self.in_flight.load(.acquire) > 0) return true;
         {
             self.result_mutex.lock();
             defer self.result_mutex.unlock();
-            if (self.completed_results.items.len > 0) return true;
+            if (self.completed > 0) return true;
             if (self.merkle_results.items.len > 0) return true;
         }
         return false;
@@ -375,8 +392,8 @@ pub const RealHasher = struct {
         while (self.running.load(.acquire)) {
             // Wait for any job (piece verify or Merkle)
             self.queue_mutex.lock();
-            while (self.pending_jobs.items.len == 0 and
-                self.merkle_jobs.items.len == 0 and
+            while (self.pending_jobs.len == 0 and
+                self.merkle_jobs.len == 0 and
                 self.running.load(.acquire))
             {
                 self.queue_cond.timedWait(&self.queue_mutex, 1 * std.time.ns_per_s) catch {};
@@ -387,8 +404,8 @@ pub const RealHasher = struct {
             }
 
             // Try Merkle job first (less frequent, higher value per job)
-            if (self.merkle_jobs.items.len > 0) {
-                const mjob = self.merkle_jobs.orderedRemove(0);
+            if (self.merkle_jobs.len > 0) {
+                const mjob = self.merkle_jobs.pop();
                 _ = self.in_flight.fetchAdd(1, .acq_rel);
                 self.queue_mutex.unlock();
 
@@ -399,44 +416,17 @@ pub const RealHasher = struct {
                 continue;
             }
 
-            if (self.pending_jobs.items.len == 0) {
+            if (self.pending_jobs.len == 0) {
                 self.queue_mutex.unlock();
                 continue;
             }
 
-            const job = self.pending_jobs.orderedRemove(0);
+            const job = self.pending_jobs.pop();
             _ = self.in_flight.fetchAdd(1, .acq_rel);
             self.queue_mutex.unlock();
 
-            // Hash the piece (CPU-intensive, runs in parallel across pool)
-            const outcome = computeOutcome(job);
-
-            // Push result
-            self.result_mutex.lock();
-            self.completed_results.append(self.allocator, .{
-                .slot = job.slot,
-                .piece_index = job.piece_index,
-                .piece_buf = job.piece_buf,
-                .valid = outcome.valid,
-                .is_contradiction = outcome.is_contradiction,
-                .actual_hash_v2 = outcome.actual_hash_v2,
-                .torrent_id = job.torrent_id,
-                .is_recheck = job.is_recheck,
-                .slot_generation = job.slot_generation,
-                .read_id = job.read_id,
-            }) catch {
-                // OOM: free the piece buffer to avoid leaking it. The piece
-                // will appear stuck in-progress; the peer timeout mechanism
-                // will eventually reclaim it, but at least we don't leak memory.
-                if (job.read_id == 0) self.allocator.free(job.piece_buf);
-                log.err("out of memory appending hash result, freed buffer", .{ .piece = job.piece_index });
-                self.result_mutex.unlock();
-                _ = self.in_flight.fetchSub(1, .acq_rel);
-                continue;
-            };
-            self.result_mutex.unlock();
+            self.verifyJob(job);
             _ = self.in_flight.fetchSub(1, .acq_rel);
-
             self.wakeLoop();
         }
     }
@@ -935,7 +925,7 @@ pub const Hasher = union(enum) {
 
     pub fn drainResultsInto(self: *Hasher, swap_buf: *std.ArrayList(Result)) []const Result {
         switch (self.*) {
-            .real => |h| return h.drainResultsInto(swap_buf),
+            .real => |h| return h.drainResults(),
             .sim => |h| return h.drainResultsInto(swap_buf),
         }
     }
@@ -952,8 +942,7 @@ pub const Hasher = union(enum) {
         if (self.* == .real) {
             const h = self.real;
             h.stopWorkers();
-            for (h.merkle_jobs.items) |job| release(owner, job.file_key);
-            h.merkle_jobs.clearRetainingCapacity();
+            while (h.merkle_jobs.len > 0) release(owner, h.merkle_jobs.pop().file_key);
             h.merkle_result_reservations = 0;
         }
         const allocator = switch (self.*) {
@@ -982,6 +971,14 @@ pub const Hasher = union(enum) {
     }
 
     /// Only for the thread that calls `setWaker`.
+    /// Only queried on the submitting event loop.
+    pub fn verifyRoom(self: *const Hasher) usize {
+        return switch (self.*) {
+            .real => |h| RealHasher.capacity - h.outstanding,
+            .sim => std.math.maxInt(usize),
+        };
+    }
+
     pub fn hasWaker(self: *const Hasher) bool {
         return switch (self.*) {
             inline else => |h| h.waker != null,
@@ -995,6 +992,46 @@ pub const Hasher = union(enum) {
         }
     }
 };
+
+test "job queue wraps without moving waiting jobs" {
+    var q: JobQueue(u32, 3) = .{};
+    q.push(11);
+    q.push(13);
+    q.push(17);
+    try std.testing.expectEqual(11, q.pop());
+    try std.testing.expectEqual(13, q.pop());
+    q.push(19);
+    q.push(23);
+    try std.testing.expectEqual(17, q.pop());
+    try std.testing.expectEqual(19, q.pop());
+    try std.testing.expectEqual(23, q.pop());
+    try std.testing.expectEqual(0, q.len);
+}
+
+test "hasher reserves every result and leaves full queue submissions with the caller" {
+    const a = std.testing.allocator;
+    var counter = std.testing.FailingAllocator.init(a, .{});
+    const h = try RealHasher.create(counter.allocator(), 0);
+    defer {
+        h.deinit();
+        counter.allocator().destroy(h);
+    }
+    counter.fail_index = counter.alloc_index;
+    // A seed read borrows its bytes, including on shutdown.
+    var byte = [_]u8{42};
+    for (0..RealHasher.capacity) |i| {
+        try h.submitVerifyEx(0, @intCast(i), &byte, @splat(0), 0, .{ .read_id = 1 });
+    }
+    try std.testing.expectError(error.HashQueueFull, h.submitVerifyEx(0, 1, &byte, @splat(0), 0, .{ .read_id = 2 }));
+    const first = h.drainResults();
+    try std.testing.expectEqual(RealHasher.capacity, first.len);
+    try h.submitVerifyEx(0, 99, &byte, @splat(0), 0, .{ .read_id = 2 });
+    for (first, 0..) |r, i| try std.testing.expectEqual(i, r.piece_index);
+    const second = h.drainResults();
+    try std.testing.expectEqual(1, second.len);
+    try std.testing.expectEqual(99, second[0].piece_index);
+    try std.testing.expect(!h.hasPendingWork());
+}
 
 test "hasher pool verifies pieces correctly" {
     var hasher = RealHasher.create(std.testing.allocator, 2) catch return error.SkipZigTest;
@@ -1017,16 +1054,12 @@ test "hasher pool verifies pieces correctly" {
     Sha1.hash("spam", &expected2, .{}); // wrong hash for "eggs"
     try hasher.submitVerify(1, 1, data2, expected2, 0);
 
-    // Wait for results using the swap-based API
-    var swap_buf = std.ArrayList(RealHasher.Result).empty;
-    defer swap_buf.deinit(std.testing.allocator);
-
     var attempts: u32 = 0;
     var valid_count: u32 = 0;
     var invalid_count: u32 = 0;
     while (attempts < 100) : (attempts += 1) {
         thread.sleep(10 * std.time.ns_per_ms);
-        const results = hasher.drainResultsInto(&swap_buf);
+        const results = hasher.drainResults();
         for (results) |r| {
             if (r.valid) {
                 valid_count += 1;
@@ -1036,7 +1069,6 @@ test "hasher pool verifies pieces correctly" {
                 std.testing.allocator.free(r.piece_buf);
             }
         }
-        swap_buf.clearRetainingCapacity();
         if (valid_count + invalid_count >= 2) break;
     }
     try std.testing.expectEqual(@as(u32, 1), valid_count);

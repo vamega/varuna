@@ -5,6 +5,8 @@ Update it whenever a milestone lands, the near-term backlog changes, or a new op
 
 ## Done
 
+- [Reserve hash results and bound the worker queues](progress-reports/2026-12-26-hash-queues.md)
+
 - [Adapt idle download storage to recent demand](progress-reports/2026-12-26-adaptive-payloads.md)
 
 - [Keep disk records across bursts](progress-reports/2026-12-26-disk-records.md)
