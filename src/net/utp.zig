@@ -537,10 +537,19 @@ pub const UtpSocket = struct {
     /// succeeds, so packet-pool pressure cannot create sequence gaps.
     /// Returns null if the send window is exhausted or the outbound buffer is full.
     pub fn createDataPacket(self: *UtpSocket, payload_len: u16, now_us: u32) ?[Header.size]u8 {
-        if (self.state != .connected) return null;
-        if (@as(usize, self.outBufCount()) >= max_outbuf) return null;
+        const packet = self.prepareDataPacket(payload_len, now_us) orelse return null;
+        if (packet.payload_len != payload_len) return null;
+        return packet.header;
+    }
 
-        if (payload_len == 0 or payload_len > self.availablePayloadWindow()) return null;
+    /// Pick the next stream fragment and encode its header against the same
+    /// window. Sequence numbers advance only when bufferSentPacket succeeds.
+    pub fn prepareDataPacket(self: *const UtpSocket, pending: usize, now_us: u32) ?struct {
+        header: [Header.size]u8,
+        payload_len: u16,
+    } {
+        const payload_len: u16 = @intCast(@min(pending, self.availablePayloadWindow()));
+        if (payload_len == 0) return null;
 
         const hdr = Header{
             .packet_type = .st_data,
@@ -553,8 +562,7 @@ pub const UtpSocket = struct {
             .ack_nr = self.ack_nr,
         };
 
-        const encoded = hdr.encode();
-        return encoded;
+        return .{ .header = hdr.encode(), .payload_len = payload_len };
     }
 
     /// Buffer a sent data packet for retransmission. Must be called after
@@ -2785,4 +2793,19 @@ test "uTP queue appends a complete frame or leaves the unsent tail alone" {
     const large: [8192]u8 = @splat(42);
     try std.testing.expectError(error.OutOfMemory, sock.queueSendParts(&.{ "bad", &large }));
     try std.testing.expectEqualStrings("bHeadbody", sock.pendingSendSlice());
+}
+
+test "uTP stream packet respects both pending bytes and the current window" {
+    var sock: UtpSocket = .{ .state = .connected, .peer_wnd_size = 23 };
+    try std.testing.expect(sock.prepareDataPacket(0, 7) == null);
+    try std.testing.expectEqual(9, sock.prepareDataPacket(9, 7).?.payload_len);
+    const fragment = sock.prepareDataPacket(90000, 7).?;
+    try std.testing.expectEqual(23, fragment.payload_len);
+    try std.testing.expectEqualSlices(u8, &sock.createDataPacket(23, 7).?, &fragment.header);
+    try std.testing.expect(sock.createDataPacket(24, 7) == null);
+    sock.peer_wnd_size = 0;
+    try std.testing.expect(sock.prepareDataPacket(9, 7) == null);
+    sock.may_probe = true;
+    try std.testing.expectEqual(1, sock.prepareDataPacket(9, 7).?.payload_len);
+    try std.testing.expectEqual(1, sock.seq_nr);
 }

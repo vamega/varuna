@@ -262,3 +262,22 @@ MiB/s at steps 9 and 10. Avoid assigning a precise speed effect to framing
 from this shared machine. 190 focused tests passed including 24 daemon
 simulation seeds. See `src/io/utp_handler.zig:741,800`,
 `src/net/utp.zig:573` and `src/io/seed_handler.zig:179`.
+
+## 11. Send window
+
+Keep the exact-size API for datagram callers. For the ordered stream,
+choose the fragment length and encode the header in one call. This
+scans outstanding packets once. No new counters, memory or changes to
+the retransmit and probe rules. 201 focused tests passed. Mutating the
+window limit made the new test fail. See `src/net/utp.zig:539,547,708`
+and `src/io/utp_handler.zig:758`.
+
+With 256 outstanding records and changing ACK flags, 200,000 decisions
+took 1,144 → 658 ns each, median of six runs on CPU 7, checksum 209494992.
+A lighter-load repeat of step 10 alone on CPUs 4–7 gave 82.0 → 82.5 MiB/s
+and 1.050 → 1.040 CPU s on uTP. All 16 files matched.
+
+A balanced comparison on CPUs 0–3 interleaved the original and steps
+10, 11 and 12. Step 11 raised median uTP throughput from 103.2 to 112.3
+MiB/s. Combined CPU went from 0.835 to 0.755 s and process peaks from
+35.0/32.9 to 35.2/33.0 MiB. See the next section for all four builds.

@@ -760,30 +760,21 @@ fn flushUtpPendingData(self: anytype, utp_slot: u16) !void {
     const remote = mgr.getRemoteAddress(utp_slot) orelse return error.NoRemoteAddress;
     const sock = mgr.getSocket(utp_slot) orelse return error.NoSocket;
 
-    // Fragment data into MTU-sized uTP DATA packets.
-    // Each packet carries at most (MTU - uTP header) bytes of payload.
-    const max_payload = 1400 - utp_mod.Header.size; // conservative MTU
     while (sock.hasPendingSend()) {
         const now_us = self.clock.nowUs32();
         const pending = sock.pendingSendSlice();
-        const available_window: usize = sock.availablePayloadWindow();
-        if (available_window == 0) return;
-        const chunk_len = @min(pending.len, @min(max_payload, available_window));
-
-        const hdr_bytes = mgr.createDataPacket(utp_slot, @intCast(chunk_len), now_us) orelse {
-            // Congestion/receive window full. The unsent tail stays in
-            // `UtpSocket.pending_send` and will be retried on the next ACK.
-            return;
-        };
-
+        // A closed window leaves the tail in the queue until the next ACK.
+        const packet = sock.prepareDataPacket(pending.len, now_us) orelse return;
+        const hdr_bytes = packet.header;
+        const chunk_len = packet.payload_len;
         const pkt_seq_nr = std.mem.readInt(u16, hdr_bytes[16..18], .big);
 
-        var send_buf: [1400]u8 = undefined;
+        var send_buf: [utp_mod.max_datagram]u8 = undefined;
         const total = utp_mod.Header.size + chunk_len;
         @memcpy(send_buf[0..utp_mod.Header.size], &hdr_bytes);
         @memcpy(send_buf[utp_mod.Header.size..][0..chunk_len], pending[0..chunk_len]);
 
-        try sock.bufferSentPacket(pkt_seq_nr, send_buf[0..total], @intCast(chunk_len), now_us);
+        try sock.bufferSentPacket(pkt_seq_nr, send_buf[0..total], chunk_len, now_us);
 
         utpSendPacket(self, send_buf[0..total], remote);
         sock.consumePendingSend(chunk_len);
