@@ -42,7 +42,9 @@ pub const Source = struct {
 
     pub fn init(device: ?[]const u8, address: ?[]const u8) error{ InvalidBindDevice, InvalidBindAddress }!Source {
         if (device) |name| {
-            if (name.len == 0 or name.len >= max_device_len) return error.InvalidBindDevice;
+            // SO_BINDTODEVICE treats a leading NUL as an instruction to unbind.
+            if (name.len == 0 or name.len >= max_device_len or std.mem.indexOfScalar(u8, name, 0) != null)
+                return error.InvalidBindDevice;
         }
         const text = address orelse return .{ .device = device };
         const parsed = net.Address.parseIp4(text, 0) catch net.Address.parseIp6(text, 0) catch return error.InvalidBindAddress;

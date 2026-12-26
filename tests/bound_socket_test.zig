@@ -681,6 +681,7 @@ test "an address or an interface that cannot exist is refused" {
     try testing.expectError(error.InvalidBindAddress, Source.init(null, "10.0.0.256"));
     try testing.expectError(error.InvalidBindAddress, Source.init(null, "::ffff:10.0.0.1"));
     try testing.expectError(error.InvalidBindDevice, Source.init("", null));
+    try testing.expectError(error.InvalidBindDevice, Source.init("\x00vpn0", null));
     try testing.expectError(error.InvalidBindDevice, Source.init("sixteen-letters-", null));
 }
 

@@ -20,8 +20,8 @@ pub fn build(b: *std.Build) void {
     const dns_backend = b.option(
         DnsBackend,
         "dns",
-        "DNS resolver backend: 'threadpool' uses getaddrinfo on background threads (default), 'c_ares' drives c-ares through the IO backend, 'varlink' prefers systemd-resolved with c-ares fallback, 'custom' uses the in-tree Zig-native resolver under src/io/dns_custom/",
-    ) orelse .threadpool;
+        "DNS resolver backend: 'varlink' prefers systemd-resolved with c-ares fallback (Linux default), 'threadpool' uses getaddrinfo (default elsewhere), 'c_ares' drives c-ares through the IO backend, 'custom' uses the Zig resolver",
+    ) orelse if (target.result.os.tag == .linux) DnsBackend.varlink else DnsBackend.threadpool;
 
     // ── IO backend selection ──────────────────────────────────
     //
@@ -289,6 +289,7 @@ pub fn build(b: *std.Build) void {
             .imports = &compat_import,
         }),
     });
+    automation_exe.root_module.addOptions("build_options", build_options);
     b.installArtifact(automation_exe);
 
     // ── Run targets ───────────────────────────────────────
@@ -1999,10 +2000,10 @@ fn addSqlite(b: *std.Build, module: *std.Build.Module, mode: SqliteMode) void {
 
 /// DNS resolver backend selection.
 const DnsBackend = enum {
-    /// Default: uses getaddrinfo on background threads with 5-second timeout.
+    /// System getaddrinfo on background threads. Default outside Linux.
     threadpool,
     /// c-ares 1.34+ with socket operations on the shared IO backend.
-    /// Requires libc-ares-dev (Debian/Ubuntu) or c-ares-devel (RHEL/Fedora).
+    /// Bundled unless -Dcares=system selects a system installation.
     c_ares,
     /// Linux systemd-resolved over Varlink, with bound c-ares fallback.
     varlink,

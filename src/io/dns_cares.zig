@@ -23,7 +23,7 @@ const c = @import("cares_c");
 /// `ares_addrinfo_node.ai_ttl` exposes the authoritative DNS TTL. The
 /// answer's TTL is clamped into `ttl_bounds.[floor_s, cap_s]` (default
 /// 30 s - 1 h) before being applied to the cache entry. The threadpool
-/// backend (`-Ddns=threadpool`, default) cannot see TTL because
+/// backend (`-Ddns=threadpool`) cannot see TTL because
 /// getaddrinfo doesn't expose it; it uses the cap as a fixed lifetime.
 ///
 /// Thread safety: all public methods are safe to call from any thread.

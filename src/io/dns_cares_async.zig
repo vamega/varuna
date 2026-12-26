@@ -500,6 +500,11 @@ pub fn ResolverOf(comptime IO: type) type {
                 const now = state.config.clock.monotonicMs();
                 var job = state.jobs;
                 while (job) |item| : (job = item.next) {
+                    // A link can disappear while a native request is in flight.
+                    // Cancel it before a disconnect can start another lookup.
+                    if (state.config.source) |source| {
+                        if (source.trouble) |err| item.result = .{ .failed = err };
+                    }
                     if (item.result == null and now >= item.expires_at) item.result = .{ .failed = error.DnsTimeout };
                     if (item.varlink != null) state.pollVarlink(item);
                     if (item.abandoned or item.notified) continue;

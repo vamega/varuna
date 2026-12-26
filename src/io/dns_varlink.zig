@@ -78,11 +78,13 @@ pub fn parseReply(a: std.mem.Allocator, bytes: []const u8, port: u16, requested:
 }
 
 pub const Request = struct {
-    const Phase = enum { open_index, read_index, close_index, socket, connect, send, recv };
+    const Phase = enum { open_link, read_link, close_link, socket, connect, send, recv };
 
     phase: Phase,
     fd: posix.fd_t = -1,
     index: ?u32 = null,
+    link_value: [32]u8 = undefined,
+    link_value_len: usize = 0,
     buf: [16 * 1024]u8 = undefined,
     offset: usize = 0,
     len: usize = 0,
@@ -98,9 +100,9 @@ pub const Request = struct {
             // Never convert an unknown device into an unscoped lookup.
             if (name.len == 0 or name.len >= 16 or std.mem.indexOfAny(u8, name, "/\x00") != null or
                 std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return error.InvalidBindDevice;
-            const path = try std.fmt.bufPrintSentinel(&self.buf, "/sys/class/net/{s}/ifindex", .{name}, 0);
+            const path = try std.fmt.bufPrint(&self.buf, "/sys/class/net/{s}/", .{name});
             self.len = path.len;
-            self.phase = .open_index;
+            self.phase = .open_link;
         }
     }
 
@@ -133,8 +135,8 @@ pub const Request = struct {
                     return value;
                 }
             }
-            if (cancel and self.phase == .read_index) self.phase = .close_index;
-            if (cancel and self.phase != .close_index) {
+            if (cancel and self.phase == .read_link) self.phase = .close_link;
+            if (cancel and self.phase != .close_link) {
                 self.close(io);
                 return .{ .failed = error.OperationCanceled };
             }
@@ -151,9 +153,13 @@ pub const Request = struct {
     fn submit(self: *Request, io: anytype, addr: net.Address) !void {
         const c = &self.completion;
         switch (self.phase) {
-            .open_index => try io.openat(.{ .dir_fd = posix.AT.FDCWD, .path = self.buf[0..self.len :0], .flags = .{ .CLOEXEC = true, .NONBLOCK = true } }, c, self, done),
-            .read_index => try io.read(.{ .fd = self.fd, .buf = self.buf[0..32], .offset = 0 }, c, self, done),
-            .close_index => try io.close(.{ .fd = self.fd }, c, self, done),
+            .open_link => {
+                const field: [:0]const u8 = if (self.index == null) "ifindex" else "operstate";
+                @memcpy(self.buf[self.len..][0 .. field.len + 1], field[0 .. field.len + 1]);
+                try io.openat(.{ .dir_fd = posix.AT.FDCWD, .path = self.buf[0 .. self.len + field.len :0], .flags = .{ .CLOEXEC = true, .NONBLOCK = true } }, c, self, done);
+            },
+            .read_link => try io.read(.{ .fd = self.fd, .buf = &self.link_value, .offset = 0 }, c, self, done),
+            .close_link => try io.close(.{ .fd = self.fd }, c, self, done),
             .socket => try bound_socket.openUnix(io, c, self, done),
             .connect => try io.connect(.{ .fd = self.fd, .addr = addr }, c, self, done),
             .send => try io.send(.{ .fd = self.fd, .buf = self.buf[self.offset..self.len], .flags = posix.MSG.NOSIGNAL }, c, self, done),
@@ -163,20 +169,31 @@ pub const Request = struct {
 
     fn consume(self: *Request, a: std.mem.Allocator, host: []const u8, port: u16, result: ifc.Result) !?Answer {
         switch (self.phase) {
-            .open_index => {
+            .open_link => {
                 self.fd = try result.openat;
-                self.phase = .read_index;
+                self.phase = .read_link;
             },
-            .read_index => {
-                const n = result.read catch 0;
-                const text = self.buf[0..n];
-                if (std.mem.endsWith(u8, text, "\n")) self.index = std.fmt.parseInt(u31, text[0 .. n - 1], 10) catch null;
-                self.phase = .close_index;
+            .read_link => {
+                self.link_value_len = result.read catch 0;
+                self.phase = .close_link;
             },
-            .close_index => {
+            .close_link => {
                 self.fd = -1;
                 try result.close;
-                if ((self.index orelse 0) == 0) return .unavailable;
+                const text = std.mem.cutSuffix(u8, self.link_value[0..self.link_value_len], "\n") orelse return .unavailable;
+                if (self.index == null) {
+                    const index = std.fmt.parseInt(u31, text, 10) catch return .unavailable;
+                    if (index == 0) return .unavailable;
+                    self.index = index;
+                    self.phase = .open_link;
+                    return null;
+                }
+                // An administratively down link still has an index. Do not
+                // delegate its names to a local proxy. TUN and lo may report
+                // "unknown" even when usable. Keep the index on every request
+                // in case the link goes away after this check.
+                if (!std.mem.eql(u8, text, "up") and !std.mem.eql(u8, text, "unknown"))
+                    return .{ .failed = error.BindDeviceUnavailable };
                 self.phase = .socket;
             },
             .socket => {
@@ -213,7 +230,7 @@ pub const Request = struct {
     }
 
     fn failure(self: *Request, err: anyerror) Answer {
-        if (self.phase == .open_index or (self.phase == .socket and err == error.AddressFamilyNotSupported)) return .unavailable;
+        if (self.phase == .open_link or (self.phase == .socket and err == error.AddressFamilyNotSupported)) return .unavailable;
         if (self.phase == .connect or self.phase == .send or (self.phase == .recv and self.offset == 0)) {
             switch (err) {
                 error.FileNotFound,
@@ -231,6 +248,30 @@ pub const Request = struct {
         return .{ .failed = err };
     }
 };
+
+test "c-ares Varlink checks link state even when a down device still has an index" {
+    const Sink = struct {
+        fn wake(_: *anyopaque) void {}
+    };
+    for ([_][]const u8{ "up\n", "unknown\n", "down\n", "lowerlayerdown\n", "dormant\n" }, 0..) |value, i| {
+        var request: Request = undefined;
+        try request.init("vpn0", &request, Sink.wake);
+        for ([_][]const u8{ "42\n", value }, 0..) |contents, n| {
+            request.phase = .read_link;
+            @memcpy(request.link_value[0..contents.len], contents);
+            try std.testing.expect(try request.consume(std.testing.allocator, "host", 80, .{ .read = contents.len }) == null);
+            const result = try request.consume(std.testing.allocator, "host", 80, .{ .close = {} });
+            try std.testing.expectEqual(42, request.index.?);
+            if (n == 0) {
+                try std.testing.expectEqual(.open_link, request.phase);
+            } else if (i < 2) {
+                try std.testing.expect(result == null and request.phase == .socket);
+            } else {
+                try std.testing.expect(result != null and result.? == .failed);
+            }
+        }
+    }
+}
 
 test "c-ares fallback distinguishes an absent Varlink method from a resolver refusal" {
     const a = std.testing.allocator;

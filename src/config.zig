@@ -313,10 +313,9 @@ pub const Config = struct {
         /// Network interface for torrent traffic (e.g. "wg0"). The WebAPI
         /// uses its own settings. Before Linux 5.7 it needs CAP_NET_RAW.
         ///
-        /// If the interface does not exist, no traffic leaves the daemon until
-        /// it is there again. Names of trackers and web seeds are an
-        /// exception: only a build with `-Ddns=c_ares` or `-Ddns=custom` asks
-        /// for them over this interface. See docs/bind-settings.md.
+        /// Torrent sockets wait for this device. Linux scopes native DNS
+        /// requests to the link and binds fallback sockets to the device.
+        /// The local resolver controls forwarding. See docs/bind-settings.md.
         bind_device: ?[]const u8 = null,
         /// Local IP address of all sockets except the one of the WebAPI (e.g.
         /// "10.0.0.1"). Peers, trackers, web seeds and DHT nodes of the other

@@ -634,6 +634,46 @@ test "c-ares Varlink drops pending work on hosts reload, timeout, source switch 
     }
 }
 
+test "c-ares stops pending Varlink requests and cannot retry through a missing device" {
+    var tmp = fs.tmpDir(.{});
+    defer tmp.cleanup();
+    const endpoint = try endpointFor(&tmp.sub_path);
+    const listener = try listenVarlink(endpoint);
+    defer posix.close(listener);
+    const files: files_mod.Snapshot = .{ .ready = true };
+    var source = try Source.init("lo", null);
+    source.is_quiet = true;
+    var h: Harness = undefined;
+    try h.init(&source, 2000);
+    defer h.deinit();
+    h.resolver.useFiles(&files);
+    h.resolver.preferVarlink(endpoint);
+
+    var first: Outcome = .{};
+    _ = try h.lookup("pending.test", &first);
+    const client = try readVarlink(&h, listener, "pending.test", 1);
+    source.trouble = error.BindDeviceUnavailable;
+    posix.close(client);
+    h.resolver.tick();
+    try testing.expectEqual(1, first.calls);
+    try testing.expectEqual(error.BindDeviceUnavailable, first.result.failed);
+
+    // Now lose the interface before the event loop has detected the loss.
+    // Neither the local service nor the reachable UDP server may see a name.
+    source.trouble = null;
+    source.device = "varuna-missing";
+    var second: Outcome = .{};
+    _ = try h.lookup("missing.test", &second);
+    const deadline = clock.monotonicMs() + 2500;
+    while (second.calls == 0 and clock.monotonicMs() < deadline) {
+        try h.tick();
+        try testing.expect((try h.pop()) == null);
+    }
+    try testing.expectEqual(1, second.calls);
+    try testing.expectEqual(error.BindDeviceUnavailable, second.result.failed);
+    try testing.expectError(error.WouldBlock, posix.accept(listener, null, null, posix.SOCK.NONBLOCK | posix.SOCK.CLOEXEC));
+}
+
 test "c-ares fallback keeps an explicit source IP even when Varlink is listening" {
     var tmp = fs.tmpDir(.{});
     defer tmp.cleanup();

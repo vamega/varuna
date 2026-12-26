@@ -2181,7 +2181,6 @@ pub fn EventLoopOf(comptime IO: type) type {
             errdefer if (new_device_owned) |device| self.allocator.free(device);
             if (device_changed) {
                 const requested = new_device.?;
-                if (std.mem.indexOfScalar(u8, requested, 0) != null) return error.InvalidBindDevice;
                 if (requested.len != 0) {
                     _ = try bound_socket.Source.init(requested, null);
                     new_device_owned = try self.allocator.dupe(u8, requested);

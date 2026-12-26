@@ -89,10 +89,7 @@ test {
     _ = dns_custom.query;
     _ = dns_custom.resolver;
     _ = @import("dns_threadpool.zig");
-    // dns_cares.zig needs the c-ares library, which is only linked
-    // the include path for `-Ddns=c_ares` and `-Ddns=varlink`. Default build (threadpool)
-    // would otherwise fail with "ares.h file not found". Gate the test
-    // import to match.
+    // Only the c_ares and varlink builds import the translated c-ares header.
     if (dns.uses_cares) {
         _ = @import("dns_cares.zig");
         _ = @import("dns_cares_async_test.zig");

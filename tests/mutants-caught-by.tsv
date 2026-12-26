@@ -46,6 +46,7 @@ bind-all-ip6-serves-ip4	tests.all	bound_socket_test.test.a real socket is bound,
 bind-datagrams-in-trouble	tests.all	bound_socket_test.test.without the VPN nothing leaves the daemon, and afterwards everything works again
 bind-datagrams-to-the-other-family	tests.all	bound_socket_test.test.uTP and the DHT leave out the other family
 bind-device-allows-empty-name	tests.all	bind_device_test.test.the interface name must be nonempty and leave room for a terminator
+bind-device-allows-nul	tests.all	bound_socket_test.test.an address or an interface that cannot exist is refused
 bind-device-forgotten	tests.all	bound_socket_test.test.every kind of connection leaves from the address and the interface of the user
 bind-dht-runs-without-network	tests.all	bound_socket_test.test.the DHT waits for the VPN, and then asks at once
 bind-first-address-of-a-name	src.root	io.dns.test.choose prefers an address that the bind address can reach
@@ -162,6 +163,7 @@ dns-hosts-case-sensitive	src.root	io.dns_files.test.c-ares hosts aliases honor t
 dns-miss-same-size-rewrite	src.root	io.dns_files.test.c-ares file snapshots follow replaced symlinks, rewrites and deletion on io_uring
 dns-ndots-boundary	src.root	io.dns_files.test.c-ares search, domain and ndots are replaced together
 dns-public-fallback	src.root	io.dns_custom.resolv_conf.test.missing DNS configuration can only fall back to the systemd loopback stub
+dns-retries-after-interface-loss	src.root	io.dns_cares_async_test.test.c-ares stops pending Varlink requests and cannot retry through a missing device
 dns-warning-has-info-level	tests.all	bound_socket_test.test.live network interface changes replace both binds and keep the WebAPI socket
 dns-warning-misses-address	src.root	io.dns.test.system DNS warns only for a torrent interface or source address
 download-dials-all-over-utp-first	tests.all	magnet_test.test.a peer that gave the metadata over uTP is dialed over uTP first for the download
@@ -518,6 +520,7 @@ sync-revision-reuses-old-session	tests.all	api_sync_export_test.test.sync revisi
 systemd-peer-socket-is-the-first	src.root	daemon.systemd.test.the sockets of systemd are divided by their port, in any order
 systemd-second-api-socket-lost	src.root	daemon.systemd.test.the sockets of systemd are divided by their port, in any order
 thread-for-each-start	tests.all	restore_test.test.many torrents come back a few at a time and in the order of the queue
+threadpool-ignores-bound-device	src.root	io.dns_threadpool.test.threadpool refuses new system lookups after a live Linux device binding
 torrent-file-ends-with-newline	tests.all	bep52_torrents_test.test.v2 and hybrid torrents load or fail as in libtorrent
 torrent-id-used-again	src.root	io.event_loop.test.event loop supports high torrent counts with hashed lookup and slot reuse
 torrent-size-unlimited	src.root	torrent.session.test.file lengths whose sum does not fit are an error
@@ -621,6 +624,7 @@ v2-zero-root-accepted	src.root	torrent.file_tree.test.a file tree whose names ca
 varlink-accepts-wrong-link	src.root	io.dns_varlink.test.c-ares Varlink rejects malformed frames and picks the requested interface
 varlink-downgrades-nxdomain	src.root	io.dns_varlink.test.c-ares fallback distinguishes an absent Varlink method from a resolver refusal
 varlink-downgrades-partial-reply	src.root	io.dns_varlink.test.c-ares Varlink handles short stream completions and never downgrades partial replies
+varlink-uses-down-link	src.root	io.dns_varlink.test.c-ares Varlink checks link state even when a down device still has an index
 waiting-candidate-forgotten	src.root	io.event_loop.test.peer candidates persist when connection capacity is exhausted
 waiting-peers-not-woken	tests.all	peer_rules_test.test.blocks whose request could not be sent are requested again
 waiting-recheck-never-reads	tests.all	recheck_test.test.the rechecks of many torrents share a limit of pieces for each pass

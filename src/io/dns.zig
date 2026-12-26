@@ -1,9 +1,8 @@
 //! DNS resolution for the Varuna daemon.
 //!
-//! The HTTP and UDP executors select a backend at compile time. The default
-//! uses getaddrinfo on background threads. The c-ares and custom backends use
-//! resolver types parameterized by the IO backend, allowing them to open and
-//! bind their own DNS sockets through the shared event loop.
+//! On Linux the daemon prefers systemd-resolved over Varlink, falling back
+//! to c-ares on the shared event loop. Other targets default to getaddrinfo
+//! on background threads. Both executors share the same build-time choice.
 //!
 //! Standalone callers also have a thread-safe DnsResolver and resolveOnce.
 
@@ -20,6 +19,12 @@ pub const backend_tag = build_options.dns_backend;
 pub const uses_cares = backend_tag == .c_ares or backend_tag == .varlink;
 pub const varlink = @import("dns_varlink.zig");
 
+/// Linux getaddrinfo owns its sockets. Never submit a bound device's
+/// hostname to it, even before the next periodic interface health check.
+pub fn blocksSystemLookup(source: ?*const bound_socket.Source) bool {
+    return @import("builtin").os.tag == .linux and source != null and source.?.device != null;
+}
+
 fn needsBindingWarning(resolver: @TypeOf(backend_tag), source: *const bound_socket.Source) bool {
     return resolver == .threadpool and source.isSet();
 }
@@ -28,8 +33,11 @@ fn needsBindingWarning(resolver: @TypeOf(backend_tag), source: *const bound_sock
 pub fn reportBinding(source: *const bound_socket.Source, history: *StatusLog, now: i64) void {
     const log = std.log.scoped(.dns);
     if (needsBindingWarning(backend_tag, source)) {
-        const message = history.add(now, .warning, "Varuna cannot apply {f} to system DNS. Hostname lookups may go outside your VPN. " ++
-            "To bind DNS, build with -Ddns=c_ares or -Ddns=custom and use a DNS server reachable through the selected network.", .{source.*});
+        const message = if (blocksSystemLookup(source))
+            history.add(now, .warning, "Varuna disabled system DNS for {f}. This build cannot bind getaddrinfo. Use the Linux default (-Ddns=varlink) for hostname lookups.", .{source.*})
+        else
+            history.add(now, .warning, "Varuna cannot apply {f} to system DNS. Hostname lookups may go outside your VPN. " ++
+                "To bind DNS, build with -Ddns=c_ares or -Ddns=custom and use a DNS server reachable through the selected network.", .{source.*});
         log.warn("{s}", .{message});
     } else if (backend_tag == .threadpool) {
         const message = history.add(now, .info, "Torrent network binding removed. The system DNS binding warning no longer applies.", .{});
@@ -93,8 +101,8 @@ const backend = switch (build_options.dns_backend) {
 /// Thread-safe DNS resolver with TTL-based caching.
 ///
 /// The underlying implementation is selected at build time:
-/// - threadpool: `getaddrinfo` on a background thread (default)
-/// - c-ares: standalone resolver with an epoll wait, separate from the daemon adapter
+/// - threadpool and custom: `getaddrinfo` on a background thread
+/// - c_ares and varlink: standalone c-ares with an epoll wait, separate from the daemon adapter
 ///
 /// Both backends have identical semantics:
 /// - Numeric IPs (IPv4/IPv6) are parsed inline with no syscall
@@ -117,7 +125,7 @@ pub const resolveOnce = backend.resolveOnce;
 ///
 /// **`source`**: `network.bind_device` and `network.bind_address`. The c-ares
 /// and the custom backend bind all their sockets to it. The threadpool backend
-/// (the build default) cannot: `getaddrinfo` makes its own sockets. All of them
+/// cannot apply the binding because `getaddrinfo` makes its own sockets. All of them
 /// prefer addresses of the family that `source` can reach. Borrowed.
 ///
 /// **`ttl_bounds`**: floor/cap applied to authoritative DNS TTLs (c-ares
@@ -231,6 +239,7 @@ test "system DNS warns only for a torrent interface or source address" {
         try Source.init("lo", "::1"),
     }) |source| {
         try std.testing.expect(needsBindingWarning(.threadpool, &source));
+        try std.testing.expect(!needsBindingWarning(.varlink, &source));
         try std.testing.expect(!needsBindingWarning(.c_ares, &source));
         try std.testing.expect(!needsBindingWarning(.custom, &source));
     }

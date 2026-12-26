@@ -16,6 +16,9 @@ const net = @import("net_compat");
 const posix = @import("posix_compat");
 const sync = @import("sync_compat");
 const thread = @import("thread_compat");
+const dns_backend = @import("build_options").dns_backend;
+const system_dns = dns_backend == .threadpool;
+const resolved_socket = "/run/systemd/resolve/io.systemd.Resolve";
 
 const Kind = enum { http_tracker, udp_tracker, web_seed, torrent_url, tcp_peer, utp_peer, metadata, dht };
 
@@ -301,17 +304,21 @@ const Daemon = struct {
 
     /// New torrents that together lead to every kind of connection.
     fn addBatch(self: *Daemon) !void {
+        try self.addBatchAt("server.test", "127.0.0.1", "[::1]");
+    }
+
+    fn addBatchAt(self: *Daemon, host: []const u8, v4: []const u8, v6: []const u8) !void {
         self.batches += 1;
         self.udp_hashes.clearRetainingCapacity();
-        const server = try self.shell.fmt("//server.test:{d}", .{port});
+        const server = try self.shell.fmt("//{s}:{d}", .{ host, port });
         const trackers = [_][]const u8{
             try self.shell.fmt("http:{s}/announce", .{server}),
             try self.shell.fmt("udp:{s}/announce", .{server}),
             // With a bind address, one of each pair is out of reach.
-            try self.shell.fmt("http://127.0.0.1:{d}/announce", .{port}),
-            try self.shell.fmt("http://[::1]:{d}/announce", .{port}),
-            try self.shell.fmt("udp://127.0.0.1:{d}/announce", .{port}),
-            try self.shell.fmt("udp://[::1]:{d}/announce", .{port}),
+            try self.shell.fmt("http://{s}:{d}/announce", .{ v4, port }),
+            try self.shell.fmt("http://{s}:{d}/announce", .{ v6, port }),
+            try self.shell.fmt("udp://{s}:{d}/announce", .{ v4, port }),
+            try self.shell.fmt("udp://{s}:{d}/announce", .{ v6, port }),
         };
         const save_path = try harness.urlEncode(self.shell, self.config.data_dir);
         const web_seed = try self.shell.fmt("http:{s}/files/", .{server});
@@ -357,7 +364,7 @@ const trouble = "No peers, trackers, web seeds or DHT until it works again";
 const recovery = "works again\n";
 
 /// Each group gets its own network, hosts file and daemon directories.
-pub const Group = enum { address, webapi, peers };
+pub const Group = enum { address, webapi, peers, dns };
 
 pub fn run(shell: *Shell, dir: []const u8, group: Group) !void {
     if (builtin.os.tag != .linux) {
@@ -385,7 +392,7 @@ fn runInside(shell: *Shell, dir: []const u8, group: Group) !void {
     try shell.writeFile(hosts_file, hosts);
     try mountOver(hosts_file, "/etc/hosts");
     const nsswitch = try shell.path(&.{ dir, "nsswitch.conf" });
-    try shell.writeFile(nsswitch, "hosts: files\n");
+    try shell.writeFile(nsswitch, if (group == .dns) "hosts: files dns\n" else "hosts: files\n");
     try mountOver(nsswitch, "/etc/nsswitch.conf");
     // This service has the hosts file of the machine.
     if (shell.fileExists("/run/nscd/socket")) {
@@ -393,7 +400,11 @@ fn runInside(shell: *Shell, dir: []const u8, group: Group) !void {
         try shell.makePath(empty);
         try mountOver(empty, "/run/nscd");
     }
+    // A pathname socket survives unshare(CLONE_NEWNET). Never ask the host's
+    // resolver to handle names or interface indices from the test network.
+    if (shell.fileExists(resolved_socket)) try mountOver(hosts_file, resolved_socket);
     switch (group) {
+        .dns => try runDnsOutage(shell, dir),
         .address => try runMissingAddress(shell, dir, try Witness.start()),
         .webapi => {
             // Torrent traffic is bound to a different interface from the WebAPI.
@@ -429,8 +440,15 @@ fn runTransports(shell: *Shell, dir: []const u8, witness: *Witness) !void {
         try daemon.start();
         defer daemon.process.stop();
         errdefer daemon.process.printLogs();
-        try daemon.addBatch();
-        try witness.expect(allKinds(transport), source, daemon.udp_hashes.items);
+        var wanted = allKinds(transport);
+        if (system_dns and device != null) {
+            // getaddrinfo cannot bind. Only numeric destinations work in this
+            // configuration, and all built-in DHT bootstrap nodes are names.
+            try daemon.waitForLog("disabled system DNS", 1);
+            try daemon.addBatchAt("127.0.0.1", "127.0.0.1", "[::1]");
+            wanted.remove(.dht);
+        } else try daemon.addBatch();
+        try witness.expect(wanted, source, daemon.udp_hashes.items);
         if (source != null) try daemon.waitForLog("is not contacted: BindAddressFamily", 2);
         if (try daemon.logged(trouble) > 0) return error.UnexpectedTrouble;
         if (transport == .utp_only) {
@@ -683,6 +701,166 @@ fn runMissingDevice(shell: *Shell, dir: []const u8, witness: *Witness) !void {
     try daemon.waitForLog("TCP listener started", 2);
     try daemon.waitForLog("uTP listener started", 2);
     try witness.expectNothing(3);
+}
+
+/// Both interfaces can reach the same DNS server and trackers. The kernel
+/// prefers home0. Capture outgoing packets so a failed connection and even a
+/// single datagram count, whether or not anything receives them.
+fn runDnsOutage(shell: *Shell, dir: []const u8) !void {
+    const linux = std.os.linux;
+    const neighbour = try Neighbour.create(shell);
+    try neighbour.connect("home0", 1);
+    try neighbour.connect("vpn0", 2);
+    // The mount inherited from the host describes its network namespace.
+    if (linux.errno(linux.mount("sysfs", "/sys", "sysfs", linux.MS.RDONLY, 0)) != .SUCCESS) return error.MountFailed;
+    const resolv_file = try shell.path(&.{ dir, "resolv.conf" });
+    try shell.writeFile(resolv_file, "nameserver 192.0.2.53\n");
+    try mountOver(resolv_file, "/etc/resolv.conf");
+    try routes(shell, "home0", 1);
+    try routes(shell, "vpn0", 2);
+
+    const eth_p_all = std.mem.nativeToBig(u16, 3);
+    const fd = try posix.socket(linux.AF.PACKET, posix.SOCK.DGRAM | posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK, eth_p_all);
+    defer posix.close(fd);
+    const home = try linkNumber(shell, "home0");
+    const vpn = try linkNumber(shell, "vpn0");
+    var daemon: Daemon = try .create(shell, dir, "outage", .{ .device = "vpn0" });
+    // Where the system service exists, replace its masked endpoint with a
+    // private listener and drop it mid-request. Other hosts start with the
+    // service absent. Both paths must send real, device-bound DNS packets.
+    var listener: ?posix.fd_t = null;
+    defer if (listener) |server| posix.close(server);
+    if (dns_backend == .varlink and shell.fileExists(resolved_socket)) {
+        const path = try shell.path(&.{ dir, "resolved" });
+        const addr = try net.Address.initUnix(path);
+        const server = try posix.socket(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, 0);
+        listener = server;
+        try posix.bind(server, &addr.any, addr.getOsSockLen());
+        try posix.listen(server, 16);
+        try mountOver(path, resolved_socket);
+    }
+    try daemon.start();
+    defer daemon.process.stop();
+    errdefer daemon.process.printLogs();
+
+    try daemon.addBatchAt("before.test", "192.0.2.10", "[2001:db8::10]");
+    if (listener) |server| {
+        try expectNativeLookup(server, vpn);
+        posix.close(server);
+        listener = null;
+    }
+    try expectVpnPackets(fd, home, vpn);
+    // Leave unanswered DNS and tracker requests in flight across both kinds
+    // of failure. Submit fresh names too, before the periodic device check.
+    try shell.exec(&.{ "ip", "link", "set", "vpn0", "down" }, .{});
+    try daemon.addBatchAt("down.test", "192.0.2.11", "[2001:db8::11]");
+    try shell.exec(&.{ "ip", "link", "del", "vpn0" }, .{});
+    try daemon.addBatchAt("gone.test", "192.0.2.12", "[2001:db8::12]");
+    try daemon.waitForLog(trouble, 1);
+    try daemon.addBatchAt("waiting.test", "192.0.2.13", "[2001:db8::13]");
+    try daemon.waitForLog("waiting.test", 1);
+    try expectVpnPackets(fd, home, null);
+
+    try neighbour.connect("vpn0", 2);
+    try routes(shell, "vpn0", 2);
+    const replacement = try linkNumber(shell, "vpn0");
+    if (replacement == vpn) return error.InterfaceIndexReused;
+    try daemon.waitForLog(recovery, 1);
+    try daemon.addBatchAt("after.test", "192.0.2.14", "[2001:db8::14]");
+    try expectVpnPackets(fd, home, replacement);
+    daemon.process.stop();
+    try expectVpnPackets(fd, home, null);
+}
+
+fn expectNativeLookup(server: posix.fd_t, vpn: i32) !void {
+    var poll = [_]std.posix.pollfd{.{ .fd = server, .events = std.posix.POLL.IN, .revents = 0 }};
+    if (try std.posix.poll(&poll, 5000) == 0) return error.NoVarlinkRequest;
+    const client = try posix.accept(server, null, null, posix.SOCK.CLOEXEC);
+    defer posix.close(client);
+    const timeout: posix.timeval = .{ .sec = 2, .usec = 0 };
+    try posix.setsockopt(client, posix.SOL.SOCKET, posix.SO.RCVTIMEO, std.mem.asBytes(&timeout));
+    var buf: [512]u8 = undefined;
+    var n: usize = 0;
+    while (n == 0 or buf[n - 1] != 0) {
+        const count = try posix.recv(client, buf[n..], 0);
+        if (count == 0) return error.IncompleteVarlinkRequest;
+        n += count;
+    }
+    const Request = struct { parameters: struct { name: []const u8, ifindex: ?i32 = null } };
+    const parsed = try std.json.parseFromSlice(Request, std.heap.page_allocator, buf[0 .. n - 1], .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    const params = parsed.value.parameters;
+    if (params.ifindex != vpn or !std.mem.eql(u8, params.name, "before.test")) return error.WrongVarlinkScope;
+    std.debug.print("Varlink lookup scoped to vpn0 (index {d}), disconnecting resolver\n", .{vpn});
+}
+
+fn routes(shell: *Shell, name: []const u8, number: u8) !void {
+    const metric = try shell.fmt("{d}", .{number});
+    for ([_][]const u8{ try shell.fmt("10.77.{d}.2", .{number}), try shell.fmt("fd77:{d}::2", .{number}) }) |via| {
+        try shell.exec(&.{ "ip", "route", "add", "default", "via", via, "dev", name, "metric", metric }, .{});
+    }
+}
+
+fn linkNumber(shell: *Shell, name: []const u8) !i32 {
+    const path = try shell.fmt("/sys/class/net/{s}/ifindex", .{name});
+    const text = try fs.cwd().readFileAlloc(shell.arena.allocator(), path, 8192);
+    return std.fmt.parseInt(i32, std.mem.trim(u8, text, "\n"), 10);
+}
+
+/// Drain the capture on every transition. With a selected index, also wait
+/// for positive evidence that the daemon is making real requests on it.
+fn expectVpnPackets(fd: posix.fd_t, home: i32, vpn: ?i32) !void {
+    const linux = std.os.linux;
+    const deadline = Shell.nowSeconds() + 15;
+    const Packet = enum { dns, tcp4, udp4, tcp6, udp6 };
+    var missing: std.EnumSet(Packet) = .full;
+    if (system_dns) missing.remove(.dns);
+    while (true) {
+        var buf: [128]u8 = undefined;
+        var from: linux.sockaddr.ll = undefined;
+        var len: posix.socklen_t = @sizeOf(linux.sockaddr.ll);
+        const n = linux.recvfrom(fd, &buf, buf.len, 0, @ptrCast(&from), &len);
+        switch (linux.errno(n)) {
+            .SUCCESS => {},
+            .AGAIN => {
+                if (vpn == null) return;
+                if (missing.count() == 0) {
+                    std.debug.print("saw IPv4 and IPv6 TCP and UDP on vpn0 (index {d}), DNS {s}\n", .{ vpn.?, if (system_dns) "disabled" else "on vpn0" });
+                    return;
+                }
+                if (Shell.nowSeconds() >= deadline) {
+                    var it = missing.iterator();
+                    while (it.next()) |kind| std.debug.print("missing on vpn0: {t}\n", .{kind});
+                    return error.Timeout;
+                }
+                var poll = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+                _ = try std.posix.poll(&poll, 100);
+                continue;
+            },
+            else => return error.ReceiveFailed,
+        }
+        if (from.pkttype != 4 or from.ifindex == 1 or n < 24) continue; // PACKET_OUTGOING, except lo
+        const v6 = switch (std.mem.bigToNative(u16, from.protocol)) {
+            0x0800 => false,
+            0x86dd => true,
+            else => continue,
+        };
+        const proto = if (v6) buf[6] else buf[9];
+        if (proto != posix.IPPROTO.TCP and proto != posix.IPPROTO.UDP) continue;
+        const header: usize = if (v6) 40 else @as(usize, buf[0] & 15) * 4;
+        if (n < header + 4) return error.ShortPacket;
+        const dest = std.mem.readInt(u16, buf[header + 2 ..][0..2], .big);
+        if (from.ifindex == home or (system_dns and dest == 53)) {
+            std.debug.print("traffic escaped on interface {d}: protocol {d}, port {d}\n", .{ from.ifindex, proto, dest });
+            return error.TrafficLeaked;
+        }
+        if (from.ifindex != vpn) continue;
+        if (dest == 53) missing.remove(.dns);
+        if (dest == port) switch (proto) {
+            posix.IPPROTO.TCP => missing.remove(if (v6) .tcp6 else .tcp4),
+            else => missing.remove(if (v6) .udp6 else .udp4),
+        };
+    }
 }
 
 fn runMissingAddress(shell: *Shell, dir: []const u8, witness: *Witness) !void {

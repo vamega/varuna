@@ -12,8 +12,7 @@ const Source = @import("bound_socket.zig").Source;
 /// Thread-safe DNS resolver with TTL-based caching and a real thread pool.
 ///
 /// Pre-spawns a small pool of worker threads that handle `getaddrinfo` calls.
-/// DNS resolution has no io_uring equivalent, so it must run on background
-/// threads. The thread pool avoids the overhead of spawning and joining an
+/// The thread pool avoids the overhead of spawning and joining an
 /// OS thread per cache miss.
 ///
 /// TTL handling: `getaddrinfo` does not expose the authoritative DNS TTL,
@@ -28,6 +27,7 @@ const Source = @import("bound_socket.zig").Source;
 ///
 /// `getaddrinfo` leaves DNS routing to the system. Varuna cannot apply
 /// `network.bind_device` or `network.bind_address` to those lookups.
+/// On Linux a device binding therefore disables cache misses.
 ///
 /// Thread safety: all public methods are safe to call from any thread.
 /// The internal cache is protected by a mutex; the job queue has its own lock.
@@ -92,6 +92,7 @@ pub const DnsResolver = struct {
         }
 
         // Cache miss: resolve via thread pool
+        if (dns.blocksSystemLookup(self.pool.source)) return error.DnsDeviceBindingUnsupported;
         const address = try self.pool.resolve(host, port);
 
         // Store in cache. getaddrinfo can't expose the authoritative
@@ -139,6 +140,7 @@ pub const DnsResolver = struct {
         }
 
         // Cache miss: submit to thread pool, return pending job
+        if (dns.blocksSystemLookup(self.pool.source)) return error.DnsDeviceBindingUnsupported;
         if (host.len > DnsJob.max_host_len) return error.HostNameTooLong;
 
         const job = try DnsJob.create();
@@ -447,6 +449,22 @@ fn resolveBlocking(allocator: std.mem.Allocator, host: []const u8, port: u16) !n
 }
 
 // ── Tests ────────────────────────────────────────────────
+
+test "threadpool refuses new system lookups after a live Linux device binding" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var source = try Source.init(null, null);
+    var resolver = try DnsResolver.init(a, .{ .source = &source });
+    defer resolver.deinit(a);
+    source.device = "vpn0";
+    try std.testing.expectError(error.DnsDeviceBindingUnsupported, resolver.resolve(a, "localhost", 80));
+    const result = resolver.resolveAsync("localhost", 80, -1);
+    if (result) |answer| {
+        if (answer == .pending) answer.pending.release();
+    } else |_| {}
+    try std.testing.expectError(error.DnsDeviceBindingUnsupported, result);
+    try std.testing.expect((try resolver.resolveAsync("127.0.0.1", 80, -1)) == .resolved);
+}
 
 test "threadpool resolves numeric addresses without caching" {
     try @import("dns_resolver_tests.zig").numeric(@This());

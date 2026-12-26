@@ -117,6 +117,30 @@
         .new = "pub const min_chunk_bytes = 1;",
     },
     .{
+        .name = "threadpool-ignores-bound-device",
+        .file = "src/io/dns_threadpool.zig",
+        .old = "if (dns.blocksSystemLookup(self.pool.source)) return error.DnsDeviceBindingUnsupported;\n        if (host.len",
+        .new = "if (host.len",
+    },
+    .{
+        .name = "varlink-uses-down-link",
+        .file = "src/io/dns_varlink.zig",
+        .old = "and !std.mem.eql(u8, text, \"unknown\"))",
+        .new = "and !std.mem.eql(u8, text, \"unknown\") and !std.mem.eql(u8, text, \"down\"))",
+    },
+    .{
+        .name = "dns-retries-after-interface-loss",
+        .file = "src/io/dns_cares_async.zig",
+        .old = "if (source.trouble) |err| item.result = .{ .failed = err };",
+        .new = "if (source.trouble) |err| if (item.varlink == null) { item.result = .{ .failed = err }; };",
+    },
+    .{
+        .name = "bind-device-allows-nul",
+        .file = "src/io/bound_socket.zig",
+        .old = "name.len >= max_device_len or std.mem.indexOfScalar(u8, name, 0) != null",
+        .new = "name.len >= max_device_len",
+    },
+    .{
         .name = "varlink-downgrades-nxdomain",
         .file = "src/io/dns_varlink.zig",
         .old = "reply.parameters.?.rcode == 3) return .nx_domain;",
