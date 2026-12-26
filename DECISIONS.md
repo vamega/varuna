@@ -15,6 +15,10 @@ Use [STATUS.md](STATUS.md) for the running list of completed work, next work, an
 
 ## Decision Entries
 
+### 2026-12-26 Fail closed when asynchronous ownership cannot be proved
+
+Keep wait completions alive until their terminal callback. A rejected database ticket remains rejected when allocation loses its history. Stop shutdown before freeing buffers still loaned to the backend. See the [completion report](progress-reports/2026-12-26-async-lifetimes-completion.md).
+
 ### 2026-12-26 Make torrent teardown and deferred cache release independent of allocations
 
 Scan fixed peer slots during torrent removal, since an earlier allocation failure can leave the optional membership index incomplete. Link displaced seed cache buffers through their existing wrappers until queued responses release them. See the [memory safety audit](progress-reports/2026-12-26-memory-safety-audit.md).

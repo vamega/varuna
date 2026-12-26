@@ -40,6 +40,8 @@ See [transfer allocator benchmarks](../progress-reports/2026-12-26-transfer-allo
 
 [Async memory safety audit](../progress-reports/2026-12-26-memory-safety-audit.md)
 
+[Async lifetime handoff completion](../progress-reports/2026-12-26-async-lifetimes-completion.md)
+
 ## Logging costs
 
 `zig build bench -Doptimize=fast` measures `log_logfmt`, `log_json` and

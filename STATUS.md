@@ -5,6 +5,8 @@ Update it whenever a milestone lands, the near-term backlog changes, or a new op
 
 ## Done
 
+- [Async lifetime handoff completion](progress-reports/2026-12-26-async-lifetimes-completion.md) fixes peer teardown, cache release, failed waits, simulation coverage, persistence status and shutdown buffer ownership.
+
 - [Async memory safety audit](progress-reports/2026-12-26-memory-safety-audit.md) identified peer removal and cache release failures under allocation pressure.
 
 - [Complete transfer memory and locality work](progress-reports/2026-12-26-transfer-completion.md). All selected changes and experiments are merged and full verification passed.

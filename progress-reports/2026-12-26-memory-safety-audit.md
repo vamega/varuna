@@ -1,5 +1,7 @@
 # Audit asynchronous buffer lifetimes
 
+The later [completion report](2026-12-26-async-lifetimes-completion.md) records the fixes and verification of the findings below.
+
 An independent code review traced ownership across recheck, peer removal,
 seed cache, uTP, simulated kernel loans and startup/shutdown waits.
 The review found two concrete hazards and one leak. The recheck fix
