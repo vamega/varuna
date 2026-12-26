@@ -3756,8 +3756,8 @@
     .{
         .name = "api-wider-not-noticed",
         .file = "src/rpc/listen_places.zig",
-        .old = "place.device == null and address_mod.is_unspecified(&place.address)",
-        .new = "place.device != null and address_mod.is_unspecified(&place.address)",
+        .old = "place.device == null and address_mod.isUnspecified(&place.address)",
+        .new = "place.device != null and address_mod.isUnspecified(&place.address)",
     },
     .{
         .name = "api-loopback-counts-as-remote",
