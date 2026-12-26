@@ -4,6 +4,7 @@
 const std = @import("std");
 const api = @import("api.zig");
 const settings = @import("settings.zig");
+const queue_actions = @import("queue_actions.zig");
 const preferences = @import("varuna").daemon.preferences;
 const input = @import("input.zig");
 const store = @import("store.zig");
@@ -114,6 +115,7 @@ pub const Modal = union(enum) {
     help: struct { scroll: usize = 0 },
     settings: *settings.Screen,
     manage: Manage,
+    queue: QueueControls,
     login: struct {
         fields: [2]Field = .{ .{}, .{} },
         focus: usize = 0,
@@ -177,6 +179,21 @@ pub const Manage = struct {
                 .copy_magnet => 'y',
             };
         }
+    };
+};
+
+pub const QueueControls = struct {
+    targets: Targets,
+    common: queue_actions.Common,
+    action: Action = .up,
+    share: ?ShareLimits = null,
+    problem: []const u8 = "",
+
+    pub const Action = queue_actions.Action;
+
+    pub const ShareLimits = struct {
+        fields: [2]Field = @splat(.{}),
+        focus: usize = 0,
     };
 };
 
@@ -466,6 +483,10 @@ pub const State = struct {
                 self.failures = 0;
                 self.next_sync = self.now + poll_ms;
                 try self.store.apply(data);
+                if (self.modal == .queue and self.modal.queue.share == null) {
+                    const m = &self.modal.queue;
+                    m.common = queue_actions.Common.read(&self.store, m.targets.hashes);
+                }
                 self.down_history[self.samples % history_len] = self.store.dl_speed;
                 self.up_history[self.samples % history_len] = self.store.up_speed;
                 self.samples += 1;
@@ -832,6 +853,7 @@ pub const State = struct {
             .add => |*m| if (m.focus < m.fields.len) &m.fields[m.focus] else null,
             .limits => |*m| &m.fields[m.focus],
             .pick => |*m| if (m.typing) &m.new else null,
+            .queue => |*m| if (m.share) |*share| &share.fields[share.focus] else null,
             .help, .remove, .recheck, .settings, .manage => null,
         };
     }
@@ -897,6 +919,7 @@ pub const State = struct {
                 '?' => self.modal = .{ .help = .{} },
                 'P' => try self.openSettings(),
                 'x' => try self.open_manage(),
+                'Q' => try self.open_queue(),
                 'j' => try self.move(1),
                 'k' => try self.move(-1),
                 'g' => try self.move(-@as(isize, @intCast(rows + 1000000))),
@@ -1073,6 +1096,7 @@ pub const State = struct {
             .limits => |m| if (m.targets) |t| t.deinit(self.gpa),
             .pick => |m| m.targets.deinit(self.gpa),
             .manage => |m| self.gpa.free(m.name),
+            .queue => |m| m.targets.deinit(self.gpa),
             .settings => |m| {
                 m.deinit(self.gpa);
                 self.gpa.destroy(m);
@@ -1151,7 +1175,120 @@ pub const State = struct {
             .pick => try self.pickKey(k),
             .settings => try self.settingsKey(k),
             .manage => try self.manage_key(k),
+            .queue => try self.queue_key(k),
         }
+    }
+
+    fn open_queue(self: *State) Allocator.Error!void {
+        const selection = try self.targets() orelse return;
+        self.modal = .{ .queue = .{
+            .targets = selection,
+            .common = queue_actions.Common.read(&self.store, selection.hashes),
+        } };
+    }
+
+    fn queue_key(self: *State, key_: Key) Allocator.Error!void {
+        const m = &self.modal.queue;
+        if (m.share) |*share| {
+            switch (key_) {
+                .esc => {
+                    m.share = null;
+                    m.problem = "";
+                },
+                .tab, .backtab, .up, .down => share.focus = 1 - share.focus,
+                .enter => try self.save_share_limits(),
+                else => if (share.fields[share.focus].key(key_)) {
+                    m.problem = "";
+                },
+            }
+            return;
+        }
+        const actions = std.enums.values(QueueControls.Action);
+        const row: usize = @backingInt(m.action);
+        m.problem = "";
+        if (key_ == .esc) return self.closeModal();
+        if (key_ == .up or key_.is('k')) {
+            m.action = actions[row -| 1];
+        } else if (key_ == .down or key_.is('j')) {
+            m.action = actions[@min(row + 1, actions.len - 1)];
+        } else if (key_ == .enter) {
+            try self.choose_queue();
+        } else if (key_ == .char) {
+            for (actions) |action_| {
+                if (key_.char != action_.shortcut()) continue;
+                m.action = action_;
+                return self.choose_queue();
+            }
+        }
+    }
+
+    fn choose_queue(self: *State) Allocator.Error!void {
+        const m = &self.modal.queue;
+        if (m.action.reorder_path()) |path| {
+            if (self.store.queueing == false) {
+                m.problem = "Enable queueing in server preferences (P) to change the order.";
+                return;
+            }
+            const hashes = try queue_actions.ordered_hashes(self.gpa, &self.store, m.targets.hashes, m.action);
+            defer self.gpa.free(hashes);
+            if (hashes.len == 0) {
+                m.problem = "No selected torrent can move in that direction.";
+                return;
+            }
+            try self.action(path, null, "Queue order updated.", &.{.{ .name = "hashes", .value = hashes }});
+        } else switch (m.action) {
+            .force_start, .normal_start => {
+                const forced = m.action == .force_start;
+                try self.action("torrents/setForceStart", null, if (forced) "Force start requested." else "Normal start requested.", &.{
+                    .{ .name = "hashes", .value = m.targets.hashes }, .{ .name = "value", .value = if (forced) "true" else "false" },
+                });
+            },
+            .super_seeding => {
+                const enabled = m.common.super_seeding != true;
+                try self.action("torrents/setSuperSeeding", null, if (enabled) "Super-seeding enabled." else "Super-seeding disabled.", &.{
+                    .{ .name = "hashes", .value = m.targets.hashes }, .{ .name = "value", .value = if (enabled) "true" else "false" },
+                });
+            },
+            .share_limits => {
+                m.share = .{};
+                var buf: [64]u8 = undefined;
+                if (m.common.ratio_limit) |v| {
+                    const value = std.fmt.bufPrint(&buf, "{d}", .{v}) catch
+                        std.fmt.bufPrint(&buf, "{e}", .{v}) catch unreachable;
+                    m.share.?.fields[0].set(value);
+                }
+                if (m.common.seeding_time_limit) |v|
+                    m.share.?.fields[1].set(std.fmt.bufPrint(&buf, "{d}", .{v}) catch unreachable);
+                return;
+            },
+            .up, .down, .top, .bottom => unreachable,
+        }
+        self.closeModal();
+    }
+
+    fn save_share_limits(self: *State) Allocator.Error!void {
+        const m = &self.modal.queue;
+        const share = &m.share.?;
+        const ratio_text = std.mem.trim(u8, share.fields[0].text(), " \t");
+        const time_text = std.mem.trim(u8, share.fields[1].text(), " \t");
+        const ratio = std.fmt.parseFloat(f64, ratio_text) catch std.math.nan(f64);
+        if (!std.math.isFinite(ratio) or (ratio < 0 and ratio != -1 and ratio != -2)) {
+            m.problem = "Ratio must be -2, -1, or a non-negative number.";
+            share.focus = 0;
+            return;
+        }
+        const minutes = std.fmt.parseInt(i64, time_text, 10) catch -3;
+        if (minutes < -2) {
+            m.problem = "Seeding time must be -2, -1, or whole minutes.";
+            share.focus = 1;
+            return;
+        }
+        try self.action("torrents/setShareLimits", null, "Share limits updated.", &.{
+            .{ .name = "hashes", .value = m.targets.hashes },
+            .{ .name = "ratioLimit", .value = ratio_text },
+            .{ .name = "seedingTimeLimit", .value = time_text },
+        });
+        self.closeModal();
     }
 
     fn open_manage(self: *State) Allocator.Error!void {

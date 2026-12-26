@@ -78,6 +78,10 @@ pub const Torrent = struct {
     eta: i64 = -1,
     ratio: f64 = 0,
     priority: i64 = 0,
+    force_start: ?bool = null,
+    super_seeding: ?bool = null,
+    ratio_limit: ?f64 = null,
+    seeding_time_limit: ?i64 = null,
     added_on: i64 = 0,
     amount_left: i64 = 0,
     downloaded: i64 = 0,
@@ -108,6 +112,9 @@ pub const Torrent = struct {
         }) |f| if (@field(patch, f)) |new| {
             @field(self, f) = new;
         };
+        inline for (.{ "force_start", "super_seeding", "ratio_limit", "seeding_time_limit" }) |f| {
+            if (@field(patch, f)) |new| @field(self, f) = new;
+        }
     }
 
     /// Why the torrent is in the error state, or an empty string.
@@ -144,6 +151,7 @@ pub const Store = struct {
     up_limit: i64 = 0,
     dht_nodes: i64 = 0,
     free_space: i64 = -1,
+    queueing: ?bool = null,
 
     pub fn init(gpa: Allocator) Store {
         return .{ .gpa = gpa };
@@ -203,6 +211,7 @@ pub const Store = struct {
         if (s.up_rate_limit) |v| self.up_limit = v;
         if (s.dht_nodes) |v| self.dht_nodes = v;
         if (s.free_space_on_disk) |v| self.free_space = v;
+        if (s.queueing) |v| self.queueing = v;
         self.rid = data.rid;
     }
 

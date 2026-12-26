@@ -205,7 +205,7 @@ const Context = struct {
             .{ "↑↓", "move" },
         } else switch (s.pane) {
             .sidebar => &.{ .{ "j/k", "choose" }, .{ "enter", "to list" }, .{ "/", "search" }, .{ "tab", "pane" } },
-            .torrents => &.{ .{ "space", "pause/resume" }, .{ "a", "add" }, .{ "d", "remove" }, .{ "/", "search" }, .{ "P", "settings" }, .{ "x", "actions" }, .{ "s", "sort" }, .{ "m", "mark" }, .{ "c", "category" }, .{ "t", "tags" }, .{ "b", "limits" }, .{ "[ ]", "details" }, .{ "q", "quit" } },
+            .torrents => &.{ .{ "space", "pause/resume" }, .{ "a", "add" }, .{ "d", "remove" }, .{ "/", "search" }, .{ "P", "settings" }, .{ "x", "actions" }, .{ "Q", "queue" }, .{ "s", "sort" }, .{ "m", "mark" }, .{ "c", "category" }, .{ "t", "tags" }, .{ "b", "limits" }, .{ "[ ]", "details" }, .{ "q", "quit" } },
             .details => if (s.tab == .files)
                 &.{ .{ "space", "skip/want" }, .{ "+/-", "priority" }, .{ "[ ]", "tab" }, .{ "esc", "back" } }
             else
@@ -910,6 +910,7 @@ const Context = struct {
             .none => {},
             .settings => unreachable,
             .manage => |*m| self.manage(win, m),
+            .queue => |*m| self.queue_controls(win, m),
             .help => |*m| self.help(win, &m.scroll),
             .login => |*m| {
                 const in = self.dialog(win, "Sign in", 64, 10, false);
@@ -1010,6 +1011,60 @@ const Context = struct {
             _ = put(line, 7, 0, action_.label(), pen.on(.{}), in.width -| 9);
         }
         self.keys(in, in.height -| 1, &.{ .{ "enter", "choose" }, .{ "esc", "back" } });
+    }
+
+    fn queue_controls(self: *Context, win: Window, m: *model.QueueControls) void {
+        const t = self.theme;
+        if (m.share) |*share| {
+            const in = self.dialog(win, "Share limits", 76, 11, false);
+            self.targetName(in, m.targets);
+            _ = put(in, 3, 1, "-2 uses the server default. -1 means unlimited.", t.dim(), in.width -| 5);
+            for ([_][]const u8{ "Ratio", "Seeding time (min)" }, &share.fields, 0..) |label, *field_, i|
+                _ = self.field(self.labelled(in, 3 + i, label, share.focus == i), field_, share.focus == i, "Mixed or unavailable");
+            if (m.problem.len != 0) _ = put(in, 3, 6, m.problem, t.bad(), in.width -| 5);
+            self.keys(in, 8, &.{ .{ "enter", "set" }, .{ "tab", "next field" }, .{ "esc", "back" } });
+            return;
+        }
+
+        const actions = std.enums.values(model.QueueControls.Action);
+        const in = self.dialog(win, "Queue and seeding", 76, actions.len + 8, false);
+        self.targetName(in, m.targets);
+        const position = if (m.targets.count == 1)
+            if (self.state.store.get(m.targets.hashes[0..40].*)) |torrent| torrent.priority else 0
+        else
+            0;
+        const queue_status = if (self.state.store.queueing == false)
+            "Queueing is off"
+        else if (position > 0)
+            self.fmt("Queue position {d}", .{position})
+        else
+            "Queue";
+        const force = if (m.common.force_start) |on| (if (on) "on" else "off") else "mixed or unavailable";
+        _ = put(in, 3, 1, self.fmt("{s}  ·  Force start {s}", .{ queue_status, force }), t.dim(), in.width -| 5);
+        const limits = self.fmt("Ratio limit {s}  ·  Seeding time {s}", .{
+            self.share_limit(m.common.ratio_limit, ""), self.share_limit(m.common.seeding_time_limit, " min"),
+        });
+        _ = put(in, 3, 2, limits, t.dim(), in.width -| 5);
+        const list = sub(in, 0, 4, in.width, in.height -| 6);
+        const selected: usize = @backingInt(m.action);
+        var top: usize = 0;
+        follow(&top, selected, actions.len, list.height);
+        for (actions[top..][0..@min(list.height, actions.len - top)], top..) |action_, i| {
+            const line = row(list, i - top);
+            const pen: Pen = .{ .theme = t, .selected = i == selected, .focused = true };
+            pen.start(line);
+            _ = put(line, 3, 0, self.fmt("{c}", .{action_.shortcut()}), pen.on(bold(t.accent())), 1);
+            _ = put(line, 7, 0, action_.label(m.common.super_seeding == true), pen.on(.{}), in.width -| 9);
+        }
+        if (m.problem.len != 0) _ = put(in, 3, in.height -| 2, m.problem, t.bad(), in.width -| 5);
+        self.keys(in, in.height -| 1, &.{ .{ "enter", "choose" }, .{ "esc", "back" } });
+    }
+
+    fn share_limit(self: *Context, value: anytype, suffix: []const u8) []const u8 {
+        const n = value orelse return "mixed or unavailable";
+        if (n == -2) return "server default";
+        if (n == -1) return "unlimited";
+        return self.fmt("{d}{s}", .{ n, suffix });
     }
 
     fn preferences(self: *Context, win: Window, m: *settings.Screen) void {
@@ -1153,6 +1208,7 @@ const Context = struct {
             .{ "R", "ask the trackers for peers" },
             .{ "c t", "category, tags" },
             .{ "b", "speed limits" },
+            .{ "Q", "queue and seeding controls" },
             .{ "", "Files tab" },
             .{ "space", "skip the file, or want it again" },
             .{ "+ -", "priority: skip, normal, high, max" },

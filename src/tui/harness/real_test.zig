@@ -106,6 +106,7 @@ const Test = struct {
         try self.details(torrents[2], daemon, content);
         try self.hostileName(torrents[1]);
         try self.arrived(daemon, content, evil_name);
+        try self.queue_and_seeding();
         try self.sizes();
         try self.remove(torrents[0], daemon);
         try self.slowDaemon();
@@ -383,6 +384,31 @@ const Test = struct {
         for ([_][]const u8{ "\x1b]0;owned", "evil\x1b", "\x1b[2J\x1b]0" }) |bad| {
             if (std.mem.indexOf(u8, p.raw.items, bad) != null) return error.EscapeSequenceReachedTheTerminal;
         }
+    }
+
+    fn queue_and_seeding(self: *Test) !void {
+        const p = self.p.?;
+        self.step("reorder a torrent in all four directions");
+        try p.run("/ \"big file\" wait:\"1 of 3\" enter");
+        try p.run("P wait:\"Default save path\" ] ] enter w wait:\"Preferences applied.\" esc");
+        try p.run("Q wait:\"Queue position 1\" b wait:\"Queue order updated.\"");
+        try p.run("Q wait:\"Queue position 3\" t wait:\"Queue order updated.\"");
+        try p.run("Q wait:\"Queue position 1\" d wait:\"Queue order updated.\"");
+        try p.run("Q wait:\"Queue position 2\" u wait:\"Queue order updated.\"");
+        try p.run("Q wait:\"Queue position 1\"");
+
+        self.step("force start and restore normal start");
+        try p.run("f wait:\"Force start requested.\" Q wait:\"Force start on\"");
+        try p.run("n wait:\"Normal start requested.\" Q wait:\"Force start off\"");
+
+        self.step("enable and disable super-seeding");
+        try p.run("s wait:\"Super-seeding enabled.\" Q wait:\"Disable super-seeding\"");
+        try p.run("s wait:\"Super-seeding disabled.\" Q wait:\"Enable super-seeding\"");
+
+        self.step("set both share limits and verify the daemon reports them");
+        try p.run("l ctrl-u \"100.5\" tab ctrl-u \"600\" enter wait:\"Share limits updated.\"");
+        try p.run("Q wait:\"Ratio limit 100.5\" wait:\"Seeding time 600 min\" esc");
+        try p.run("P wait:\"Default save path\" ] ] enter w wait:\"Preferences applied.\" esc esc");
     }
 
     fn sizes(self: *Test) !void {

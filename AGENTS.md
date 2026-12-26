@@ -159,6 +159,8 @@ Press `P` for [server preferences](progress-reports/2026-12-25-tui-server-prefer
 
 Press `x` for [actions on the selected torrent](progress-reports/2026-12-25-tui-torrent-actions.md). Use `n` to rename, `m` to move its data, `e` to export, or `y` to copy its magnet link.
 
+Press `Q` for [queue and seeding controls](progress-reports/2026-12-25-tui-queue-seeding.md) on the current torrent or the marked torrents.
+
 These steps start a second build with `-Dtui=client` or `-Dtui=harness`, so other builds never fetch or compile the terminal packages. `zig build test` does not include them. Draw text only through `put` in `render.zig`: it removes escape sequences from names that strangers chose.
 
 Rules:
