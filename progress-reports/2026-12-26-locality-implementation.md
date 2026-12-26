@@ -342,3 +342,112 @@ to 0.195 s and throughput from 172 to 190 MiB/s. Step 9 followed a
 397 MiB/s median at step 8, but the paired speed differences ranged from
 −79% to +88% with median −13%, and median paired CPU change was zero.
 Host load rose from 17 to 33 during the rotation. Retest that pair.
+
+## Integrated comparison
+
+The last release build at `05bb36d8` includes the concurrent logging and
+terminal changes from main. All six orders of the original, optimization
+series alone and integrated build ran twice per transport on CPUs 0–3.
+All 72 files matched. The load average ranged around 30–40 again.
+
+| Metric | Original | Step 12 alone | Integrated |
+|---|---:|---:|---:|
+| TCP MiB/s | 126.6 | 177.8 | 189.5 |
+| TCP CPU s | 0.285 | 0.185 | 0.190 |
+| TCP peak MiB, seed / leech | 30.33 / 31.15 | 30.41 / 31.55 | 30.87 / 32.23 |
+| uTP MiB/s | 34.6 | 41.8 | 44.8 |
+| uTP CPU s | 1.165 | 1.030 | 1.010 |
+| uTP peak MiB, seed / leech | 105.31 / 103.68 | 35.08 / 33.07 | 35.45 / 33.56 |
+
+The integrated build consumed less CPU than the original in every group.
+It transferred faster in 12 of 12 TCP and 8 of 12 uTP groups. TCP leecher
+peak RSS was higher in all 12 groups. This is a consistent tradeoff.
+Nine additional allocation-profiled transfers gave 181 calls per 64 MiB
+uTP upload. For the full counts see the [integrated census](../perf/libc-allocations.md#calls-in-the-integrated-build).
+
+The complete set includes 1,072 timed transfers and 27 separately profiled
+transfers. All passed byte comparison. The raw archive contains the CSV
+rows and versions, modified measurement drivers, allocator probe, isolated
+workloads and build verification summaries. Compare within a run. Do not
+sum independent RSS experiments.
+
+## Verification
+
+Two completed runs of `JOBS=2 zig build verify` passed all 38 default
+checks, including the syscall check, peer scenarios, and WebAPI parity.
+The last run used `05bb36d8`. Another main change drained tracker sockets
+at shutdown. On the combined tree `2569daaa`, the uTP, tracker-shutdown
+and mutation filters passed 280 tests with 5 skipped, plus all 24 short
+simulation seeds. The tracker change arrived after the release builds.
+These loopback transfers disabled trackers.
+
+Two ten-minute simulations passed 648 seeds through step 6 and 179
+through step 9. In scratch copies the corresponding focused tests also
+caught 14 deliberately seeded faults, including early reclamation, bad
+window admission, partial-frame corruption and stale peer deadlines.
+This was a targeted check, not the full mutation suite.
+
+## Runs to repeat on a quiet host
+
+The one-minute load average exceeded 40 on this 12-thread machine. Keep the call
+counts, sizes, checked payloads and copy counts. Treat throughput and CPU
+rankings as provisional. No run here certifies swarm throughput or fairness.
+
+1. Compare the original with the shipped build over both transports first.
+   Repeat the last two changes on one fixture to separate the effect of
+   the send window from the queue cursor. Check aggregate CPU per GiB and
+   process peaks alongside the speed of each transfer.
+2. Repeat the reversals on TCP at steps 6, 7, 8 and 9, and on uTP at steps
+   4, 7, 9 and 10. Include the longer TCP fixture for file lookup. Check
+   the upload limit with slow receivers and many peers. Single-peer
+   transfers never filled both budgets.
+3. Repeat the three allocator timings in rotation on idle CPUs before
+   considering a new default. A longer add/remove cycle should measure steady and
+   post-churn RSS. Do not use the counting library for timing.
+
+Use the local binaries in `perf/output/locality-implementation` and
+`zig-out/bin/varuna-tools` in the main checkout. The measurement archive
+contains the driver patches and version key for rebuilding them if the
+ignored output directory is cleaned. In the main checkout enter
+`nix develop .#performance-tools`. Confirm there are no competing builds
+or large transfers and record `uptime` before and after. Use the same CPU
+set for all variants. This balanced sequence gives 12 fresh pairs per
+build and transport. The driver runs a byte comparison for every pair.
+
+```sh
+export AUDIT_ROOT="$PWD/perf/output/locality-implementation"
+order=s0,s12,s13,s13,s12,s0,s12,s13,s0,s0,s13,s12,s13,s0,s12,s12,s0,s13
+export AUDIT_ARMS="$order,$order"
+set -o pipefail
+AUDIT_MODE=tcp_only AUDIT_LENGTH=65536 taskset -c 0-3 \
+  "$AUDIT_ROOT/matched/bin/varuna-automation" perf-history 2>&1 | grep -E '^(case |audit |\$ cmp )'
+AUDIT_MODE=utp_only AUDIT_LENGTH=1048576 taskset -c 0-3 \
+  "$AUDIT_ROOT/matched/bin/varuna-automation" perf-history 2>&1 | grep -E '^(case |audit |\$ cmp )'
+```
+
+Here `s0` is the original, `s12` the optimization series and `s13` the
+build at `05bb36d8` including logging and terminal integration. To repeat
+the four builds from the step 12 table use the following order in the
+same commands.
+
+```sh
+order=s0,s10,s12,s11,s10,s11,s0,s12,s11,s12,s10,s0,s12,s0,s11,s10
+export AUDIT_ARMS="$order,$order,$order"
+```
+
+For any two adjacent steps replace the order with eight alternating
+groups in ABBA, BAAB order, e.g. `s6,s7,s7,s6,s7,s6,s6,s7` four times.
+For the allocator check use `alloc-perf/bin/varuna-automation` under
+the same root with `jemalloc` and `mimalloc` set to the paths in the
+corresponding `.lib` files. Leave `libc` unset. Use this order on both transports.
+
+```sh
+export jemalloc="$(cat "$AUDIT_ROOT/jemalloc.lib")"
+export mimalloc="$(cat "$AUDIT_ROOT/mimalloc.lib")"
+unset libc
+export AUDIT_ARMS="$(grep '^case tcp_only ' "$AUDIT_ROOT/allocator.ab" | cut -d' ' -f3 | paste -sd, -)"
+```
+
+If a drop repeats, alternate the builds again with a longer payload and
+profile the affected path before attributing the difference to a specific
+change.

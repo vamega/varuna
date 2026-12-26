@@ -4,15 +4,42 @@ Measured on December 26, 2026, Linux x86-64, Zig 0.17.1 fast, system
 BoringSSL and c-ares. See the [change-by-change transfer measurements](../progress-reports/2026-12-26-locality-implementation.md)
 for payloads, CPU timing and caveats.
 
+## Calls in the integrated build
+
+Use these figures for the release build with all twelve changes and
+the concurrent logging and terminal changes at `05bb36d8`. Three
+additional fresh pairs per configuration, nine byte comparisons.
+Each transfer carried 64 MiB. Counts include library activity and
+progress polling. All rows are medians. Requested bytes include
+repeated use of the same storage.
+
+| Operation | Allocation and resize calls | Requested MiB |
+|---|---:|---:|
+| TCP through first API login | 14,449 | 38.32 |
+| uTP through first API login | 14,453 | 46.78 |
+| Settled seed, one second | 0 | 0 |
+| 100 one-torrent list requests, 64 KiB pieces | 1,100 | 1.48 |
+| TCP upload, 64 KiB pieces | 2,065 | 0.43 |
+| TCP download, 64 KiB pieces | 7,360 | 65.30 |
+| TCP upload, 1 MiB pieces | 145 | 0.04 |
+| TCP download, 1 MiB pieces | 636 | 64.81 |
+| uTP upload, 1 MiB pieces | 181 | 4.16 |
+| uTP download, 1 MiB pieces | 1,150 | 65.49 |
+
+In short, a quiet seed can make no calls over a short interval.
+Transfers still allocate frequently, especially for small pieces.
+The separate measurements below identify callers and isolate the
+effect of changing the uTP framing path.
+
 ## Which allocator owns what
 
 There are two direct uses of `std.heap.c_allocator` under `src/`.
 
-- `src/main.zig:17` chooses the root allocator. Debug runs use the leak
+- `src/main.zig:33` chooses the root allocator. Debug runs use the leak
   checker. All other daemon builds pass the C allocator down through
-  configuration, the manager and the event loop. `src/main.zig:19,48`
-  uses arenas for arguments and the startup summary.
-- `src/sim/daemon/world.zig:33` selects it for the simulator.
+  configuration, the manager and the event loop. `src/main.zig:35,70,163`
+  uses arenas for arguments, the startup summary and preferences.
+- `src/sim/daemon/world.zig:34` selects it for the simulator.
 
 The allocator is passed by value. A call to `self.allocator.create(T)`
 can therefore reach malloc with no mention of libc in that file.
@@ -22,11 +49,11 @@ and resident bytes are four different measurements.
 
 | Lifetime | Storage in use | Evidence in the code |
 |---|---|---|
-| Whole daemon | Fixed peer and completion storage, small send bitmap, per-client base slabs | `src/io/event_loop.zig:562–600`, `src/io/buffer_pools.zig:425,511`, `src/rpc/server.zig:1023` |
+| Whole daemon | Fixed peer and completion storage, small send bitmap, per-client base slabs and log queues | `src/io/event_loop.zig:562–600`, `src/io/buffer_pools.zig:425,511`, `src/rpc/server.zig:1023`, `src/io/log_output.zig:20` |
 | Recycled across transfers | uTP packet slabs, size classes for upload pieces, message and vectored send pools, optional huge-page cache | `src/net/utp_packet_pool.zig:204`, `src/io/buffer_pools.zig:13,174,271` |
 | One parsed torrent or batch | Session arena, temporary parse tree, queued SQLite writer batch | `src/torrent/session.zig:83–89`, `src/storage/torrent_store_writer.zig:59,104,147` |
 | One API operation | Request slab and bounded spills, separate arenas for list and sync walks, growable output writer | `src/rpc/scratch.zig:73`, `src/rpc/torrent_list.zig:46,65,210`, `src/rpc/sync.zig:121`, `src/rpc/body_stream.zig:49` |
-| Independent asynchronous lifetimes | Download payload, block state, attribution, read/write completions and file-pool requests | `src/io/downloading_piece.zig:303–337`, `src/io/peer_policy.zig:1706`, `src/io/disk_io.zig:228`, `src/io/data_files.zig:428` |
+| Independent asynchronous lifetimes | Download payload, block state, attribution, read/write completions and file-pool requests | `src/io/downloading_piece.zig:303–337`, `src/io/peer_policy.zig:1709`, `src/io/disk_io.zig:234`, `src/io/data_files.zig:428` |
 | Variable queues and worker results | Per-socket application stream, growing lists and tables, Merkle work buffers and returned hashes | `src/net/utp.zig:581`, `src/io/hasher.zig:457–475` |
 
 ## Allocation census
@@ -107,10 +134,10 @@ not fall by 64 MiB. Those allocations previously overlapped very little.
 The TCP upload counts stayed at 2,065 and 145. TCP download counts were
 7,386 and 632. The uTP leecher counted 1,391 calls, up from 1,104. Median
 leecher progress polls increased from 51 to 70 as the host slowed.
-This experiment measures all traffic in each window. It cannot isolate peer work from polling by
-subtracting one arbitrary constant.
+This experiment measures all traffic in each window. Polling accounts
+for a variable share of the total.
 
-See `src/net/utp.zig:581–597`, `src/io/utp_handler.zig:739–751,784–802`
+See `src/net/utp.zig:581–597`, `src/io/utp_handler.zig:740–751,784–801`
 and `src/io/seed_handler.zig:179`.
 
 ## Where to specialize next
