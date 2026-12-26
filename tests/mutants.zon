@@ -165,6 +165,12 @@
         .new = "            for (self.peers[0..0], 0..) |*peer, i| {",
     },
     .{
+        .name = "metrics-read-torn-status",
+        .file = "src/io/process_memory.zig",
+        .old = "const end = std.mem.lastIndexOfScalar(u8, bytes, '\\n') orelse return null;",
+        .new = "const end = bytes.len;",
+    },
+    .{
         .name = "metrics-token-optional",
         .file = "src/rpc/auth.zig",
         .old = "const expected = configured orelse return false;",

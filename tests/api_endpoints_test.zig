@@ -1078,4 +1078,24 @@ test "runtime metrics are read-only, aggregate and repeatable with either creden
     var tiny: [64]u8 = undefined;
     var small = std.heap.FixedBufferAllocator.init(&tiny);
     try t.expectEqual(500, handler.handle(small.allocator(), req).status);
+
+    // A delayed procfs read must never hold the client for a second retry.
+    el.clock = .simAtMs(10);
+    var memory = varuna.io.process_memory.Sampler(SimIO){ .io = &el.io };
+    defer memory.deinit();
+    handler.process_memory = &memory;
+    try el.io.setPathBytes("/proc/self/status", "Name: private-process\nVmRSS: 5 kB\nRssAnon: 4 kB\nRssFile: 1 kB\nRssShmem: 0 kB\n");
+    try t.expect(handler.handle(a, req).again);
+    req.retry = true;
+    const delayed = handler.handle(a, req);
+    defer a.free(delayed.owned_body.?);
+    try t.expectEqualStrings(first.body, delayed.body);
+    while (memory.pending) try el.io.tick(1);
+    el.clock.advanceMs(20);
+    req.retry = false;
+    const cached = handler.handle(a, req);
+    defer a.free(cached.owned_body.?);
+    try t.expect(std.mem.indexOf(u8, cached.body, "varuna_process_resident_memory_bytes 5120\n") != null);
+    try t.expect(std.mem.indexOf(u8, cached.body, "varuna_process_memory_sample_age_seconds 0.020\n") != null);
+    try t.expect(std.mem.indexOf(u8, cached.body, "private-process") == null);
 }

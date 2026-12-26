@@ -389,3 +389,25 @@ test "structured logging keeps arbitrary peer text in one record" {
         }
     }.property);
 }
+
+test "runtime metrics parse whole resident size fields in KiB and reject a partial last field" {
+    try harness.check(@src(), struct {
+        fn property(tc: *TestCase) !void {
+            const Sample = varuna.io.process_memory.Sample;
+            const anon = try tc.draw(gen.integers(u32, .{}));
+            const file = try tc.draw(gen.integers(u32, .{}));
+            const shared = try tc.draw(gen.integers(u32, .{}));
+            const total = @as(u64, anon) + file + shared;
+            var buf: [256]u8 = undefined;
+            const data = try std.fmt.bufPrint(&buf, "Name:\ttest\nVmRSS: {d} kB\nRssFile:\t{d} kB\nRssAnon:  {d} kB\nRssShmem: {d} kB\n", .{ total, file, anon, shared });
+            const sample = Sample.parse(data) orelse return error.MissingMemorySample;
+            try tc.expectEqual(total * 1024, sample.resident);
+            try tc.expectEqual(@as(u64, anon) * 1024, sample.anonymous);
+            try tc.expectEqual(@as(u64, file) * 1024, sample.file);
+            try tc.expectEqual(@as(u64, shared) * 1024, sample.shared);
+            try std.testing.expect(Sample.parse(data[0 .. data.len - 1]) == null);
+            const len = try tc.draw(gen.integers(usize, .{ .max = data.len - 1 }));
+            try std.testing.expect(Sample.parse(data[0..len]) == null);
+        }
+    }.property);
+}

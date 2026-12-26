@@ -5,6 +5,7 @@ const builtin = @import("builtin");
 const server = @import("server.zig");
 const backend = @import("../io/backend.zig");
 const RealHasher = @import("../io/hasher.zig").RealHasher;
+const Memory = @import("../io/process_memory.zig").Sample;
 const Writer = std.Io.Writer;
 const Error = Writer.Error;
 
@@ -12,13 +13,13 @@ pub const content_type = "text/plain; version=0.0.4; charset=utf-8";
 const capacity = 24 * 1024;
 const Kind = enum { gauge, counter };
 
-pub fn response(allocator: std.mem.Allocator, manager: anytype, started_at: i64) server.Response {
+pub fn response(allocator: std.mem.Allocator, manager: anytype, started_at: i64, memory: ?Memory) server.Response {
     const el = manager.shared_event_loop orelse return .{ .status = 503, .body = "Metrics unavailable" };
     // One reservation inside the normal request slab. Never send a partial
     // scrape, even on a new build that outgrows this bound.
     const storage = allocator.alloc(u8, capacity) catch return .{ .status = 500 };
     var w = Writer.fixed(storage);
-    write(&w, el, manager.count(), started_at) catch {
+    write(&w, el, manager.count(), started_at, memory) catch {
         allocator.free(storage);
         return .{ .status = 500 };
     };
@@ -67,8 +68,15 @@ fn process(w: *Writer) Error!void {
         try cpu(w, "event_loop_cpu_seconds_total", "CPU time of the thread serving the event loop, included in process CPU.", usage);
 }
 
-fn write(w: *Writer, el: anytype, sessions: usize, started_at: i64) Error!void {
+fn write(w: *Writer, el: anytype, sessions: usize, started_at: i64, memory: ?Memory) Error!void {
     if (comptime builtin.os.tag == .linux and @TypeOf(el.io) != backend.SimBackend) try process(w);
+    try metric(w, "process_memory_sample_available", .gauge, "One if the current Linux resident memory estimate is available.", @intFromBool(memory != null));
+    if (memory) |sample| {
+        try metric(w, "process_resident_memory_bytes", .gauge, "Approximate current resident set from procfs.", sample.resident);
+        try group(w, "process_resident_by_type_bytes", .gauge, "Approximate breakdown of the same resident set.", "type", .{ .anonymous = sample.anonymous, .file = sample.file, .shared = sample.shared });
+        try header(w, "process_memory_sample_age_seconds", .gauge, "Time since the start of the shared memory probe.");
+        try w.print("varuna_process_memory_sample_age_seconds 0.{d:0>3}\n", .{sample.age_ms});
+    }
     if (started_at > 0) try metric(w, "start_time_seconds", .gauge, "Unix time when the daemon initialized the WebAPI.", @intCast(started_at));
     try metric(w, "torrents", .gauge, "Torrent sessions in the daemon, including stopped sessions.", sessions);
     try metric(w, "peer_slots_used", .gauge, "Peer slots in use.", el.peer_count);

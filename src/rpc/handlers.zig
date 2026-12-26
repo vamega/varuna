@@ -46,6 +46,7 @@ pub fn ApiHandlerOf(comptime IO: type) type {
         api_password: []const u8 = "adminadmin",
         metrics_token: ?[]const u8 = null,
         started_at: i64 = 0,
+        process_memory: ?*@import("../io/process_memory.zig").Sampler(IO) = null,
 
         /// Standard CORS headers attached to every API response.
         const cors_headers = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\n";
@@ -68,7 +69,13 @@ pub fn ApiHandlerOf(comptime IO: type) type {
                     if (!self.session_store.validateSession(sid)) return .{ .status = 403, .body = "Forbidden" };
                 }
                 if (!std.mem.eql(u8, request_arg.method, "GET")) return .{ .status = 405, .extra_headers = "Allow: GET\r\n" };
-                return metrics.response(allocator, self.session_manager, self.started_at);
+                const memory = if (self.process_memory) |sampler| blk: {
+                    const el = self.session_manager.shared_event_loop orelse break :blk null;
+                    const now = el.clock.monotonicMs();
+                    if (!request_arg.retry and !el.draining and sampler.refresh(now)) return .{ .again = true };
+                    break :blk sampler.sample(now);
+                } else null;
+                return metrics.response(allocator, self.session_manager, self.started_at, memory);
             }
             var request = request_arg;
             var owned_path: ?[]u8 = null;

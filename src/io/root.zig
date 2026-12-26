@@ -9,6 +9,7 @@ pub const downloading_piece = @import("downloading_piece.zig");
 pub const disk_failure = @import("disk_failure.zig");
 pub const disk_io = @import("disk_io.zig");
 pub const data_files = @import("data_files.zig");
+pub const process_memory = @import("process_memory.zig");
 pub const file_space = @import("file_space.zig");
 pub const bound_socket = @import("bound_socket.zig");
 pub const dns = @import("dns.zig");
@@ -75,6 +76,7 @@ test {
     _ = disk_io;
     _ = data_files;
     _ = file_space;
+    _ = process_memory;
     _ = bound_socket;
     _ = dns;
     _ = dns.files;

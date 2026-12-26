@@ -345,6 +345,12 @@ fn runDaemonWithBackend(
         }
     }
 
+    // procfs cannot be read through a file mapping. No probe is started
+    // unless an authenticated metrics request needs it.
+    const sample_memory = IO == varuna.io.backend.IoUringBackend or IO == varuna.io.backend.EpollPosixBackend;
+    var memory = varuna.io.process_memory.Sampler(IO){ .io = &shared_el.io };
+    defer if (sample_memory) memory.deinit();
+
     // API handler
     var api_handler = ApiHandler{
         .session_manager = &session_manager,
@@ -354,6 +360,7 @@ fn runDaemonWithBackend(
         .api_password = cfg.daemon.api_password,
         .metrics_token = cfg.daemon.metrics_token,
         .started_at = shared_el.clock.now(),
+        .process_memory = if (sample_memory) &memory else null,
     };
     defer api_handler.sync_state.deinit();
     defer api_handler.peer_sync_state.deinit();

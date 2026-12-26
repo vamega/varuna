@@ -393,6 +393,9 @@ metadata-utp-timeout-not-told	tests.all	metadata_utp_test.test.a magnet link giv
 metadata-waits-for-a-full-daemon	tests.all	metadata_utp_test.test.in a full daemon a magnet link has one connection, and gets its metadata
 metadata-waits-for-a-udp-socket	tests.all	metadata_utp_test.test.a magnet link gives up when there can be no UDP socket
 metainfo-seeds-of-one-kind	src.root	torrent.metainfo.test.parse httpseeds
+metrics-lost-on-listener-stop	src.root	io.event_loop.test.runtime metrics keep payload and packet pressure after removal and listener replacement
+metrics-read-torn-status	tests.properties.all	parsers.test.runtime metrics parse whole resident size fields in KiB and reject a partial last field
+metrics-token-optional	tests.all	api_endpoints_test.test.runtime metrics are read-only, aggregate and repeatable with either credential
 misplaced-file-trusted	tests.all	restore_test.test.a torrent whose file is outside its folder stops and names both paths
 missing-disk-ignored	tests.all	restore_test.test.a missing disk stops a download that has no finished piece yet
 missing-file-ignored	tests.all	restore_test.test.a torrent stops if one file with finished pieces is gone

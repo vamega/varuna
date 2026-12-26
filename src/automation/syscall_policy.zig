@@ -250,6 +250,14 @@ fn work(shell: *Shell, dir: []const u8, trace_dir: []const u8) !void {
         // strace makes this slow: 60 to 150 s on a busy machine.
         try node.waitForProgress(1, 450);
         try fixture.expectIn(shell, node.data_dir);
+        // Include the on-demand procfs sample in the daemon syscall trace.
+        const report = try harness.apiGet(shell, node.config.ports.api, node.sid, "/metrics");
+        defer shell.allocator.free(report);
+        const received = "varuna_payload_received_bytes_total ";
+        const start = (std.mem.indexOf(u8, report, "\n" ++ received) orelse return error.NoPayloadMetric) + 1 + received.len;
+        const end = std.mem.indexOfScalarPos(u8, report, start, '\n') orelse return error.TruncatedMetrics;
+        if (try std.fmt.parseUnsigned(u64, report[start..end], 10) < Fixture.total_size) return error.UncountedPayload;
+        if (std.mem.indexOf(u8, report, fixture.info_hash) != null) return error.PrivateMetric;
     }
     const hash = fixture.info_hash;
     try over_tcp.post("/api/v2/torrents/stop", try shell.fmt("hashes={s}", .{hash}));

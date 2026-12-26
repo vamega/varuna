@@ -729,6 +729,7 @@ pub fn ApiServerOf(comptime IO: type) type {
             client.chunked = !parsed.request.is_http_1_0;
             client.keep_alive = parsed.request.keep_alive;
 
+            parsed.request.retry = client.request_len != 0;
             client.request_len = parsed.consumed_len;
 
             // Stage 2 zero-alloc: route handler allocations through the per-slot
@@ -876,6 +877,7 @@ pub const Request = struct {
     keep_alive: bool = false,
     is_http_1_0: bool = false,
     in_io_callback: bool = false,
+    retry: bool = false,
 };
 
 pub const Response = struct {
