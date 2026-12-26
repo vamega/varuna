@@ -892,6 +892,58 @@ test "a request without a session is refused before its body is parsed" {
     }
 }
 
+test "structured logging recovers the only output on an idle daemon and reports both transitions" {
+    const testing = std.testing;
+    const a = testing.allocator;
+    const SimIO = varuna.io.sim_io.SimIO;
+    const Output = varuna.io.LogOutput;
+    var out = try Output.init(a, .logfmt, false, false, .native);
+    defer out.deinit(a);
+    var el = try varuna.io.event_loop.EventLoopOf(SimIO).initBareWithIO(a, try SimIO.init(a, .{}), 0);
+    defer el.deinit();
+    el.clock = .{ .sim = 0 };
+    try out.openJournal(&el.io, "/private-journal");
+    el.log_output = &out;
+    var manager = varuna.daemon.session_manager.SessionManagerOf(SimIO).init(a);
+    defer manager.deinit();
+    manager.shared_event_loop = &el;
+    var loop: varuna.daemon.main_loop.MainLoopOf(SimIO) = .{ .event_loop = &el, .session_manager = &manager };
+    var handler: handlers_mod.ApiHandlerOf(SimIO) = .{
+        .session_manager = &manager,
+        .sync_state = .{ .allocator = a },
+        .peer_sync_state = .{ .allocator = a },
+    };
+    const sid = handler.session_store.createSession(&el.random);
+    const sink = out.sink();
+    try el.io.setFdFault(out.journal_fd.?, .{ .write = error.Timeout });
+    sink.send(sink.context, .warn, .{ .datagram = "MESSAGE=private-record\n" });
+    for (0..2) |stage| {
+        if (stage == 1) el.clock.advanceSecs(1);
+        for (0..8) |_| loop.tick();
+        const response = handler.handle(a, .{ .method = "GET", .path = "/api/v2/varuna/log/stats", .cookie_sid = &sid, .body = "" });
+        defer if (response.owned_body) |body| a.free(body);
+        try testing.expectEqual(200, response.status);
+        try testing.expect(std.mem.indexOf(u8, response.body, "private-") == null);
+        const parsed = try std.json.parseFromSlice(Output.Stats, a, response.body, .{});
+        defer parsed.deinit();
+        const journal = parsed.value.journal.?;
+        try testing.expectEqual(stage, journal.recoveries);
+        try testing.expectEqual(stage, journal.retry_attempts);
+        try testing.expectEqual(stage, journal.records_written);
+        try testing.expectEqual(0, journal.dropped);
+        try testing.expectEqual(stage + 1, el.status_log.next_id);
+        if (stage == 0) {
+            try testing.expectEqual(.retrying, journal.state);
+            try testing.expectEqual(1000, journal.retry_delay_ms);
+            try testing.expectEqual(.critical, el.status_log.get(0).level);
+        } else {
+            try testing.expectEqual(.healthy, journal.state);
+            try testing.expectEqual(0, journal.retry_delay_ms);
+            try testing.expectEqual(.info, el.status_log.get(1).level);
+        }
+    }
+}
+
 test "structured logging statistics require a session and polling preserves loss counts" {
     const testing = std.testing;
     const a = testing.allocator;
@@ -945,9 +997,9 @@ test "structured logging statistics require a session and polling preserves loss
         try testing.expectEqual(0, file.dropped_by_level.warn);
     }
     try el.io.setFdFault(out.file_fd.?, .{ .write = error.NoSpaceLeft });
-    out.pump(&el.io);
+    out.pump(&el.io, el.clock);
     try el.io.tick(1);
-    out.pump(&el.io);
+    out.pump(&el.io, el.clock);
     const fallback = handler.handle(a, request);
     defer if (fallback.owned_body) |body| a.free(body);
     try testing.expect(std.mem.indexOf(u8, fallback.body, "private-") == null);

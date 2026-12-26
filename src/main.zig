@@ -374,7 +374,7 @@ fn runDaemonWithBackend(
         log.info("WebAPI ready", .{ .truncated = true, .systemd = systemd_sockets != null });
     }
     log.info("ready (Ctrl-C to stop)", .{});
-    output.pump(&shared_el.io);
+    shared_el.pumpLogs();
 
     varuna.daemon.systemd.notifyReady();
 

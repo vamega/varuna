@@ -117,6 +117,30 @@
         .new = "std.mem.trim(u8, url[0..std.mem.indexOf(u8, url, \"%7C\") orelse url.len], \" \\r\\t\\n\")",
     },
     .{
+        .name = "logging-journal-idle",
+        .file = "src/daemon/main_loop.zig",
+        .old = "if (has_io or self.event_loop.log_output != null) {",
+        .new = "if (has_io) {",
+    },
+    .{
+        .name = "logging-journal-backoff",
+        .file = "src/io/log_output.zig",
+        .old = "@min(60_000, r.delay_ms * 2)",
+        .new = "@min(60_000, r.delay_ms)",
+    },
+    .{
+        .name = "logging-journal-replay",
+        .file = "src/io/log_output.zig",
+        .old = "r.phase = .replaying;",
+        .new = "s.pos = s.end; r.phase = .replaying;",
+    },
+    .{
+        .name = "logging-journal-shutdown",
+        .file = "src/io/log_output.zig",
+        .old = "r.attempts += 1;",
+        .new = "if (out.finished) return error.OperationCanceled; r.attempts += 1;",
+    },
+    .{
         .name = "logging-journal-priority",
         .file = "src/logging.zig",
         .old = ".warn => '4',",
@@ -161,7 +185,7 @@
     .{
         .name = "logging-healthy-fallback",
         .file = "src/io/log_output.zig",
-        .old = "else if (s.last_error != null) .fallback_stderr else .healthy",
+        .old = "else if (s.last_error != null and s.destination == .console) .fallback_stderr else .healthy",
         .new = "else .healthy",
     },
     .{

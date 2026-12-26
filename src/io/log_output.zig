@@ -1,6 +1,7 @@
 //! The daemon's only log consumer. Each destination owns a queue and lends
-//! at most one batch to the backend, even if the other destination stalls.
+//! at most one batch to the backend, even if another destination stalls.
 const std = @import("std");
+const Clock = @import("clock.zig").Clock;
 const posix = @import("posix_compat");
 const net = @import("net_compat");
 const bound_socket = @import("bound_socket.zig");
@@ -133,7 +134,7 @@ const Queue = struct {
     }
 };
 
-const Notice = struct { destination: Destination, reason: anyerror, unwritten: usize, queued: usize, dropped: ByLevel };
+const Notice = struct { destination: Destination, reason: anyerror, unwritten: usize, queued: usize, dropped: ByLevel, retrying: bool };
 
 const Stream = struct {
     destination: Destination,
@@ -187,6 +188,7 @@ const Stream = struct {
             s.appendNotice(format, .@"error", "log write failed", .{
                 .destination = notice.destination,
                 .reason = notice.reason,
+                .retrying = notice.retrying,
                 .unwritten_bytes = notice.unwritten,
                 .queued = notice.queued,
                 .dropped = notice.dropped.total(),
@@ -269,11 +271,40 @@ streams: [destinations.len]?*Stream = @splat(null),
 format: logging.Format,
 journal: logging.Journal,
 journal_fd: ?posix.fd_t = null,
+journal_address: net.Address = undefined,
+retry: Retry = .{},
 file_fd: ?posix.fd_t = null,
 finished: bool = false,
 failed: bool = false,
 control: ifc.Completion = .{},
 result: ?ifc.Result = null,
+
+// Only the loop touches this state. Producers continue using the same
+// bounded queue. The failed datagram stays in Stream.batch until accepted.
+const Retry = struct {
+    phase: enum { idle, waiting, closing, opening, connecting, replaying } = .idle,
+    deadline_ms: i64 = 0,
+    delay_ms: u32 = 0,
+    attempts: u64 = 0,
+    recoveries: u64 = 0,
+
+    fn schedule(r: *Retry, now_ms: i64) void {
+        r.delay_ms = if (r.delay_ms == 0) 1000 else @min(60_000, r.delay_ms * 2);
+        r.deadline_ms = now_ms +| r.delay_ms;
+        r.phase = .waiting;
+    }
+
+    fn controlPending(r: Retry) bool {
+        return switch (r.phase) {
+            .closing, .opening, .connecting => true,
+            else => false,
+        };
+    }
+};
+
+pub fn journalRetrying(out: *const Output) bool {
+    return out.retry.phase != .idle;
+}
 
 pub fn init(allocator: std.mem.Allocator, format: logging.Format, console: bool, file: bool, journal: logging.Journal) !Output {
     var out: Output = .{ .format = format, .journal = journal };
@@ -324,9 +355,12 @@ pub const Stats = struct {
 };
 
 pub const DestinationStats = struct {
-    state: enum { healthy, fallback_stderr, failed },
+    state: enum { healthy, fallback_stderr, retrying, failed },
     last_error: ?[]const u8,
     write_failures: u64,
+    retry_attempts: u64 = 0,
+    retry_delay_ms: u32 = 0,
+    recoveries: u64 = 0,
     queue_depth: usize,
     queue_high_water: usize,
     pending_bytes: usize,
@@ -347,7 +381,7 @@ pub const DestinationStats = struct {
         const lost = if (disabled) offered.minus(s.delivered) else overflow;
         const depth = if (disabled) 0 else s.queue.depthNow();
         return .{
-            .state = if (disabled) .failed else if (s.last_error != null) .fallback_stderr else .healthy,
+            .state = if (disabled) .failed else if (s.last_error != null and s.destination == .console) .fallback_stderr else .healthy,
             .last_error = if (s.last_error) |err| @errorName(err) else null,
             .write_failures = s.write_failures,
             .queue_depth = depth,
@@ -367,11 +401,18 @@ pub const DestinationStats = struct {
 /// snapshot. No record bytes, log paths or mutable counters escape.
 pub fn stats(out: *const Output) Stats {
     const offered = ByLevel.read(&out.offered);
+    var journal = DestinationStats.snapshot(out.streams[2], offered);
+    if (journal) |*j| {
+        if (out.journalRetrying()) j.state = .retrying;
+        j.retry_attempts = out.retry.attempts;
+        j.retry_delay_ms = if (out.retry.phase == .waiting) out.retry.delay_ms else 0;
+        j.recoveries = out.retry.recoveries;
+    }
     return .{
         .offered_by_level = offered,
         .console = DestinationStats.snapshot(out.streams[0], offered),
         .file = DestinationStats.snapshot(out.streams[1], offered),
-        .journal = DestinationStats.snapshot(out.streams[2], offered),
+        .journal = journal,
     };
 }
 
@@ -421,54 +462,133 @@ pub fn open(out: *Output, io: anytype, path: [:0]const u8) !void {
 /// A failed connection must also release a log file opened earlier.
 pub fn openJournal(out: *Output, io: anytype, path: []const u8) !void {
     errdefer out.closeOwned(io) catch {};
-    const address = try net.Address.initUnix(path);
+    out.journal_address = try net.Address.initUnix(path);
     try bound_socket.openUnix(io, .datagram, &out.control, out, done);
     const fd = try (try out.wait(io)).socket;
     out.journal_fd = fd;
-    try io.connect(.{ .fd = fd, .addr = address, .deadline_ns = std.time.ns_per_s }, &out.control, out, done);
+    try out.connectJournal(io, fd);
     try (try out.wait(io)).connect;
     out.streams[2].?.fd = fd;
 }
 
-/// Called once per turn, after the transfer submissions. Completions only
-/// advance a cursor so a burst of logs cannot monopolise dispatch.
-pub fn pump(out: *Output, io: anytype) void {
+fn connectJournal(out: *Output, io: anytype, fd: posix.fd_t) !void {
+    try io.connect(.{ .fd = fd, .addr = out.journal_address, .deadline_ns = std.time.ns_per_s }, &out.control, out, done);
+}
+
+/// Re-resolve the socket path after a restart. Never wait or tick the
+/// backend recursively here. Connect can complete inside its submission.
+fn retryJournal(out: *Output, io: anytype, clock: Clock, s: *Stream) !bool {
+    const r = &out.retry;
+    if (r.phase == .replaying) {
+        if (s.pending) return false;
+        // A successful connect can still lead to another stalled write.
+        std.debug.assert(s.pos == s.end);
+        r.recoveries += 1;
+        r.delay_ms = 0;
+        r.phase = .idle;
+        out.failed = false;
+        return true;
+    }
+    if (r.phase == .waiting) {
+        // At shutdown make one last attempt without sleeping through backoff.
+        if (!out.finished and clock.monotonicMs() < r.deadline_ms) return false;
+        r.attempts += 1;
+        if (out.journal_fd) |fd| {
+            try io.close(.{ .fd = fd }, &out.control, out, done);
+            out.journal_fd = null;
+            r.phase = .closing;
+            return false;
+        }
+        try bound_socket.openUnix(io, .datagram, &out.control, out, done);
+        r.phase = .opening;
+        return false;
+    }
+    const result = out.result orelse return false;
+    out.result = null;
+    switch (r.phase) {
+        .closing => {
+            try result.close;
+            try bound_socket.openUnix(io, .datagram, &out.control, out, done);
+            r.phase = .opening;
+        },
+        .opening => {
+            const fd = try result.socket;
+            out.journal_fd = fd;
+            r.phase = .connecting;
+            try out.connectJournal(io, fd);
+        },
+        .connecting => {
+            try result.connect;
+            s.fd = out.journal_fd.?;
+            r.phase = .replaying;
+            return true;
+        },
+        else => unreachable,
+    }
+    return false;
+}
+
+/// Called once per turn after the transfer submissions. The daemon's
+/// periodic wakeup also drives retries on an otherwise idle ring.
+pub fn pump(out: *Output, io: anytype, clock: Clock) void {
     for (out.streams, 0..) |stream, i| {
         const s = stream orelse continue;
+        const retrying = s.destination == .journal and out.journalRetrying();
+        if (retrying and s.failure == null) {
+            const ready = out.retryJournal(io, clock, s) catch |err| {
+                out.handleFailure(s, i, err, clock);
+                continue;
+            };
+            if (!ready) continue;
+        }
         if (s.failure == null) s.submit(io, out.format) catch |err| {
             s.failure = err;
         };
         if (s.failure) |err| {
             s.failure = null;
             s.write_failures += 1;
-            s.last_error = err;
-            const notice: Notice = .{
-                .destination = s.destination,
-                .reason = err,
-                .unwritten = s.end - s.pos,
-                .queued = s.queue.depthNow(),
-                .dropped = s.queue.unreported(),
-            };
-            if (s.destination == .file and out.streams[0] == null and out.streams[2] == null) {
-                // File-only configuration. Replay the unfinished record
-                // from its start and keep delivering to the emergency sink.
-                s.fd = stderr;
-                s.destination = .console;
-                s.pos = if (std.mem.lastIndexOfScalar(u8, s.batch[0..s.pos], '\n')) |last| last + 1 else 0;
-                s.notices[i] = notice;
-                continue;
-            }
-            s.disabled.store(true, .release);
-            var reported = false;
-            for (out.streams) |peer| {
-                const other = peer orelse continue;
-                if (other.disabled.load(.acquire)) continue;
-                other.notices[i] = notice;
-                reported = true;
-            }
-            if (!reported) out.failed = true;
+            out.handleFailure(s, i, err, clock);
         }
     }
+}
+
+fn handleFailure(out: *Output, s: *Stream, i: usize, err: anyerror, clock: Clock) void {
+    s.last_error = err;
+    const retrying = s.destination == .journal and !out.finished and err != error.ShortDatagram;
+    if (retrying) {
+        const first = !out.journalRetrying();
+        out.retry.schedule(clock.monotonicMs());
+        if (!first) return; // Report the outage once, not once per attempt.
+    } else if (s.destination == .journal) {
+        out.retry.phase = .idle;
+    }
+    const notice: Notice = .{
+        .destination = s.destination,
+        .reason = err,
+        .retrying = retrying,
+        .unwritten = s.end - s.pos,
+        .queued = s.queue.depthNow(),
+        // Preserve the journal's overflow report for the eventual drain.
+        .dropped = if (retrying) ByLevel.read(&s.queue.lost).minus(s.queue.reported) else s.queue.unreported(),
+    };
+    if (s.destination == .file and out.streams[0] == null and out.streams[2] == null) {
+        // File-only configuration. Replay the unfinished record
+        // from its start and keep delivering to the emergency sink.
+        s.fd = stderr;
+        s.destination = .console;
+        s.pos = if (std.mem.lastIndexOfScalar(u8, s.batch[0..s.pos], '\n')) |last| last + 1 else 0;
+        s.notices[i] = notice;
+        return;
+    }
+    if (!retrying) s.disabled.store(true, .release);
+    var reported = false;
+    for (out.streams) |peer| {
+        const other = peer orelse continue;
+        if (other == s or other.disabled.load(.acquire)) continue;
+        other.notices[i] = notice;
+        if (other.destination != .journal or !out.journalRetrying()) reported = true;
+    }
+    if (!reported) out.failed = true;
 }
 
 /// Workers are joined and transfer callbacks retired. Retain ownership of
@@ -476,8 +596,8 @@ pub fn pump(out: *Output, io: anytype) void {
 pub fn finish(out: *Output, io: anytype) !void {
     out.finished = true;
     while (true) {
-        out.pump(io);
-        var pending = false;
+        out.pump(io, .real);
+        var pending = out.retry.controlPending() and out.result == null;
         var more = false;
         for (out.streams) |stream| if (stream) |s| {
             if (s.disabled.load(.acquire)) continue;
@@ -517,7 +637,7 @@ test "structured logging appends short writes and drains both destinations befor
         var line = "msg=first\n".*;
         send(&out, .info, .{ .line = &line });
         @memset(&line, '!');
-        out.pump(&io);
+        out.pump(&io, .real);
         send(&out, .info, .{ .line = "msg=second\n" });
         try out.finish(&io);
         try testing.expect(!out.failed);
@@ -616,7 +736,7 @@ test "structured logging filters before delivery and reports a zero write to a f
     log.debug("hidden", .{});
     log.info("hidden", .{});
     log.err("visible", .{ .code = 42 });
-    out.pump(&io);
+    out.pump(&io, .real);
     for (0..capacity) |_| log.err("queued", .{});
     try out.finish(&io);
     const terminal = io.file_state.getPtr(stderr).?;
@@ -657,7 +777,7 @@ test "structured logging reserves slots for higher levels and reports only new l
     try testing.expectEqualDeep(ByLevel{ .debug = 1, .info = 2, .warn = 3, .@"error" = 4 }, full.dropped_by_level);
     try testing.expectEqualDeep(full, out.stats().console.?);
 
-    out.pump(&io);
+    out.pump(&io, .real);
     const writing = out.stats().console.?;
     try testing.expect(writing.write_in_flight and writing.pending_bytes != 0);
     try testing.expectEqual(0, writing.records_written);
@@ -695,14 +815,14 @@ test "structured logging distinguishes a short write from a lost record after fa
     try io.setFdFault(stderr, .{ .max_write = 6 });
     send(&out, .warn, .{ .line = "sent\n" });
     send(&out, .@"error", .{ .line = "partial\n" });
-    out.pump(&io);
+    out.pump(&io, .real);
     try io.tick(1);
     try testing.expectEqual(1, out.stats().console.?.records_written);
     try io.setFdFault(stderr, .{ .write = error.BrokenPipe });
-    out.pump(&io);
+    out.pump(&io, .real);
     try io.tick(1);
     send(&out, .debug, .{ .line = "queued\n" });
-    out.pump(&io);
+    out.pump(&io, .real);
     try testing.expect(out.failed);
     send(&out, .info, .{ .line = "after failure\n" });
     try out.finish(&io);
@@ -798,17 +918,17 @@ test "structured logging reports journal overflow without starving records or me
     const log = logging.scoped(.tracker);
     for (0..capacity + 1) |_| log.err("test", .{});
     const journal = out.streams[2].?;
-    out.pump(&io);
+    out.pump(&io, .real);
     try testing.expect(std.mem.startsWith(u8, journal.batch[0..journal.end], "SYSLOG_IDENTIFIER=varuna\nPRIORITY=3\n"));
     try testing.expect(std.mem.indexOf(u8, journal.batch[0..journal.end], "VARUNA_DROPPED_ERROR=1\n") != null);
     try testing.expectEqual(1, std.mem.count(u8, journal.batch[0..journal.end], "MESSAGE="));
     while (journal.pending or out.streams[1].?.pending) try io.tick(1);
     log.err("more", .{});
-    out.pump(&io);
+    out.pump(&io, .real);
     try testing.expect(std.mem.indexOf(u8, journal.batch[0..journal.end], "VARUNA_DESTINATION=file\n") != null);
     try testing.expectEqual(1, std.mem.count(u8, journal.batch[0..journal.end], "MESSAGE="));
     try io.tick(1);
-    out.pump(&io);
+    out.pump(&io, .real);
     try testing.expect(std.mem.indexOf(u8, journal.batch[0..journal.end], "MESSAGE=test\n") != null);
     try out.finish(&io);
     const stats_after = out.stats();
@@ -831,7 +951,7 @@ test "structured logging never retries a journal suffix and reports both failed 
     logging.configure(.{ .format = .json }, out.sink());
     defer logging.configure(.{}, null);
     logging.scoped(.tracker).warn("test", .{ .value = 42 });
-    out.pump(&io);
+    out.pump(&io, .real);
     for (out.streams) |stream| while (stream.?.pending) try io.tick(1);
     try out.finish(&io);
     const stats_after = out.stats();
@@ -856,4 +976,148 @@ test "structured logging closes both descriptors after journal connection failur
     try out.open(&io, "/events");
     try testing.expectError(error.ConnectionRefused, out.openJournal(&io, "/journal"));
     try testing.expectEqual(0, io.open_fds.count());
+}
+
+test "structured logging reconnects to a replaced journal socket and replays in order on Linux" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const backend = @import("backend.zig");
+    inline for (.{ backend.EpollPosixBackend, backend.EpollMmapBackend, backend.IoUringBackend }) |IO| {
+        var io = if (IO == backend.IoUringBackend)
+            IO.init(.{ .entries = 16 }) catch return error.SkipZigTest
+        else
+            try IO.init(testing.allocator, .{});
+        defer io.deinit();
+        var tmp = @import("fs_compat").tmpDir(.{});
+        defer tmp.cleanup();
+        var path_buf: [100]u8 = undefined;
+        const path = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}/journal", .{tmp.sub_path});
+        const address = try net.Address.initUnix(path);
+        const flags = posix.SOCK.DGRAM | posix.SOCK.NONBLOCK | posix.SOCK.CLOEXEC;
+        var out = try init(testing.allocator, .logfmt, false, false, .native);
+        defer out.deinit(testing.allocator);
+        var clock = Clock.simAtMs(10);
+        {
+            const receiver = try posix.socket(posix.AF.UNIX, flags, 0);
+            defer posix.close(receiver);
+            try posix.bind(receiver, &address.any, address.getOsSockLen());
+            try out.openJournal(&io, path);
+        }
+        try tmp.dir.deleteFile("journal");
+        const first = "PRIORITY=4\nMESSAGE=first\n";
+        const second = "PRIORITY=3\nMESSAGE=second\n";
+        send(&out, .warn, .{ .datagram = first });
+        out.pump(&io, clock);
+        try io.tick(1);
+        out.pump(&io, clock);
+        try testing.expect(out.failed);
+        try testing.expectEqual(.retrying, out.stats().journal.?.state);
+        send(&out, .@"error", .{ .datagram = second });
+        const receiver = try posix.socket(posix.AF.UNIX, flags, 0);
+        defer posix.close(receiver);
+        try posix.bind(receiver, &address.any, address.getOsSockLen());
+        clock.advanceSecs(1);
+        for (0..8) |_| {
+            out.pump(&io, clock);
+            if (out.retry.controlPending() and out.result != null) continue;
+            if (!out.retry.controlPending() and !out.streams[2].?.pending) break;
+            try io.tick(1);
+        }
+        try testing.expect(!out.failed);
+        const after = out.stats().journal.?;
+        try testing.expectEqual(.healthy, after.state);
+        try testing.expectEqual(1, after.retry_attempts);
+        try testing.expectEqual(1, after.recoveries);
+        try testing.expectEqual(2, after.records_written);
+        try testing.expectEqual(0, after.dropped);
+        try out.finish(&io);
+        var buf: [128]u8 = undefined;
+        try testing.expectEqualStrings(first, buf[0..try posix.recv(receiver, &buf, 0)]);
+        try testing.expectEqualStrings(second, buf[0..try posix.recv(receiver, &buf, 0)]);
+        try testing.expectError(error.WouldBlock, posix.recv(receiver, &buf, 0));
+    }
+}
+
+test "structured logging keeps the journal backlog bounded and reports overflow after recovery" {
+    var io = try SimIO.init(testing.allocator, .{});
+    defer io.deinit();
+    var out = try init(testing.allocator, .logfmt, false, true, .native);
+    defer out.deinit(testing.allocator);
+    try out.open(&io, "/events");
+    try out.openJournal(&io, "/journal");
+    try io.setFdFault(out.journal_fd.?, .{ .write = error.Timeout });
+    var clock = Clock.simAtMs(500);
+    send(&out, .warn, .{ .line = "first\n", .datagram = "MESSAGE=first\n" });
+    out.pump(&io, clock);
+    try io.tick(1);
+    out.pump(&io, clock);
+    try testing.expect(!out.failed);
+    for (0..113) |_| {
+        send(&out, .info, .{ .line = "later\n", .datagram = "MESSAGE=later\n" });
+        out.pump(&io, clock);
+        try io.tick(1);
+    }
+    send(&out, .@"error", .{ .line = "last\n", .datagram = "MESSAGE=last\n" });
+    // The file keeps draining. No repeat of the outage notice on a failed connect.
+    io.config.faults.connect_error_probability = 1;
+    clock.advanceSecs(1);
+    for (0..8) |_| {
+        out.pump(&io, clock);
+        try io.tick(1);
+    }
+    const during = out.stats();
+    try testing.expectEqual(115, during.file.?.records_written);
+    try testing.expectEqual(1, during.journal.?.dropped_by_level.info);
+    try testing.expectEqual(113, during.journal.?.queue_depth);
+    try testing.expectEqual(2000, during.journal.?.retry_delay_ms);
+    try testing.expectEqual(1, during.journal.?.write_failures);
+    io.config.faults.connect_error_probability = 0;
+    clock.advanceSecs(2);
+    for (0..8) |_| {
+        out.pump(&io, clock);
+        try io.tick(1);
+    }
+    const fd = out.journal_fd.?;
+    try out.finish(&io);
+    const after = out.stats().journal.?;
+    try testing.expectEqual(114, after.records_written);
+    try testing.expectEqual(1, after.dropped);
+    try testing.expectEqual(1, after.recoveries);
+    var buf: [4096]u8 = undefined;
+    const file = io.path_file_state.getPtr("/events").?;
+    const lines = buf[0..file.readUnion(0, &buf)];
+    try testing.expectEqual(1, std.mem.count(u8, lines, "destination=journal reason=Timeout retrying=true"));
+    const packets = io.file_state.getPtr(fd).?;
+    const entries = buf[0..packets.readUnion(0, &buf)];
+    try testing.expect(std.mem.startsWith(u8, entries, "MESSAGE=first\n"));
+    try testing.expect(std.mem.endsWith(u8, entries, "MESSAGE=last\n"));
+    try testing.expectEqual(1, std.mem.count(u8, entries, "VARUNA_DROPPED_INFO=1\n"));
+}
+
+test "structured logging retires journal retries at every shutdown phase" {
+    for (0..5) |steps| {
+        var io = try SimIO.init(testing.allocator, .{});
+        defer io.deinit();
+        var out = try init(testing.allocator, .logfmt, false, false, .native);
+        defer out.deinit(testing.allocator);
+        try out.openJournal(&io, "/journal");
+        try io.setFdFault(out.journal_fd.?, .{ .write = error.Timeout });
+        var clock = Clock.simAtSecs(0);
+        send(&out, .warn, .{ .datagram = "MESSAGE=keep\n" });
+        out.pump(&io, clock);
+        try io.tick(1);
+        out.pump(&io, clock);
+        if (steps == 0) io.config.faults.connect_error_probability = 1;
+        clock.advanceSecs(1);
+        for (0..steps) |i| {
+            if (i != 0) try io.tick(1);
+            out.pump(&io, clock);
+        }
+        try out.finish(&io);
+        const state = out.stats().journal.?;
+        try testing.expectEqual(1, state.retry_attempts);
+        try testing.expectEqual(steps == 0, out.failed);
+        try testing.expectEqual(@as(u64, @intFromBool(steps == 0)), state.dropped);
+        try testing.expectEqual(@as(u64, @intFromBool(steps != 0)), state.records_written);
+        try testing.expectEqual(0, io.open_fds.count());
+    }
 }
