@@ -298,45 +298,82 @@ pub const DownloadPool = struct {
     // typically precedes the next piece assignment on the same loop.
     metadata: [9]?Metadata = @splat(null),
 
-    // Exact allocations can still go straight to allocator.free on
-    // cancellation or hasher shutdown, even from a different thread.
-    payloads: [32][]u8 = undefined,
-    payload_count: usize = 0,
+    // Index idle buffers by exact length. Keep links out of the payload so
+    // taking a cold piece never touches its data or exposes pool pointers.
+    bins: [max_shift - min_shift + 1]Bin = @splat(.{}),
+    payloads: [empty][*]u8 = undefined,
+    next: [empty]u16 = undefined,
+    unused: u16 = empty,
+    payload_count: u16 = 0,
     retained_bytes: usize = 0,
+    trim_at: i64 = 0,
 
-    const payload_limit = 4 << 20;
+    const min_shift = 14;
+    const max_shift = 23;
+    const payload_limit = 16 << 20;
+    const empty = 256;
+    const Bin = struct {
+        head: u16 = empty,
+        count: u16 = 0,
+        low: u16 = 0,
+    };
+
+    fn bin(self: *DownloadPool, size: usize) ?*Bin {
+        if (size < 1 << min_shift or size > 1 << max_shift or !std.math.isPowerOfTwo(size)) return null;
+        return &self.bins[@ctz(size) - min_shift];
+    }
 
     fn takePayload(self: *DownloadPool, size: usize) ?[]u8 {
-        // The most recent return usually matches. Never round a final
-        // short piece up to the next class.
-        var i = self.payload_count;
-        while (i > 0) {
-            i -= 1;
-            const buf = self.payloads[i];
-            if (buf.len != size) continue;
-            self.payload_count -= 1;
-            self.payloads[i] = self.payloads[self.payload_count];
-            self.retained_bytes -= size;
-            return buf;
-        }
-        return null;
+        const b = self.bin(size) orelse return null;
+        if (b.head == empty) return null;
+        const i = b.head;
+        b.head = self.next[i];
+        b.count -= 1;
+        b.low = @min(b.low, b.count);
+        self.next[i] = self.unused;
+        self.unused = i;
+        self.payload_count -= 1;
+        self.retained_bytes -= size;
+        return self.payloads[i][0..size];
     }
 
     /// Only after all the file spans have completed.
     pub fn releasePayload(self: *DownloadPool, allocator: std.mem.Allocator, buf: []u8) void {
-        if (buf.len < 16 * 1024 or buf.len > 1 << 20 or !std.math.isPowerOfTwo(buf.len) or
-            self.payload_count == self.payloads.len or self.retained_bytes + buf.len > payload_limit)
+        const b = self.bin(buf.len) orelse return allocator.free(buf);
+        if (self.payload_count == self.payloads.len or self.retained_bytes + buf.len > payload_limit)
             return allocator.free(buf);
 
-        self.payloads[self.payload_count] = buf;
+        // With no recycled indices, all indices below payload_count are in use.
+        const i = if (self.unused == empty) self.payload_count else self.unused;
+        if (self.unused != empty) self.unused = self.next[i];
+        self.payloads[i] = buf.ptr;
+        self.next[i] = b.head;
+        b.head = i;
+        b.count += 1;
         self.payload_count += 1;
         self.retained_bytes += buf.len;
     }
 
+    /// Keep a burst's capacity for at least one full interval. The smallest
+    /// idle count seen since the last sample is the capacity we could spare.
+    pub fn trim(self: *DownloadPool, allocator: std.mem.Allocator, now: i64) void {
+        if (now < self.trim_at) return;
+        self.trim_at = now + 5;
+        for (&self.bins, min_shift..) |*b, shift| {
+            const size = @as(usize, 1) << @intCast(shift);
+            const spare = b.low;
+            for (0..spare) |_| allocator.free(self.takePayload(size).?);
+            b.low = b.count;
+        }
+    }
+
     pub fn clearPayloads(self: *DownloadPool, allocator: std.mem.Allocator) void {
-        for (self.payloads[0..self.payload_count]) |buf| allocator.free(buf);
-        self.payload_count = 0;
-        self.retained_bytes = 0;
+        for (&self.bins, min_shift..) |*b, shift| {
+            const size = @as(usize, 1) << @intCast(shift);
+            while (b.count != 0) allocator.free(self.takePayload(size).?);
+        }
+        self.unused = empty;
+        self.trim_at = 0;
     }
 
     fn slot(self: *DownloadPool, blocks: u16) ?*?Metadata {
@@ -708,21 +745,44 @@ test "download pool limits idle payloads in bytes and slots and matches exact le
     const a = testing.allocator;
     var pool: DownloadPool = .{};
     defer pool.deinit(a);
-    for (0..6) |_| pool.releasePayload(a, try a.alloc(u8, 1 << 20));
-    try testing.expectEqual(4 << 20, pool.retained_bytes);
+    for (0..5) |_| pool.releasePayload(a, try a.alloc(u8, 4 << 20));
+    try testing.expectEqual(16 << 20, pool.retained_bytes);
     try testing.expect(pool.takePayload(65536) == null);
-    const large = pool.takePayload(1 << 20).?;
-    defer a.free(large);
-    try testing.expectEqual(3 << 20, pool.retained_bytes);
+    a.free(pool.takePayload(4 << 20).?);
+    try testing.expectEqual(12 << 20, pool.retained_bytes);
     pool.clearPayloads(a);
     try testing.expectEqual(0, pool.retained_bytes);
 
-    for ([_]usize{ 0, 8192, 65535, 2 << 20 }) |len| pool.releasePayload(a, try a.alloc(u8, len));
+    for ([_]usize{ 0, 8192, 65535, 3 << 20 }) |len| pool.releasePayload(a, try a.alloc(u8, len));
     try testing.expectEqual(0, pool.retained_bytes);
     pool.releasePayload(a, try a.alloc(u8, 65536));
-    for (0..40) |_| pool.releasePayload(a, try a.alloc(u8, 16384));
+    for (0..260) |_| pool.releasePayload(a, try a.alloc(u8, 16384));
     try testing.expectEqual(pool.payloads.len, pool.payload_count);
     a.free(pool.takePayload(65536).?);
-    try testing.expectEqual(31 * 16384, pool.retained_bytes);
+    try testing.expectEqual(255 * 16384, pool.retained_bytes);
     try testing.expect(pool.takePayload(65536) == null);
+}
+
+test "download pool trims only capacity unused over a full interval" {
+    const a = testing.allocator;
+    var pool: DownloadPool = .{};
+    defer pool.deinit(a);
+    for (0..3) |_| pool.releasePayload(a, try a.alloc(u8, 1 << 20));
+    pool.releasePayload(a, try a.alloc(u8, 4 << 20));
+    pool.trim(a, 10);
+    const used = pool.takePayload(1 << 20).?;
+    pool.releasePayload(a, used);
+    pool.trim(a, 14);
+    try testing.expectEqual(7 << 20, pool.retained_bytes);
+    pool.trim(a, 15);
+    try testing.expectEqual(1 << 20, pool.retained_bytes);
+    try testing.expect(pool.takePayload(4 << 20) == null);
+    const again = pool.takePayload(1 << 20).?;
+    pool.releasePayload(a, again);
+    pool.trim(a, 20);
+    try testing.expectEqual(1 << 20, pool.retained_bytes);
+    pool.trim(a, 25);
+    try testing.expectEqual(0, pool.payload_count);
+    pool.releasePayload(a, try a.alloc(u8, 8 << 20));
+    try testing.expectEqual(8 << 20, pool.retained_bytes);
 }

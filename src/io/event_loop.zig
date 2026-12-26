@@ -2612,6 +2612,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             if (self.udp_tracker_executor) |ute| ute.tick();
             self.tickMetadataFetches();
             self.fillRechecks();
+            if (self.download_pool.payload_count != 0) self.download_pool.trim(self.allocator, self.clock.now());
 
             if (self.log_output) |out| {
                 const failed = out.failed;

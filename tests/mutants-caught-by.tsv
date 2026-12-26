@@ -183,6 +183,7 @@ download-cache-kept-when-seeding	tests.all	peer_rules_test.test.download pool re
 download-cache-misses-reuse	tests.all	peer_rules_test.test.download pool reuses a written payload then drains when seeding
 download-dials-all-over-utp-first	tests.all	magnet_test.test.a peer that gave the metadata over uTP is dialed over uTP first for the download
 download-forgets-who-has-utp	tests.all	magnet_test.test.a peer that gave the metadata over uTP is dialed over uTP first for the download
+download-keeps-cold-capacity	src.root	io.downloading_piece.test.download pool trims only capacity unused over a full interval
 download-metadata-never-reused	src.root	io.downloading_piece.test.download pool reuses only detached metadata and clears peer state
 download-metadata-retain-odd-size	src.root	io.downloading_piece.test.download pool keeps one metadata allocation per supported block count
 early-call-forgotten	tests.all	restore_test.test.a change of a torrent that is not restored yet waits for it

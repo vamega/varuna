@@ -3,6 +3,12 @@
 // in order. When the code moves on, the tool calls the entry stale: update it.
 .{
     .{
+        .name = "download-keeps-cold-capacity",
+        .file = "src/io/downloading_piece.zig",
+        .old = "const spare = b.low;",
+        .new = "const spare = b.low -| b.low;",
+    },
+    .{
         .name = "disk-burst-drops-records",
         .file = "src/io/completion_pool.zig",
         .old = "return SizedPool(T, 256);",

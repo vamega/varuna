@@ -5,6 +5,8 @@ Update it whenever a milestone lands, the near-term backlog changes, or a new op
 
 ## Done
 
+- [Adapt idle download storage to recent demand](progress-reports/2026-12-26-adaptive-payloads.md)
+
 - [Keep disk records across bursts](progress-reports/2026-12-26-disk-records.md)
 
 - [Reuse single-span recheck storage](progress-reports/2026-12-26-recheck-storage.md)
@@ -13,7 +15,7 @@ Update it whenever a milestone lands, the near-term backlog changes, or a new op
 
 - [Steady transfer measurements](progress-reports/2026-12-26-steady-allocations.md) separate SHA-1 from recheck I/O, plaintext from encrypted seeding, and sustained downloads from burst allocations. The two trial pool changes remain experimental.
 
-- [Download allocation measurements](progress-reports/2026-12-26-download-pools.md) cover separate metadata and payload pools, small control messages, uTP queue capacity and small WebAPI list polls. Idle download payloads are limited to 32 buffers and 4 MiB per event loop.
+- [Download allocation measurements](progress-reports/2026-12-26-download-pools.md) cover separate metadata and payload pools, small control messages, uTP queue capacity and small WebAPI list polls. The initial 32-buffer, 4 MiB limit was revised after longer transfers.
 
 - The WebAPI reports [one peer per endpoint](progress-reports/2026-12-26-peer-sync-endpoints.md) in full replies and deltas. Seeds 1142 and 1938 cover overlapping connections.
 

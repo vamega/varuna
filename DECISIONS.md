@@ -27,8 +27,10 @@ keep their existing release path. See [encrypted upload tests](progress-reports/
 The event loop can recycle detached metadata as soon as the hasher
 accepts a piece. The payload must survive hashing and all disk spans.
 Keep exact backing allocations so failures and shutdown can still
-free them directly. Limit idle download payloads to 32 buffers and
-4 MiB per loop, with no up-front reservation. Use a separate small
+free them directly. The initial idle limit was 32 buffers and 4 MiB.
+[The adaptive cache](progress-reports/2026-12-26-adaptive-payloads.md)
+allows 256 buffers and 16 MiB across the loop. Trim unused capacity
+after a full sampling interval. Use a separate small
 peer message pool and size the contiguous uTP send queue for framed
 bursts. See [transfer measurements](progress-reports/2026-12-26-download-pools.md)
 for the increase in some peak memory measurements.

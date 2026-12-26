@@ -22,6 +22,8 @@ See [transfer allocator benchmarks](../progress-reports/2026-12-26-transfer-allo
 
 [Keep disk records across bursts](../progress-reports/2026-12-26-disk-records.md)
 
+[Adapt idle download storage to recent demand](../progress-reports/2026-12-26-adaptive-payloads.md)
+
 ## Logging costs
 
 `zig build bench -Doptimize=fast` measures `log_logfmt` and `log_json` with
