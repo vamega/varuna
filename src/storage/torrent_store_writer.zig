@@ -52,6 +52,10 @@ pub const TorrentStoreWriter = struct {
     /// All tickets up to this one are saved or rejected.
     settled: Ticket = 0,
     rejected: std.ArrayList(Ticket) = .empty,
+    /// If recording a rejection runs out of memory, later settled tickets
+    /// must fail closed. We cannot distinguish their saved and rejected status.
+    rejection_tracking_lost_from: ?Ticket = null,
+    unrecorded_rejections: u64 = 0,
     stopping: bool = false,
     disk_full: bool = false,
 
@@ -88,7 +92,7 @@ pub const TorrentStoreWriter = struct {
         self.mutex.unlock();
         self.thread.join();
 
-        const lost = self.submitted - self.settled + self.rejected.items.len;
+        const lost = self.submitted - self.settled + self.rejected.items.len + self.unrecorded_rejections;
         self.waiting.arena.deinit();
         self.rejected.deinit(self.allocator);
         self.store.close();
@@ -115,6 +119,9 @@ pub const TorrentStoreWriter = struct {
         assert(ticket > 0);
         assert(ticket <= self.submitted);
         if (ticket > self.settled) return .waiting;
+        if (self.rejection_tracking_lost_from) |first| {
+            if (ticket >= first) return .rejected;
+        }
         return if (std.mem.findScalar(Ticket, self.rejected.items, ticket) == null) .saved else .rejected;
     }
 
@@ -238,13 +245,38 @@ pub const TorrentStoreWriter = struct {
         defer self.mutex.unlock();
         for (0..count) |_| {
             self.settled += 1;
-            // Without memory the refusal is only in the log.
-            if (result == .rejected) self.rejected.append(self.allocator, self.settled) catch {};
+            if (result == .rejected) self.rejected.append(self.allocator, self.settled) catch {
+                self.unrecorded_rejections += 1;
+                if (self.rejection_tracking_lost_from == null) self.rejection_tracking_lost_from = self.settled;
+            };
         }
         assert(self.settled <= self.submitted);
         self.changed.broadcast();
     }
 };
+
+test "a rejected store ticket cannot appear saved after allocation failure" {
+    var storage: [0]u8 = .{};
+    var fixed = std.heap.FixedBufferAllocator.init(&storage);
+    var writer = TorrentStoreWriter{
+        .allocator = fixed.allocator(),
+        .store = undefined,
+        .options = .{},
+        .thread = undefined,
+        .waiting = .init(std.testing.allocator),
+        .submitted = 3,
+    };
+    defer writer.waiting.arena.deinit();
+    writer.settle(1, .saved);
+    writer.settle(1, .rejected);
+    writer.settle(1, .saved);
+    try std.testing.expectEqual(Status.saved, writer.status(1));
+    try std.testing.expectEqual(Status.rejected, writer.status(2));
+    // Conservative after losing history. No caller may delete or move files
+    // on the basis of a status we can no longer prove.
+    try std.testing.expectEqual(Status.rejected, writer.status(3));
+    try std.testing.expectEqual(@as(u64, 1), writer.unrecorded_rejections);
+}
 
 /// Copy a value with everything that it points to.
 fn clone(arena: std.mem.Allocator, value: anytype) error{OutOfMemory}!@TypeOf(value) {
