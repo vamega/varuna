@@ -479,6 +479,10 @@ small-dht-never-searched	tests.all	dht_few_nodes_test.test.a DHT with less than 
 smartban-attr-live-slot	tests.all	peer_rules_test.test.a peer that sent a bad block is banned after it left, not the peer in its slot
 smartban-attr-missing-slot	tests.all	peer_rules_test.test.a peer that sent a bad block is banned after it left, not the peer in its slot
 smartban-inverted	src.root	net.smart_ban.test.smart ban: records and matches block hashes for failed then passed piece
+socks5-accepts-fragmented-udp	tests.properties.all	parsers.test.SOCKS5 UDP preserves its endpoint and payload and rejects fragments
+socks5-dht-bootstrap-accepts-wrong-transaction	src.root	dht.dht.test.proxied DHT bootstrap requires its transaction and the requested port
+socks5-direct-udp-for-ip-literals	tests.all	sim_executors_test.test.SOCKS5 rejection never falls back to a reachable direct UDP tracker
+socks5-uses-local-http-dns	tests.all	sim_executors_test.test.SOCKS5 sends HTTP destination names to an authenticated proxy
 source-goes-before-copy-is-safe	src.root	storage.move_job.test.MoveJob: a copied file is safe on disk before its source goes
 space-error-of-skipped-file-stops-torrent	tests.all	skipped_files_test.test.a file can be wanted, skipped and wanted while its space is taken
 space-files-closed-too-early	tests.all	skipped_files_test.test.a restart before the space is taken takes it again
