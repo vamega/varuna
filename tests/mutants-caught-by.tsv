@@ -388,6 +388,7 @@ picker-not-rarest	src.root	torrent.piece_tracker.test.rarest-first selects piece
 picker-stale-minimum	tests.all	piece_tracker_property_test.test.PieceTracker follows its model
 piece-claimed-without-its-hash	src.root	io.hash_messages.test.no piece is asked for before its hash is there
 piece-layer-checked-per-file	src.root	torrent.metainfo.test.the piece layer of many files with one root is checked once
+piece-metadata-starts-claimed	src.root	io.downloading_piece.test.a block is asked of two peers at most, and stays requested until both are gone
 piece-read-for-each-request	tests.all	peer_rules_test.test.a piece is read once for all requests that wait for it
 piece-row-not-read-first	src.root	storage.piece_sets.test.pieces come back from any row, in any order
 plaintext-though-forced	src.root	io.utp_handler.test.a uTP peer that starts with an MSE handshake gets an encrypted answer

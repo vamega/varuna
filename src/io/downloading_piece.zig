@@ -292,7 +292,26 @@ pub const DownloadingPieceMap = std.HashMapUnmanaged(
     std.hash_map.default_max_load_percentage,
 );
 
-/// Create a new DownloadingPiece, allocating the buffer and block_infos.
+// The header and both columns die together. Only the payload can move
+// on to the hasher. The wire block count is u16, even on 32-bit targets.
+const MetadataLayout = struct {
+    deliveries_offset: usize,
+    size: usize,
+
+    fn init(count: u16) MetadataLayout {
+        const end = @sizeOf(DownloadingPiece) + @as(usize, count) * @sizeOf(BlockInfo);
+        const offset = std.mem.alignForward(usize, end, @alignOf(Delivery));
+        return .{
+            .deliveries_offset = offset,
+            .size = offset + @as(usize, count) * @sizeOf(Delivery),
+        };
+    }
+};
+
+comptime {
+    std.debug.assert(@alignOf(DownloadingPiece) >= @max(@alignOf(BlockInfo), @alignOf(Delivery)));
+}
+
 pub fn createDownloadingPiece(
     allocator: std.mem.Allocator,
     piece_index: u32,
@@ -302,12 +321,13 @@ pub fn createDownloadingPiece(
 ) !*DownloadingPiece {
     const buf = try allocator.alloc(u8, piece_size);
     errdefer allocator.free(buf);
-    const block_infos = try allocator.alloc(BlockInfo, block_count);
-    errdefer allocator.free(block_infos);
-    const deliveries = try allocator.alloc(Delivery, block_count);
-    errdefer allocator.free(deliveries);
+    const layout = MetadataLayout.init(block_count);
+    const bytes = try allocator.alignedAlloc(u8, .of(DownloadingPiece), layout.size);
+    const dp: *DownloadingPiece = @ptrCast(bytes.ptr);
+    const infos: [*]BlockInfo = @ptrCast(bytes[@sizeOf(DownloadingPiece)..].ptr);
+    const block_infos = infos[0..block_count];
+    const deliveries: []Delivery = @alignCast(std.mem.bytesAsSlice(Delivery, bytes[layout.deliveries_offset..]));
     @memset(block_infos, BlockInfo{});
-    const dp = try allocator.create(DownloadingPiece);
     dp.* = .{
         .piece_index = piece_index,
         .torrent_id = torrent_id,
@@ -319,14 +339,13 @@ pub fn createDownloadingPiece(
     return dp;
 }
 
-/// Destroy a DownloadingPiece, freeing block_infos.  The piece buffer
+/// Release the piece metadata.  The piece buffer
 /// (dp.buf) is NOT freed here because it may have been handed off to
 /// the hasher.  The caller is responsible for freeing buf when appropriate.
 pub fn destroyDownloadingPiece(allocator: std.mem.Allocator, dp: *DownloadingPiece) void {
     if (dp.assembly_bytes) |bytes| bytes.* -= dp.buf.len;
-    allocator.free(dp.deliveries);
-    allocator.free(dp.block_infos);
-    allocator.destroy(dp);
+    const bytes: [*]align(@alignOf(DownloadingPiece)) u8 = @ptrCast(dp);
+    allocator.free(bytes[0..MetadataLayout.init(dp.blocks_total).size]);
 }
 
 /// Destroy a DownloadingPiece AND free its piece buffer.  Use this when
@@ -539,4 +558,28 @@ test "block delivery preserves a scoped IPv6 address" {
     try testing.expect(addr.eql(dp.deliveredAddress(0).?));
     try testing.expect(@sizeOf(BlockInfo) <= 8);
     try testing.expect(@sizeOf(Delivery) <= 32);
+}
+
+test "piece metadata needs one allocation and leaves the payload with its owner" {
+    for ([_]u16{ 0, 1, 3, 256, std.math.maxInt(u16) }) |blocks| {
+        var fail = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 2 });
+        const a = fail.allocator();
+        const dp = try createDownloadingPiece(a, 1, 2, 16, blocks);
+        const payload = dp.buf;
+        defer a.free(payload);
+        payload[0] = 99;
+        {
+            defer destroyDownloadingPiece(a, dp);
+            try testing.expectEqual(blocks, dp.block_infos.len);
+            try testing.expectEqual(blocks, dp.deliveries.len);
+            if (blocks != 0) {
+                dp.deliveries[blocks - 1] = .unknown;
+                try testing.expectEqual(BlockState.none, dp.block_infos[0].state);
+                try testing.expectEqual(BlockState.none, dp.block_infos[blocks - 1].state);
+            }
+        }
+        try testing.expectEqual(99, payload[0]);
+    }
+    var fail = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 1 });
+    try testing.expectError(error.OutOfMemory, createDownloadingPiece(fail.allocator(), 1, 2, 16, 3));
 }

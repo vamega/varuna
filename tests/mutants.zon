@@ -4257,4 +4257,10 @@
         .old = "if (self.pending_send_offset == self.pending_send.items.len) {",
         .new = "if (self.pending_send_offset != 0) {",
     },
+    .{
+        .name = "piece-metadata-starts-claimed",
+        .file = "src/io/downloading_piece.zig",
+        .old = "@memset(block_infos, BlockInfo{});",
+        .new = "@memset(block_infos, BlockInfo{ .state = .requested });",
+    },
 }
