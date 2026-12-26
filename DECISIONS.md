@@ -15,6 +15,13 @@ Use [STATUS.md](STATUS.md) for the running list of completed work, next work, an
 
 ## Decision Entries
 
+### 2026-12-26 Keep the TCP receive lookahead
+
+A separate receive for the destination and another for the next
+length cost more on loopback than one block copy. Keep the buffered
+path until a design can also avoid those extra submissions.
+See the [direct receive experiment](progress-reports/2026-12-26-direct-receive.md).
+
 ### 2026-12-26 Reserve verify results on admission
 
 Use a fixed FIFO for 2,048 piece jobs with two result buffers. A worker

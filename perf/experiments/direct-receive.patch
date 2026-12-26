@@ -1,0 +1,182 @@
+--- a/src/io/downloading_piece.zig
++++ b/src/io/downloading_piece.zig
+@@ -54,6 +54,8 @@
+     /// Number of peers currently referencing this DownloadingPiece
+     /// (via `downloading_piece` or `next_downloading_piece`).
+     peer_count: u16 = 0,
++    receiving: ?u16 = null,
++    retired: bool = false,
+     /// Second at which the download of this piece began.
+     started_at: i64 = 0,
+     /// The piece was wrong before. Only one peer at a time may work on it, so
+@@ -135,7 +137,11 @@
+         const start: usize = @intCast(block_offset);
+         const end = start + block_data.len;
+         if (end > self.buf.len) return false;
+-        @memcpy(self.buf[start..end], block_data);
++        if (self.receiving) |i| {
++            const pinned = @as(usize, i) * 16384;
++            if (start < pinned + 16384 and end > pinned) return false;
++        }
++        if (self.buf.ptr + start != block_data.ptr) @memcpy(self.buf[start..end], block_data);
+         if (bi.state == .none) {
+             // Was unrequested (e.g. unsolicited block) -- count it as requested too
+             self.blocks_requested += 1;
+@@ -466,6 +472,10 @@
+ /// Destroy a DownloadingPiece AND free its piece buffer.  Use this when
+ /// the piece is being abandoned (no hasher submission).
+ pub fn destroyDownloadingPieceFull(allocator: std.mem.Allocator, dp: *DownloadingPiece) void {
++    if (dp.receiving != null) {
++        dp.retired = true;
++        return;
++    }
+     allocator.free(dp.buf);
+     destroyDownloadingPiece(allocator, dp);
+ }
+--- a/src/io/event_loop.zig
++++ b/src/io/event_loop.zig
+@@ -4131,6 +4131,11 @@
+         }
+
+         pub fn releaseBody(self: *Self, peer: *Peer) void {
++            if (peer.direct_piece) |dp| {
++                peer.direct_piece = null;
++                dp.receiving = null;
++                if (dp.retired) dp_mod.destroyDownloadingPieceFull(self.allocator, dp);
++            }
+             if (peer.body_is_heap) if (peer.body_buf) |buf| self.message_buffers.release(self.allocator, buf.ptr[0 .. buf.len + types.next_header_len]);
+             peer.body_buf = null;
+             peer.body_is_heap = false;
+--- a/src/io/peer_steps.zig
++++ b/src/io/peer_steps.zig
+@@ -20,6 +20,64 @@
+ const peer_handler = @import("peer_handler.zig");
+ const utp_handler = @import("utp_handler.zig");
+
++const policy = @import("peer_policy.zig");
++const Piece = @import("downloading_piece.zig").DownloadingPiece;
++const block = 16384;
++const direct_enabled = true;
++
++fn candidate(peer: *Peer) bool {
++    return direct_enabled and peer.transport == .tcp and !peer.crypto.isEncrypted() and peer.proxy_tls == null and peer.body_expected == 9 + block;
++}
++
++fn target(peer: *Peer) ?*Piece {
++    const header = peer.body_buf.?[0..9];
++    if (header[0] != 7) return null;
++    const piece = std.mem.readInt(u32, header[1..5], .big);
++    if (peer.current_piece == piece) return peer.downloading_piece;
++    return policy.prefetchDownloadingPiece(peer, policy.prefetchSlotForPiece(peer, piece) orelse return null);
++}
++
++fn pin(peer: *Peer, slot: u16) void {
++    const dp = target(peer) orelse return;
++    if (dp.receiving != null or dp.peer_count != 1 or dp.retired or dp.torrent_id != peer.torrent_id) return;
++    const start: usize = std.mem.readInt(u32, peer.body_buf.?[5..9], .big);
++    if (start % block != 0 or start / block >= dp.blocks_total or dp.buf.len -| start < block) return;
++    const index: u16 = @intCast(start / block);
++    const asked = dp.askedPeers(index);
++    if (asked[0] != slot or asked[1] != null) return;
++    peer.direct_piece = dp;
++    dp.receiving = index;
++}
++
++fn destination(dp: *Piece) []u8 {
++    const start = @as(usize, dp.receiving.?) * block;
++    return dp.buf[start..][0..block];
++}
++
++fn bodyRoom(peer: *Peer) []u8 {
++    if (peer.direct_piece) |dp| return destination(dp)[peer.body_offset - 9 ..];
++    if (peer.body_offset < 9 and candidate(peer)) return peer.body_buf.?[peer.body_offset..9];
++    return peer.body_buf.?.ptr[peer.body_offset .. peer.body_expected + types.next_header_len];
++}
++
++fn finish(self: anytype, slot: u16, peer: *Peer) void {
++    if (peer.body_expected == 9 + block and peer.body_buf.?[0] == 7) {
++        peer.bench_blocks += 1;
++        if (peer.direct_piece != null) peer.bench_direct += 1;
++        if (peer.bench_blocks == 65536) log.warn("receive experiment", .{ .receives = peer.bench_receives, .direct = peer.bench_direct });
++    }
++    if (peer.direct_piece) |dp| {
++        // Leave retired storage pinned until releaseBody. Assignment can
++        // change while the kernel owns the destination.
++        if (dp.retired or target(peer) != dp) return;
++        const bytes = destination(dp);
++        dp.receiving = null;
++        peer.direct_piece = null;
++        return protocol.processWithBlock(self, slot, bytes);
++    }
++    protocol.processMessage(self, slot);
++}
++
+ // ── What arrives ──────────────────────────────────────────
+
+ /// Where the next bytes from the peer go. Empty in a state in which none are expected.
+@@ -28,7 +86,7 @@
+         .handshake_recv, .inbound_handshake_recv => peer.handshake_buf[peer.handshake_offset..68],
+         .active_recv_header => peer.header_buf[peer.header_offset..4],
+         // With the length of the message that follows.
+-        .active_recv_body => peer.body_buf.?.ptr[peer.body_offset .. peer.body_expected + types.next_header_len],
++        .active_recv_body => bodyRoom(peer),
+         else => &.{},
+     };
+ }
+@@ -36,6 +94,7 @@
+ pub fn receiveMore(self: anytype, slot: u16) void {
+     const peer = &self.peers[slot];
+     if (peer.transport == .utp) return;
++    peer.bench_receives += 1;
+     peer_handler.submitPeerRecv(self, slot, receiveRoom(peer)) catch self.removePeer(slot);
+ }
+
+@@ -76,11 +135,12 @@
+         },
+         .active_recv_body => {
+             peer.body_offset += n;
++            if (peer.body_offset == 9 and candidate(peer)) pin(peer, slot);
+             if (peer.body_offset < peer.body_expected) return receiveMore(self, slot);
+             const next = peer.body_buf.?.ptr[peer.body_expected..peer.body_offset];
+             @memcpy(peer.header_buf[0..next.len], next);
+             peer.header_offset = next.len;
+-            protocol.processMessage(self, slot);
++            finish(self, slot, peer);
+             // It may have removed the peer.
+             if (peer.state != .active_recv_body) return;
+             self.releaseBody(peer);
+--- a/src/io/protocol.zig
++++ b/src/io/protocol.zig
+@@ -21,6 +21,10 @@
+ // ── Peer wire protocol message processing ─────────────────
+
+ pub fn processMessage(self: anytype, slot: u16) void {
++    processWithBlock(self, slot, null);
++}
++
++pub fn processWithBlock(self: anytype, slot: u16, direct: ?[]const u8) void {
+     const peer = &self.peers[slot];
+     const body = peer.body_buf orelse return;
+     if (body.len == 0) return;
+@@ -157,7 +161,7 @@
+             if (payload.len >= 8) {
+                 const piece_index = std.mem.readInt(u32, payload[0..4], .big);
+                 const block_offset = std.mem.readInt(u32, payload[4..8], .big);
+-                const block_data = payload[8..];
++                const block_data = direct orelse payload[8..];
+                 const block_size: u32 = 16 * 1024;
+                 var used = false;
+                 defer if (!used) {
+--- a/src/io/types.zig
++++ b/src/io/types.zig
+@@ -122,6 +122,10 @@
+     /// The message alone. `next_header_len` more bytes follow it in memory.
+     body_buf: ?[]u8 = null,
+     body_is_heap: bool = false,
++    direct_piece: ?*@import("downloading_piece.zig").DownloadingPiece = null,
++    bench_receives: u64 = 0,
++    bench_blocks: u64 = 0,
++    bench_direct: u64 = 0,
+     /// Goes past `body_expected` if the next header has started.
+     body_offset: usize = 0,
+     body_expected: usize = 0,
