@@ -3,7 +3,8 @@
 An independent code review traced ownership across recheck, peer removal,
 seed cache, uTP, simulated kernel loans and startup/shutdown waits.
 The review found two concrete hazards and one leak; the fixes are on
-`fix/async-memory-lifetimes-01a2b06a` pending full verification.
+`fix/async-memory-lifetimes-01a2b06a`. Full verification passed all
+38 checks in 497 seconds on the busy host.
 
 - `src/io/event_loop.zig:713,735,830,3254` originally destroyed
   the hasher before canceling rechecks. A pending read could finish
