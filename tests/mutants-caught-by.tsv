@@ -84,6 +84,7 @@ block-gets-new-memory	src.root	io.buffer_pools.test.message buffers reuse within
 block-hashes-of-a-missing-piece	src.root	io.hash_messages.test.what cannot be answered is rejected with the same words
 block-read-sent-to-next-peer	tests.all	peer_rules_test.test.a block read for a peer is not sent to the next one in its slot
 blocks-hashed-as-they-are	src.root	io.hash_messages.test.blocks that changed on the disk are not given as the right ones
+bound-socket-abandon-continues-opening	src.root	io.bound_socket.test.a socket opening survives a tick error until its completion
 broken-pipe-ends-epoll-mmap	tests.all	io_backend_parity_test.test.a send to a peer that is gone does not end the process
 broken-pipe-ends-epoll-posix	tests.all	io_backend_parity_test.test.a send to a peer that is gone does not end the process
 bulk-queue-removal-rebuilds-index	tests.all	api_endpoints_test.test.bulk queue removal compacts once, skips unknown torrents and reports a busy one
@@ -270,6 +271,7 @@ ipv6-ban-lost-in-preferences	src.root	net.ban_list.test.the list of manual bans 
 ipv6-off-for-good	tests.all	dht_bootstrap_test.test.a daemon that starts without DNS joins the DHT later
 join-ignores-bitfield	tests.all	peer_rules_test.test.a peer is only asked for pieces it has
 json-text-keeps-bad-bytes	src.root	rpc.json_body.test.any bytes become a JSON string
+kernel-loans-forgets-late-iovecs	src.root	io.kernel_loans.test.a simulated send lends every iovec beyond its inline region storage
 known-utp-peer-ignores-the-settings	tests.all	utp_peer_test.test.a peer that is known to answer over uTP is dialed there first, unless the settings forbid it
 kqueue-posix-wrong-cancel-tag	src.io.kqueue_posix_io	kqueue_posix_io.test.KqueuePosixIO: makeCancelledResult preserves every op tag
 krpc-text-past-the-end	tests.properties.all	parsers.test.any DHT message is survived
@@ -284,6 +286,7 @@ ledbat-zero-delay	src.root	net.ledbat.test.ledbat takes no base delay from a pee
 lifted-ban-saved	tests.all	restore_test.test.a peer that sent bad data stays banned
 limited-request-dropped	tests.all	peer_rules_test.test.the upload limit delays answers, and peers take turns
 logging-count-partial-record	src.root	io.log_output.test.structured logging distinguishes a short write from a lost record after failure
+logging-forgets-pending-write-on-tick-error	src.root	io.log_output.test.logging retains its pending write after a tick error
 logging-healthy-fallback	tests.all	api_endpoints_test.test.structured logging statistics require a session and polling preserves loss counts
 logging-journal-batch	src.root	io.log_output.test.structured logging sends a separate journal datagram for each record and priority on Linux
 logging-journal-length	tests.properties.all	logging.test.structured logging frames arbitrary journal values without injecting fields
@@ -504,6 +507,7 @@ serve-past-piece-end	src.root	io.seed_handler.test.the last block of a v2 file i
 short-bitfield-accepted	src.root	io.utp_handler.test.uTP body delivery does not re-arm a slot removed by message processing
 short-handshake-send-not-finished	tests.all	peer_rules_test.test.the upload limit delays answers, and peers take turns
 short-unchecked-file-is-disk-error	tests.all	restore_test.test.a wrong piece of a torrent added with skip_checking is never sent and leads to a check
+shutdown-drain-ignores-pending-io	src.root	io.event_loop.test.shutdown refuses to release buffers while an I/O backend cannot drain
 silent-tracker-asked-for-each-torrent	tests.all	sim_executors_test.test.a silent tracker holds up nobody but itself
 silent-tracker-takes-all-slots	src.root	io.request_queue.test.servers take turns, and a silent one gets one request
 silent-utp-peer-keeps-slot	src.root	io.utp_handler.test.a uTP peer that connects and says nothing loses its slot
@@ -539,6 +543,7 @@ stalled-send-forgotten	tests.all	peer_rules_test.test.an encrypted stream stays 
 stalled-send-overtaken	tests.all	peer_rules_test.test.an encrypted stream stays intact when a message cannot be sent at once
 start-walk-in-one-pass	src.root	daemon.session_manager.test.the walk that starts waiting torrents takes a part of the queue in each pass
 start-walk-misses-moved	src.root	daemon.session_manager.test.the walk that starts waiting torrents takes a part of the queue in each pass
+startup-wait-forgets-abandonment	src.root	io.event_loop.test.a startup cancellation keeps its completion through a tick error
 status-log-loses-oldest-on-wrap	src.root	runtime.status_log.test.status log keeps the newest messages in order across wraparound
 stop-before-the-goodbye	tests.all	magnet_test.test.an idle daemon that stops says goodbye to its tracker, but not for long
 stop-waits-for-a-deletion	tests.all	restore_test.test.a torrent that waits for a deletion can be stopped, removed and added again
@@ -550,6 +555,7 @@ storage-failed-start-deletes-old-files	src.root	storage.writer.test.a torrent th
 storage-failed-start-keeps-files	src.root	storage.writer.test.a torrent that does not fit is refused before it takes space
 storage-free-space-unchecked	src.root	storage.writer.test.a torrent that does not fit is refused before it takes space
 storage-skipped-file-shrinks	src.root	storage.writer.test.a skipped file has its length, takes no space, and keeps what it has
+store-rejection-history-oom-reports-saved	src.root	storage.torrent_store_writer.test.a rejected store ticket cannot appear saved after allocation failure
 store-stats-lost-when-added-again	tests.all	torrent_store_test.test.a database from before torrents were kept opens with its data
 super-seed-dialed-peer-sees-all	tests.all	peer_rules_test.test.super-seeding shows two pieces at a time, whoever opened the connection
 super-seed-end-not-told	tests.all	peer_rules_test.test.super-seeding shows two pieces at a time, whoever opened the connection

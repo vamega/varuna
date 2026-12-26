@@ -776,6 +776,9 @@ pub const SimIO = struct {
     /// How many receives were submitted.
     receives: u64 = 0,
     config: Config,
+    /// Inject a backend error before the next completion dispatch.
+    fail_next_tick: bool = false,
+    fail_all_ticks: bool = false,
 
     /// Wall-time-in-nanoseconds of the simulated clock. The driver
     /// (`Simulator.step`) advances this; `tick` delivers everything due.
@@ -1218,6 +1221,10 @@ pub const SimIO = struct {
         assert(!self.in_tick); // no recursive ticks
         self.noteAddress();
         for (self.loans.items) |*loan| verifyLoan(loan, false);
+        if (self.fail_next_tick or self.fail_all_ticks) {
+            self.fail_next_tick = false;
+            return error.InjectedTickFailure;
+        }
 
         // Pre-tick hook (BUGGIFY harness entry-point). Fires before the
         // `in_tick` flag is set so the hook may invoke any non-tick

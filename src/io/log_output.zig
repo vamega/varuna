@@ -273,7 +273,16 @@ file_fd: ?posix.fd_t = null,
 finished: bool = false,
 failed: bool = false,
 control: ifc.Completion = .{},
+control_pending: bool = false,
 result: ?ifc.Result = null,
+
+pub fn hasPendingOperations(out: *const Output) bool {
+    if (out.control_pending) return true;
+    for (out.streams) |stream| if (stream) |s| {
+        if (s.pending) return true;
+    };
+    return false;
+}
 
 pub fn init(allocator: std.mem.Allocator, format: logging.Format, console: bool, file: bool, journal: logging.Journal) !Output {
     var out: Output = .{ .format = format, .journal = journal };
@@ -292,6 +301,7 @@ pub fn init(allocator: std.mem.Allocator, format: logging.Format, console: bool,
 }
 
 pub fn deinit(out: *Output, allocator: std.mem.Allocator) void {
+    if (out.hasPendingOperations()) @panic("logging output still has I/O in flight");
     // If startup failed before the backend came up, surface the buffered
     // diagnostics once on stderr, even if the user requested only a file.
     if (!out.finished) {
@@ -394,6 +404,7 @@ fn send(context: *anyopaque, level: Level, encoded: logging.Encoded) void {
 
 fn done(ud: ?*anyopaque, _: *ifc.Completion, result: ifc.Result) ifc.CallbackAction {
     const out: *Output = @ptrCast(@alignCast(ud.?));
+    out.control_pending = false;
     out.result = result;
     return .disarm;
 }
@@ -406,12 +417,16 @@ fn wait(out: *Output, io: anytype) !ifc.Result {
 
 /// Once at startup, before accepting requests.
 pub fn open(out: *Output, io: anytype, path: [:0]const u8) !void {
-    try io.openat(.{
+    out.control_pending = true;
+    io.openat(.{
         .dir_fd = posix.AT.FDCWD,
         .path = path,
         .flags = .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true, .CLOEXEC = true, .NOFOLLOW = true, .NONBLOCK = true },
         .mode = 0o600,
-    }, &out.control, out, done);
+    }, &out.control, out, done) catch |err| {
+        out.control_pending = false;
+        return err;
+    };
     const fd = try (try out.wait(io)).openat;
     out.file_fd = fd;
     out.streams[1].?.fd = fd;
@@ -422,10 +437,18 @@ pub fn open(out: *Output, io: anytype, path: [:0]const u8) !void {
 pub fn openJournal(out: *Output, io: anytype, path: []const u8) !void {
     errdefer out.closeOwned(io) catch {};
     const address = try net.Address.initUnix(path);
-    try bound_socket.openUnix(io, .datagram, &out.control, out, done);
+    out.control_pending = true;
+    bound_socket.openUnix(io, .datagram, &out.control, out, done) catch |err| {
+        out.control_pending = false;
+        return err;
+    };
     const fd = try (try out.wait(io)).socket;
     out.journal_fd = fd;
-    try io.connect(.{ .fd = fd, .addr = address, .deadline_ns = std.time.ns_per_s }, &out.control, out, done);
+    out.control_pending = true;
+    io.connect(.{ .fd = fd, .addr = address, .deadline_ns = std.time.ns_per_s }, &out.control, out, done) catch |err| {
+        out.control_pending = false;
+        return err;
+    };
     try (try out.wait(io)).connect;
     out.streams[2].?.fd = fd;
 }
@@ -493,7 +516,11 @@ fn closeOwned(out: *Output, io: anytype) !void {
     var failure: ?anyerror = null;
     for ([_]*?posix.fd_t{ &out.file_fd, &out.journal_fd }) |owned| {
         const fd = owned.* orelse continue;
-        try io.close(.{ .fd = fd }, &out.control, out, done);
+        out.control_pending = true;
+        io.close(.{ .fd = fd }, &out.control, out, done) catch |err| {
+            out.control_pending = false;
+            return err;
+        };
         owned.* = null;
         (try out.wait(io)).close catch |err| {
             failure = err;
@@ -504,6 +531,21 @@ fn closeOwned(out: *Output, io: anytype) !void {
 
 const SimIO = @import("sim_io.zig").SimIO;
 const testing = std.testing;
+
+test "logging retains its pending write after a tick error" {
+    var io = try SimIO.init(testing.allocator, .{ .hostility = .none });
+    defer io.deinit();
+    try io.setFileBytes(stderr, "");
+    var out = try init(testing.allocator, .logfmt, true, false, .off);
+    defer out.deinit(testing.allocator);
+    send(&out, .info, .{ .line = "pending\n" });
+    io.fail_next_tick = true;
+    try testing.expectError(error.InjectedTickFailure, out.finish(&io));
+    try testing.expect(out.hasPendingOperations());
+    try io.tick(0);
+    try out.finish(&io);
+    try testing.expect(!out.hasPendingOperations());
+}
 
 test "structured logging appends short writes and drains both destinations before close" {
     var io = try SimIO.init(testing.allocator, .{});

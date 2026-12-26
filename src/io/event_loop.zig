@@ -827,7 +827,9 @@ pub fn EventLoopOf(comptime IO: type) type {
             self.dht_engine = null;
             self.http_executor = null;
             self.udp_tracker_executor = null;
-            self.drainRemainingCqes();
+            if (!self.drainRemainingCqes()) {
+                @panic("event loop shutdown cannot release in-flight I/O buffers safely");
+            }
 
             web_seed_handler.deinit(self);
 
@@ -835,9 +837,11 @@ pub fn EventLoopOf(comptime IO: type) type {
             self.retired_stores.deinit(self.allocator);
             self.data_files.pump();
             while (self.data_files.changes != 0) self.io.tick(1) catch break;
+            if (self.data_files.changes != 0) @panic("file pool still has I/O in flight during shutdown");
             // No producer threads remain. Finish while callback targets
             // are still alive and the backend can make progress.
             if (self.log_output) |out| out.finish(&self.io) catch {
+                if (out.hasPendingOperations()) @panic("logging output still has I/O in flight during shutdown");
                 out.failed = true;
             };
             self.data_files.deinit();
@@ -989,7 +993,7 @@ pub fn EventLoopOf(comptime IO: type) type {
         /// Drain pending CQEs from the io_interface ring after fds are closed.
         /// Used during deinit to ensure the kernel has finished touching any
         /// buffers we're about to free.
-        fn drainRemainingCqes(self: *Self) void {
+        fn drainRemainingCqes(self: *Self) bool {
             var drain_rounds: u32 = 0;
             // Every operation was ended, so this comes to an end. The limit is
             // only there to report a bug instead of hanging.
@@ -1009,7 +1013,9 @@ pub fn EventLoopOf(comptime IO: type) type {
                     .reads = self.pending_reads.items.len,
                     .buffer_operations = self.pendingBufferOperations(),
                 });
+                return false;
             }
+            return true;
         }
 
         fn pendingBufferOperations(self: *const Self) usize {
@@ -1997,10 +2003,19 @@ pub fn EventLoopOf(comptime IO: type) type {
         }
 
         const StartupWaitCtx = struct {
+            allocator: std.mem.Allocator,
+            completion: io_interface.Completion = .{},
             done: bool = false,
+            abandoned: bool = false,
             err: ?anyerror = null,
             fd: posix.fd_t = -1,
         };
+
+        fn newStartupWait(self: *Self) !*StartupWaitCtx {
+            const ctx = try self.allocator.create(StartupWaitCtx);
+            ctx.* = .{ .allocator = self.allocator };
+            return ctx;
+        }
 
         fn startupWaitComplete(
             userdata: ?*anyopaque,
@@ -2021,26 +2036,38 @@ pub fn EventLoopOf(comptime IO: type) type {
                 .setsockopt => |r| if (r) |_| null else |err| err,
                 else => error.UnexpectedResult,
             };
+            if (ctx.abandoned) ctx.allocator.destroy(ctx);
             return .disarm;
         }
 
         fn waitStartupOp(self: *Self, ctx: *StartupWaitCtx) !void {
-            while (!ctx.done) try self.io.tick(1);
-            if (ctx.err) |err| return err;
+            while (!ctx.done) self.io.tick(1) catch |err| {
+                if (!ctx.done) {
+                    ctx.abandoned = true;
+                    return err;
+                }
+            };
+            const err = ctx.err;
+            self.allocator.destroy(ctx);
+            if (err) |failure| return failure;
         }
 
         fn listenForStartup(self: *Self, op: io_interface.ListenOp) !void {
-            var ctx = StartupWaitCtx{};
-            var completion = io_interface.Completion{};
-            try self.io.listen(op, &completion, &ctx, startupWaitComplete);
-            try self.waitStartupOp(&ctx);
+            const ctx = try self.newStartupWait();
+            self.io.listen(op, &ctx.completion, ctx, startupWaitComplete) catch |err| {
+                self.allocator.destroy(ctx);
+                return err;
+            };
+            try self.waitStartupOp(ctx);
         }
 
         fn setsockoptForStartup(self: *Self, op: io_interface.SetsockoptOp) !void {
-            var ctx = StartupWaitCtx{};
-            var completion = io_interface.Completion{};
-            try self.io.setsockopt(op, &completion, &ctx, startupWaitComplete);
-            try self.waitStartupOp(&ctx);
+            const ctx = try self.newStartupWait();
+            self.io.setsockopt(op, &ctx.completion, ctx, startupWaitComplete) catch |err| {
+                self.allocator.destroy(ctx);
+                return err;
+            };
+            try self.waitStartupOp(ctx);
         }
 
         /// Start listening for inbound uTP/DHT connections on a UDP socket.
@@ -2301,21 +2328,26 @@ pub fn EventLoopOf(comptime IO: type) type {
         }
 
         fn cancelListenerOperation(self: *Self, target: *io_interface.Completion) !void {
-            var ctx: StartupWaitCtx = .{};
-            var completion: io_interface.Completion = .{};
-            try self.io.cancel(.{ .target = target }, &completion, &ctx, startupWaitComplete);
-            self.waitStartupOp(&ctx) catch |err| switch (err) {
+            const ctx = try self.newStartupWait();
+            self.io.cancel(.{ .target = target }, &ctx.completion, ctx, startupWaitComplete) catch |err| {
+                self.allocator.destroy(ctx);
+                return err;
+            };
+            self.waitStartupOp(ctx) catch |err| switch (err) {
                 error.AlreadyCompleted, error.OperationNotFound => {},
                 else => return err,
             };
         }
 
         fn waitForListenerClose(self: *Self, fd: *?posix.fd_t) !void {
-            var ctx: StartupWaitCtx = .{};
-            var completion: io_interface.Completion = .{};
-            try self.io.close(.{ .fd = fd.* orelse return }, &completion, &ctx, startupWaitComplete);
+            const closing_fd = fd.* orelse return;
+            const ctx = try self.newStartupWait();
+            self.io.close(.{ .fd = closing_fd }, &ctx.completion, ctx, startupWaitComplete) catch |err| {
+                self.allocator.destroy(ctx);
+                return err;
+            };
             fd.* = null; // close consumes the descriptor even when it reports an error
-            try self.waitStartupOp(&ctx);
+            try self.waitStartupOp(ctx);
         }
 
         /// The session manager has removed old announce requests before this
@@ -4550,6 +4582,33 @@ test "removing a torrent closes peers omitted from its membership index" {
     el.removeTorrent(tid);
     try std.testing.expectEqual(PeerState.free, peer.state);
     try std.testing.expectEqual(@as(usize, 0), el.downloading_pieces.count());
+}
+
+test "a startup cancellation keeps its completion through a tick error" {
+    const SimIO = @import("sim_io.zig").SimIO;
+    const allocator = std.testing.allocator;
+    var el = try EventLoopOf(SimIO).initBareWithIO(allocator, try SimIO.init(allocator, .{ .hostility = .none }), 0);
+    defer el.deinit();
+    el.io.fail_next_tick = true;
+    try std.testing.expectError(error.InjectedTickFailure, el.cancelListenerOperation(&el.accept_completion));
+    try std.testing.expectEqual(@as(usize, 1), el.io.loans.items.len);
+    try el.io.tick(0);
+    try std.testing.expectEqual(@as(usize, 0), el.io.loans.items.len);
+}
+
+test "shutdown refuses to release buffers while an I/O backend cannot drain" {
+    const SimIO = @import("sim_io.zig").SimIO;
+    const allocator = std.testing.allocator;
+    var el = try EventLoopOf(SimIO).initBareWithIO(allocator, try SimIO.init(allocator, .{ .hostility = .none }), 0);
+    defer {
+        el.io.fail_all_ticks = false;
+        el.deinit();
+    }
+    el.udp_fd = 1;
+    try utp_handler.submitUtpSend(&el, "pending", .initIp4(.{ 127, 0, 0, 1 }, 0));
+    el.io.fail_all_ticks = true;
+    try std.testing.expect(!el.drainRemainingCqes());
+    try std.testing.expect(el.utp_send_inflight != 0);
 }
 
 test "selectTransport always returns tcp when outgoing utp disabled" {

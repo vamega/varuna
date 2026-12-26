@@ -176,6 +176,7 @@ pub const Use = union(enum) {
 /// What `open` needs until it calls back. It belongs next to the completion.
 pub const Opening = struct {
     io: *anyopaque = undefined,
+    abandoned: bool = false,
     source: ?*Source = null,
     source_generation: u64 = 0,
     userdata: ?*anyopaque = null,
@@ -275,6 +276,11 @@ fn stepEnded(comptime IoPtr: type) ifc.Callback {
         fn cb(userdata: ?*anyopaque, completion: *ifc.Completion, result: ifc.Result) ifc.CallbackAction {
             const self: *Opening = @ptrCast(@alignCast(userdata.?));
             const io: IoPtr = @ptrCast(@alignCast(self.io));
+            if (self.abandoned) {
+                if (result == .socket) self.fd = result.socket catch -1;
+                if (self.fd >= 0) io.closeSocket(self.fd);
+                return self.callback(self.userdata, completion, .{ .socket = error.Canceled });
+            }
             switch (result) {
                 .socket => |r| self.fd = r catch |err| return finish(self, io, completion, err),
                 .setsockopt => |r| r catch |err| switch (self.step) {
@@ -333,18 +339,49 @@ fn stepEnded(comptime IoPtr: type) ifc.Callback {
 /// As `open`, for callers that can wait. It ticks `io`.
 pub fn openAndWait(io: anytype, source: ?*Source, use: Use) !posix.fd_t {
     const Wait = struct {
+        io: @TypeOf(io),
+        opening: Opening = .{},
+        completion: ifc.Completion = .{},
         result: ?(anyerror!posix.fd_t) = null,
+        abandoned: bool = false,
 
         fn cb(userdata: ?*anyopaque, _: *ifc.Completion, result: ifc.Result) ifc.CallbackAction {
             const self: *@This() = @ptrCast(@alignCast(userdata.?));
+            if (self.abandoned) {
+                if (result.socket) |fd| self.io.closeSocket(fd) else |_| {}
+                std.heap.page_allocator.destroy(self);
+                return .disarm;
+            }
             self.result = result.socket;
             return .disarm;
         }
     };
-    var wait: Wait = .{};
-    var opening: Opening = .{};
-    var completion: ifc.Completion = .{};
-    try open(io, source, &opening, use, &completion, &wait, Wait.cb);
-    while (wait.result == null) try io.tick(1);
-    return wait.result.?;
+    const wait = try std.heap.page_allocator.create(Wait);
+    wait.* = .{ .io = io };
+    open(io, source, &wait.opening, use, &wait.completion, wait, Wait.cb) catch |err| {
+        std.heap.page_allocator.destroy(wait);
+        return err;
+    };
+    while (wait.result == null) io.tick(1) catch |err| {
+        if (wait.result == null) {
+            wait.abandoned = true;
+            wait.opening.abandoned = true;
+            return err;
+        }
+    };
+    const result = wait.result.?;
+    std.heap.page_allocator.destroy(wait);
+    return result;
+}
+
+test "a socket opening survives a tick error until its completion" {
+    const SimIO = @import("sim_io.zig").SimIO;
+    var io = try SimIO.init(std.testing.allocator, .{ .seed = 1, .hostility = .none });
+    defer io.deinit();
+    io.config.max_ops_per_tick = 1;
+    io.fail_next_tick = true;
+    try std.testing.expectError(error.InjectedTickFailure, openAndWait(&io, null, .{ .listen_tcp = 0 }));
+    try io.tick(0);
+    try std.testing.expectEqual(@as(usize, 0), io.loans.items.len);
+    try std.testing.expectEqual(@as(usize, 0), io.open_fds.count());
 }

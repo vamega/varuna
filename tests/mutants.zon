@@ -3,6 +3,42 @@
 // in order. When the code moves on, the tool calls the entry stale: update it.
 .{
     .{
+        .name = "logging-forgets-pending-write-on-tick-error",
+        .file = "src/io/log_output.zig",
+        .old = "if (s.pending) return true;",
+        .new = "if (s.pending and false) return true;",
+    },
+    .{
+        .name = "bound-socket-abandon-continues-opening",
+        .file = "src/io/bound_socket.zig",
+        .old = "wait.opening.abandoned = true;",
+        .new = "",
+    },
+    .{
+        .name = "startup-wait-forgets-abandonment",
+        .file = "src/io/event_loop.zig",
+        .old = "ctx.abandoned = true;",
+        .new = "ctx.abandoned = false;",
+    },
+    .{
+        .name = "shutdown-drain-ignores-pending-io",
+        .file = "src/io/event_loop.zig",
+        .old = "return false;\n            }\n            return true;\n        }\n\n        fn pendingBufferOperations",
+        .new = "return true;\n            }\n            return true;\n        }\n\n        fn pendingBufferOperations",
+    },
+    .{
+        .name = "kernel-loans-forgets-late-iovecs",
+        .file = "src/io/kernel_loans.zig",
+        .old = "self.overflow_regions.append(std.heap.page_allocator, .{ .ptr = @constCast(memory.ptr), .len = memory.len, .kind = kind }) catch @panic(\"out of memory\");",
+        .new = "",
+    },
+    .{
+        .name = "store-rejection-history-oom-reports-saved",
+        .file = "src/storage/torrent_store_writer.zig",
+        .old = "if (ticket >= first) return .rejected;",
+        .new = "if (ticket < first) return .rejected;",
+    },
+    .{
         .name = "deferred-cache-forgets-old-owner",
         .file = "src/io/seed_handler.zig",
         .old = "piece_buffer.next_free = self.deferred_piece_buffers;",
@@ -23,8 +59,8 @@
     .{
         .name = "recheck-cancel-after-hasher",
         .file = "src/io/event_loop.zig",
-        .old = "self.drainRemainingCqes();",
-        .new = "self.cancelAllRechecks();\n            self.drainRemainingCqes();",
+        .old = "if (!self.drainRemainingCqes()) {",
+        .new = "self.cancelAllRechecks();\n            if (!self.drainRemainingCqes()) {",
     },
     .{
         .name = "recheck-start-during-shutdown",
