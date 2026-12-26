@@ -627,6 +627,7 @@ utp-peer-outlives-connection	src.root	io.utp_handler.test.one uTP peer after the
 utp-pending-waits-for-ack	tests.all	utp_link_test.test.every byte arrives over a bad link, and never late
 utp-plaintext-retry-although-forced	tests.all	utp_peer_test.test.a uTP peer without encryption is tried again without, unless encryption is a must
 utp-probe-ends-connection	src.root	net.utp.test.a closed window is probed with one byte until it opens
+utp-queue-overallocates	src.root	net.utp.test.uTP send queue fits a framed MiB without excessive spare capacity
 utp-refusal-not-noticed	tests.all	utp_peer_test.test.a peer that refuses uTP too is not dialed again at once
 utp-reorder-index-9ed7200	src.root	net.utp.test.reorder buffer delivers buffered packets when gap is filled
 utp-resend-ignores-window	src.root	net.utp.test.after a timeout, the window limits what is sent again

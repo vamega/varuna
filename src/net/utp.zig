@@ -591,7 +591,7 @@ pub const UtpSocket = struct {
         if (total == 0) return &.{};
         const alloc = self.allocator orelse return error.NoAllocator;
         self.compactPendingSend();
-        try self.pending_send.ensureUnusedCapacity(alloc, total);
+        try self.reservePendingSend(alloc, total);
         const start = self.pending_send.items.len;
         for (parts) |part| self.pending_send.appendSliceAssumeCapacity(part);
         return self.pending_send.items[start..];
@@ -1078,9 +1078,22 @@ pub const UtpSocket = struct {
         self.out_buf_head = 0;
     }
 
+    const compact_threshold = 64 * 1024;
+
+    fn reservePendingSend(self: *UtpSocket, alloc: std.mem.Allocator, total: usize) !void {
+        if (total <= self.pending_send.capacity - self.pending_send.items.len) return;
+        const needed = try std.math.add(usize, self.pending_send.items.len, total);
+        if (needed <= compact_threshold) return self.pending_send.ensureUnusedCapacity(alloc, total);
+
+        // Piece bursts tend to be powers of two. Allow room for framing
+        // and the consumed prefix that the cursor has yet to reclaim.
+        const burst = try std.math.ceilPowerOfTwo(usize, @max(compact_threshold, needed - compact_threshold));
+        try self.pending_send.ensureTotalCapacityPrecise(alloc, burst + compact_threshold);
+    }
+
     fn compactPendingSend(self: *UtpSocket) void {
         if (self.pending_send_offset == 0) return;
-        if (self.pending_send_offset < 64 * 1024 and self.pending_send_offset * 2 < self.pending_send.items.len) {
+        if (self.pending_send_offset < compact_threshold and self.pending_send_offset * 2 < self.pending_send.items.len) {
             return;
         }
         const remaining = self.pending_send.items[self.pending_send_offset..];
@@ -2778,6 +2791,22 @@ test "a closed window is probed with one byte until it opens" {
     // The byte that it dropped goes at once.
     sender.receive(.{ .ack_nr = 10, .at = now_us + 1000, .window = 50_000 });
     try sender.expectResent(now_us + 1000, &.{11});
+}
+
+test "uTP send queue fits a framed MiB without excessive spare capacity" {
+    var sock: UtpSocket = .{ .allocator = std.testing.allocator };
+    defer sock.deinit();
+    const header: [13]u8 = @splat(1);
+    const block: [16 * 1024]u8 = @splat(2);
+    for (0..64) |_| _ = try sock.queueSendParts(&.{ &header, &block });
+    const frame_len = header.len + block.len;
+    try std.testing.expectEqual(64 * frame_len, sock.pendingSendSlice().len);
+    try std.testing.expect(sock.pending_send.capacity <= 1024 * 1024 + 64 * 1024);
+    for (0..64) |i| {
+        const frame = sock.pendingSendSlice()[i * frame_len ..][0..frame_len];
+        try std.testing.expectEqualSlices(u8, &header, frame[0..header.len]);
+        try std.testing.expectEqualSlices(u8, &block, frame[header.len..]);
+    }
 }
 
 test "uTP queue appends a complete frame or leaves the unsent tail alone" {

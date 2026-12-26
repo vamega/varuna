@@ -4353,4 +4353,10 @@
         .old = "return (try self.controls.acquire(allocator))[0..len];",
         .new = "return (try allocator.create([control_capacity]u8))[0..len];",
     },
+    .{
+        .name = "utp-queue-overallocates",
+        .file = "src/net/utp.zig",
+        .old = "try self.reservePendingSend(alloc, total);",
+        .new = "try self.pending_send.ensureUnusedCapacity(alloc, total);",
+    },
 }

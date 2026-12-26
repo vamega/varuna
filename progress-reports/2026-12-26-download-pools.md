@@ -128,3 +128,28 @@ message pools.
 | TCP 64 KiB | 18 / 221 → 18 / 217 | 1189.0 → 1226.9 | 0.115 → 0.110 | 33.14 / 35.26 → 33.10 / 35.20 |
 | TCP 1 MiB | 18 / 156 → 18 / 210 | 463.3 → 454.1 | 0.120 → 0.120 | 35.70 / 37.58 → 35.60 / 37.56 |
 | uTP 1 MiB | 39 / 618 → 39 / 652 | 156.9 → 156.7 | 0.560 → 0.560 | 35.95 / 33.95 → 35.86 / 33.86 |
+
+### 4. uTP send queue
+
+Keep each connection's byte queue contiguous so encryption and
+packetization can operate on the appended frame. Leave small sends
+on the existing growth policy. On growth above 64 KiB, allow a
+power-of-two burst plus 64 KiB for headers and cursor space. Preserve
+the same compaction threshold, atomic append on failure, flow control
+and retransmission storage. This is a growth policy, not a hard cap.
+An irregular burst just past a threshold can reserve more than the
+previous policy. A pool of queues would also retain large buffers
+across connections.
+
+In the first 1 MiB piece uTP profile, ten requests totalling 4,152,547
+bytes became eight totalling 2,433,568. The last capacity went from
+1,494,981 to 1,114,112. Across the three profiles median total seeder
+requests fell from 4,241,132 to 2,598,757 bytes. See
+`src/net/utp.zig:594,1081,2798`. 210 tests passed and the previous
+growth policy failed the new capacity test.
+
+| Piece size and transport | Calls, seed / leech | MiB/s | CPU s | Peak MiB, seed / leech |
+|---|---:|---:|---:|---:|
+| TCP 64 KiB | 18 / 217 → 18 / 215 | 1245.6 → 1247.1 | 0.110 → 0.110 | 33.01 / 34.66 → 33.01 / 34.53 |
+| TCP 1 MiB | 18 / 210 → 18 / 207 | 455.7 → 482.7 | 0.110 → 0.110 | 35.53 / 37.63 → 35.51 / 37.20 |
+| uTP 1 MiB | 39 / 652 → 37 / 641 | 156.9 → 161.5 | 0.570 → 0.565 | 35.80 / 33.89 → 35.76 / 33.82 |
