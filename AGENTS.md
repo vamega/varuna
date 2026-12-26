@@ -217,6 +217,7 @@ When adding daemon I/O, use the ring or event loop and run `zig build test-sysca
 See [docs/io_uring_static_violation_analysis.md](docs/io_uring_static_violation_analysis.md) for the static analysis of current and historical violations.
 
 ## Key Docs
+- [Complete transfer memory and locality work](progress-reports/2026-12-26-transfer-completion.md)
 - [Measure kernel send zero-copy for TCP piece batches](progress-reports/2026-12-26-sendmsg-zc.md)
 - [Share uTP DATA packets through send completion](progress-reports/2026-12-26-shared-utp.md)
 - [Measure direct TCP receives with header lookahead](progress-reports/2026-12-26-receive-lookahead.md)
