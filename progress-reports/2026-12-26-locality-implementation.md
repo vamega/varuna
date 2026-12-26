@@ -223,3 +223,42 @@ The first full compile caught an unrelated queue access in the session
 manager test that I changed during the deque conversion. Restored its
 array access at `src/daemon/session_manager.zig:4648`. This is test-only
 and has no effect on the measured release binaries.
+
+## 10. Direct uTP framing
+
+Reserve each frame in the application stream before changing its contents
+or advancing encryption. Copy a PIECE header and the shared read buffer
+directly into it. This removes one intermediate pooled buffer and one
+16,397-byte malloc per full block. Three instrumented uploads per version
+gave 4,262 → 198 allocation or resize calls and 68.14 → 4.16 MiB requested
+per 64 MiB upload. Counts cover the entire seeder during the transfer.
+These are cumulative bytes. Median process peaks moved by less than
+0.4 MiB on either transport in the incremental test.
+
+| Comparison | MiB/s before → after | CPU s before → after |
+|---|---:|---:|
+| TCP, framing only, CPUs 0–3 | 99.5 → 84.9 | 0.200 → 0.205 |
+| uTP, framing only, CPUs 0–3 | 18.5 → 17.3 | 1.210 → 1.215 |
+| TCP, original to step 10, CPUs 4–7 | 70.8 → 113.7 | 0.330 → 0.220 |
+| uTP, original to step 10, CPUs 4–7 | 20.0 → 18.1 | 1.495 → 1.505 |
+
+Ten runs per side, all 80 files matched. These interleaved comparisons
+alternated ABBA and BAAB. Both builds had very wide timing ranges.
+Repeat with all six orders of three builds twice each on CPUs 0–3,
+12 transfers per build and transport, all 72 files matched.
+
+| Metric | Original | Through step 9 | Through step 10 |
+|---|---:|---:|---:|
+| TCP MiB/s | 96.5 | 193.6 | 171.1 |
+| TCP CPU s | 0.305 | 0.175 | 0.175 |
+| uTP MiB/s | 27.2 | 28.5 | 33.8 |
+| uTP CPU s | 1.195 | 1.175 | 1.140 |
+| uTP peak MiB, seed / leech | 105.5 / 103.6 | 35.1 / 33.1 | 34.9 / 33.0 |
+
+The uTP decline did not repeat. Step 10 changes only the uTP path.
+TCP wall speed was lower than step 9 in both comparisons despite the
+unchanged TCP code. In the repeat, TCP ranges were 166–244 and 118–322
+MiB/s at steps 9 and 10. Avoid assigning a precise speed effect to framing
+from this shared machine. 190 focused tests passed including 24 daemon
+simulation seeds. See `src/io/utp_handler.zig:741,800`,
+`src/net/utp.zig:573` and `src/io/seed_handler.zig:179`.

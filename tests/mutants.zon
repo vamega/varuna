@@ -4125,4 +4125,10 @@
         .old = "if (err == error.UtpSendSlotsFull) return;",
         .new = "if (err == error.UtpSendSlotsFull) { _ = queue.popFront(); return; }",
     },
+    .{
+        .name = "utp-frame-overwrites-tail",
+        .file = "src/net/utp.zig",
+        .old = "return self.pending_send.items[start..];",
+        .new = "return self.pending_send.items[start -| 1 ..];",
+    },
 }

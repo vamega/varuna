@@ -571,11 +571,22 @@ pub const UtpSocket = struct {
     /// Append bytes to the ordered application send queue. Returns the copy in
     /// the queue, which the caller may change before it sends anything.
     pub fn queueSendBytes(self: *UtpSocket, data: []const u8) ![]u8 {
-        if (data.len == 0) return &.{};
+        return self.queueSendParts(&.{data});
+    }
+
+    /// Reserve the whole frame before appending so a failed allocation
+    /// cannot leave a header without its payload in the ordered stream.
+    /// No part may alias pending_send, which can move when it grows.
+    pub fn queueSendParts(self: *UtpSocket, parts: []const []const u8) ![]u8 {
+        var total: usize = 0;
+        for (parts) |part| total = try std.math.add(usize, total, part.len);
+        if (total == 0) return &.{};
         const alloc = self.allocator orelse return error.NoAllocator;
         self.compactPendingSend();
-        try self.pending_send.appendSlice(alloc, data);
-        return self.pending_send.items[self.pending_send.items.len - data.len ..];
+        try self.pending_send.ensureUnusedCapacity(alloc, total);
+        const start = self.pending_send.items.len;
+        for (parts) |part| self.pending_send.appendSliceAssumeCapacity(part);
+        return self.pending_send.items[start..];
     }
 
     /// Return the not-yet-packetized application bytes.
@@ -2759,4 +2770,19 @@ test "a closed window is probed with one byte until it opens" {
     // The byte that it dropped goes at once.
     sender.receive(.{ .ack_nr = 10, .at = now_us + 1000, .window = 50_000 });
     try sender.expectResent(now_us + 1000, &.{11});
+}
+
+test "uTP queue appends a complete frame or leaves the unsent tail alone" {
+    var bytes: [4096]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&bytes);
+    var sock: UtpSocket = .{ .allocator = fixed.allocator() };
+    defer sock.deinit();
+    _ = try sock.queueSendBytes("ab");
+    sock.consumePendingSend(1);
+    const frame = try sock.queueSendParts(&.{ "head", "", "body" });
+    try std.testing.expectEqualStrings("headbody", frame);
+    frame[0] = 'H';
+    const large: [8192]u8 = @splat(42);
+    try std.testing.expectError(error.OutOfMemory, sock.queueSendParts(&.{ "bad", &large }));
+    try std.testing.expectEqualStrings("bHeadbody", sock.pendingSendSlice());
 }

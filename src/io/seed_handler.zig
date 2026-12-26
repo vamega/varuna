@@ -182,17 +182,7 @@ fn submitUtpPieceBatch(self: anytype, slot: u16, batch: anytype) bool {
         const start: usize = @intCast(resp.block_offset);
         const block_data = resp.piece_buffer.buf[start .. start + block_len];
 
-        // Build PIECE message payload: index(4) + begin(4) + block data
-        const payload_len = 8 + block_len;
-        const send_buf = self.message_buffers.acquire(self.allocator, payload_len) catch return false;
-        defer self.message_buffers.release(self.allocator, send_buf);
-
-        std.mem.writeInt(u32, send_buf[0..4], resp.piece_index, .big);
-        std.mem.writeInt(u32, send_buf[4..8], resp.block_offset, .big);
-        @memcpy(send_buf[8..][0..block_len], block_data);
-
-        // Message ID 7 = piece
-        utp_handler.utpSendMessage(self, slot, 7, send_buf) catch return false;
+        utp_handler.utpSendPiece(self, slot, resp.piece_index, resp.block_offset, block_data) catch return false;
     }
     return true;
 }

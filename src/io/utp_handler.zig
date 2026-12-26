@@ -737,13 +737,17 @@ pub fn sendBytes(self: anytype, utp_slot: u16, data: []const u8) !void {
 /// Send data over a uTP connection (wraps it in uTP DATA packets).
 /// Stores the packet in the outbound buffer for retransmission.
 pub fn utpSendData(self: anytype, peer_slot: u16, data: []const u8) !void {
+    return utpSendParts(self, peer_slot, &.{data});
+}
+
+fn utpSendParts(self: anytype, peer_slot: u16, parts: []const []const u8) !void {
     const peer = &self.peers[peer_slot];
     const utp_slot = peer.utp_slot orelse return error.NotUtpPeer;
     const mgr = self.utp_manager orelse return error.NoUtpManager;
     const sock = mgr.getSocket(utp_slot) orelse return error.NoSocket;
 
     // Encrypted last, because a message that is encrypted must also be sent.
-    const queued = try sock.queueSendBytes(data);
+    const queued = try sock.queueSendParts(parts);
     peer.crypto.encryptBuf(queued);
     // The data is in the stream now. What cannot be sent yet follows later.
     flushUtpPendingData(self, utp_slot) catch |err| {
@@ -793,19 +797,17 @@ pub fn utpSendMessage(self: anytype, peer_slot: u16, id: u8, payload: []const u8
     std.mem.writeInt(u32, header[0..4], msg_len, .big);
     header[4] = id;
 
-    if (payload.len <= 12) {
-        var combined: [17]u8 = undefined;
-        @memcpy(combined[0..5], &header);
-        @memcpy(combined[5 .. 5 + payload.len], payload);
-        try utpSendData(self, peer_slot, combined[0 .. 5 + payload.len]);
-    } else {
-        const total_len = 5 + payload.len;
-        const send_buf = try self.allocator.alloc(u8, total_len);
-        defer self.allocator.free(send_buf);
-        @memcpy(send_buf[0..5], &header);
-        @memcpy(send_buf[5..total_len], payload);
-        try utpSendData(self, peer_slot, send_buf);
-    }
+    try utpSendParts(self, peer_slot, &.{ &header, payload });
+}
+
+/// Copy a PIECE directly from the shared read buffer to the socket queue.
+pub fn utpSendPiece(self: anytype, peer_slot: u16, piece: u32, offset: u32, block: []const u8) !void {
+    var header: [13]u8 = undefined;
+    std.mem.writeInt(u32, header[0..4], @intCast(9 + block.len), .big);
+    header[4] = 7;
+    std.mem.writeInt(u32, header[5..9], piece, .big);
+    std.mem.writeInt(u32, header[9..13], offset, .big);
+    try utpSendParts(self, peer_slot, &.{ &header, block });
 }
 
 /// Find the peer slot associated with a uTP connection slot.
