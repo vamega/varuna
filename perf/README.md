@@ -18,6 +18,8 @@ See [transfer allocator benchmarks](../progress-reports/2026-12-26-transfer-allo
 
 [Reuse encrypted TCP batches](../progress-reports/2026-12-26-encrypted-batches.md)
 
+[Reuse single-span recheck storage](../progress-reports/2026-12-26-recheck-storage.md)
+
 ## Logging costs
 
 `zig build bench -Doptimize=fast` measures `log_logfmt` and `log_json` with

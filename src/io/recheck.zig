@@ -106,6 +106,14 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
         // Per-slot tracking for pipelined pieces
         slots: [max_in_flight]Slot = @as([max_in_flight]Slot, @splat(.{})),
 
+        // Kept outside Slot so resetting a slot cannot overwrite a borrowed span.
+        // Each single-span read has one stable address through cancellation.
+        scratch: [max_in_flight]struct {
+            span: [1]Layout.Span = undefined,
+            single: [1]*ReadOp = undefined,
+            op: ?*ReadOp = null,
+        } = @splat(.{}),
+
         // Completion
         done: bool = false,
         destroy_requested: bool = false,
@@ -202,11 +210,7 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
             return self;
         }
 
-        /// Per-read tracking so that the io_interface callback can find the
-        /// owning recheck + slot. Heap-allocated because each piece may have
-        /// multiple spans in flight in parallel (one ReadOp per span);
-        /// recheck is a one-shot startup phase, so the per-read alloc is not
-        /// hot-path.
+        /// One per outstanding span. Recycle the common single-file case.
         const ReadOp = struct {
             completion: io_interface.Completion = .{},
             cancel_completion: io_interface.Completion = .{},
@@ -372,7 +376,7 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
         fn submitPieces(self: *Self) void {
             var submitted: u32 = 0;
             while (submitted < max_in_flight and !self.done) {
-                if (!self.submitNextPiece()) break;
+                if (!self.submitNextPiece(null)) break;
                 submitted += 1;
             }
         }
@@ -489,6 +493,8 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
         /// Called when a hasher result arrives for a recheck piece.
         /// Updates the complete_pieces bitfield and advances the pipeline.
         pub fn handleHashResult(self: *Self, result: Hasher.Result) void {
+            self.enterLifecycle();
+            defer self.leaveLifecycle();
             const piece_index = result.piece_index;
             const piece_buf = result.piece_buf;
             if (self.destroy_requested) {
@@ -509,12 +515,6 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
                 self.in_flight_hashes -= 1;
             }
 
-            // The hasher returns the piece_buf pointer but does not free it.
-            // Save allocator locally because the completion callback may destroy
-            // self (via cancelRecheckForTorrent) before this defer runs.
-            const alloc = self.allocator;
-            defer alloc.free(piece_buf);
-
             if (result.is_contradiction) self.stopWith(.{
                 .operation = .check,
                 .err = error.ContradictoryHashes,
@@ -522,14 +522,15 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
             });
 
             if (slot_idx) |idx| {
-                // Clear the slot's buf reference so finishSlot does not double-free.
-                self.slots[idx].buf = null;
+                // Ownership has returned. The next admitted read can reuse it.
+                self.slots[idx].buf = piece_buf;
                 if (self.requiresV2MerkleVerificationForSlot(idx)) {
                     self.finishV2MerkleSlot(idx, result.actual_hash_v2);
                 } else {
                     self.finishSlot(idx, result.valid);
                 }
             } else {
+                self.allocator.free(piece_buf);
                 // Orphan result
                 if (result.valid) {
                     self.markPieceComplete(piece_index);
@@ -547,7 +548,7 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
         /// the OOM path before the read submit) — for `.hashing` slots the
         /// buffer is owned by the hasher (cleared to null in
         /// `finishRead` on successful submit), and the hasher's own
-        /// teardown / `handleHashResult` defer is responsible for freeing
+        /// teardown or orphan result handler is responsible for freeing
         /// it. Freeing it here would double-free against `hasher.deinit`'s
         /// pending-job sweep during `EventLoop.deinit`.
         pub fn destroy(self: *Self) void {
@@ -602,6 +603,7 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
                 deinitV2FileRechecks(self.allocator, states);
                 self.v2_files = null;
             }
+            for (&self.scratch) |*entry| if (entry.op) |op| self.allocator.destroy(op);
             self.complete_pieces.deinit(self.allocator);
             self.written.deinit(self.allocator);
             if (self.open_count) |n| n.* -= 1;
@@ -675,7 +677,7 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
         fn finishReadOp(self: *Self, op: *ReadOp) void {
             if (op.read_in_flight or op.cancel_in_flight) return;
             self.detachReadOp(op);
-            self.allocator.destroy(op);
+            if (op != self.scratch[op.slot_idx].op) self.allocator.destroy(op);
         }
 
         fn cancelReadOp(self: *Self, op: *ReadOp) void {
@@ -716,7 +718,8 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
                 self.allocator.free(buf);
                 slot.buf = null;
             }
-            slot.read_ops.deinit(self.allocator);
+            if (slot.read_ops.capacity > 0 and slot.read_ops.items.ptr != self.scratch[slot_idx].single[0..].ptr)
+                slot.read_ops.deinit(self.allocator);
             if (self.budget) |budget| budget.give(slot.taken_reads, slot.taken_bytes);
             slot.* = .{};
         }
@@ -725,7 +728,11 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
         /// and submit io_uring reads for each span. Returns true if a piece
         /// was submitted, false if no work remains, no slot is free or the
         /// budget is used up.
-        fn submitNextPiece(self: *Self) bool {
+        fn submitNextPiece(self: *Self, previous: ?[]u8) bool {
+            // Never keep idle payloads outside the shared read budget.
+            var spare = previous;
+            defer if (spare) |buf| self.allocator.free(buf);
+
             // Find a free slot
             const slot_idx = self.findFreeSlot() orelse return false;
 
@@ -746,7 +753,8 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
             self.next_piece += 1;
 
             // Plan the verification
-            const plan = verify.planPieceVerification(self.allocator, self.session, piece_index) catch {
+            const scratch = &self.scratch[slot_idx];
+            const plan = verify.planPieceVerificationWithScratch(self.allocator, self.session, piece_index, &scratch.span) catch {
                 log.warn("failed to plan piece", .{ .piece = piece_index });
                 self.recordV2PieceFailure(piece_index);
                 self.pieces_done += 1;
@@ -755,7 +763,11 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
             };
 
             // Allocate scratch buffer for the piece data
-            const buf = self.allocator.alloc(u8, plan.piece_length) catch {
+            const buf = if (spare != null and spare.?.len == plan.piece_length) take: {
+                const bytes = spare.?;
+                spare = null;
+                break :take bytes;
+            } else self.allocator.alloc(u8, plan.piece_length) catch {
                 log.warn("out of memory allocating piece buffer", .{ .piece = piece_index });
                 self.recordV2PieceFailure(piece_index);
                 plan.deinit(self.allocator);
@@ -774,6 +786,7 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
                 .read_failed = false,
                 .taken_reads = @intCast(@max(1, plan.spans.len)),
                 .taken_bytes = buf.len,
+                .read_ops = if (plan.spans.len == 1) .initBuffer(&scratch.single) else .empty,
             };
             if (self.budget) |budget| budget.take(slot.taken_reads, slot.taken_bytes);
             Layout.zeroPadding(plan.spans, buf);
@@ -794,11 +807,13 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
                 }
 
                 const target = buf[span.piece_offset..][0..span.length];
-                const op = self.allocator.create(ReadOp) catch |err| {
+                const single = plan.spans.len == 1;
+                const op = (if (single) scratch.op else null) orelse self.allocator.create(ReadOp) catch |err| {
                     log.warn("failed to allocate recheck read", .{ .piece = piece_index, .reason = err });
                     slot.read_failed = true;
                     continue;
                 };
+                if (single) scratch.op = op;
                 op.* = .{
                     .parent = self,
                     .slot_idx = slot_idx,
@@ -809,7 +824,7 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
                 };
                 slot.read_ops.append(self.allocator, op) catch |err| {
                     log.warn("failed to track recheck read", .{ .piece = piece_index, .reason = err });
-                    self.allocator.destroy(op);
+                    if (!single) self.allocator.destroy(op);
                     slot.read_failed = true;
                     continue;
                 };
@@ -955,14 +970,7 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
             const slot = &self.slots[slot_idx];
             self.recordV2PieceHash(slot.piece_index, actual_hash_v2);
 
-            self.clearSlot(slot_idx);
-            self.pieces_done += 1;
-
-            if (!self.destroy_requested) {
-                _ = self.submitNextPiece();
-            }
-
-            self.checkComplete();
+            self.advanceSlot(slot_idx);
         }
 
         /// Finish processing a slot: free resources, mark piece done,
@@ -976,14 +984,19 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
                 self.recordV2PieceFailure(slot.piece_index);
             }
 
+            self.advanceSlot(slot_idx);
+        }
+
+        fn advanceSlot(self: *Self, slot_idx: u16) void {
+            const buf = self.slots[slot_idx].buf;
+            self.slots[slot_idx].buf = null;
             self.clearSlot(slot_idx);
             self.pieces_done += 1;
-
-            // Try to fill the pipeline with another piece
-            if (!self.destroy_requested) {
-                _ = self.submitNextPiece();
+            if (self.destroy_requested) {
+                if (buf) |bytes| self.allocator.free(bytes);
+                return;
             }
-
+            _ = self.submitNextPiece(buf);
             self.checkComplete();
         }
 

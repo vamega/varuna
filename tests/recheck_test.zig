@@ -1433,6 +1433,21 @@ const ManyRechecks = struct {
     }
 };
 
+test "single-span recheck reuses its scratch after a hash returns" {
+    var counter = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const w = try ManyRechecks.create();
+    defer w.destroy();
+    w.el.recheck_budget.max_reads = 1;
+    try w.start(1, &.{ManyRechecks.good_fd});
+    // Forward frees to the same testing allocator. Count only the recheck
+    // after the first read, independently of the simulator and hasher.
+    w.el.rechecks.items[0].allocator = counter.allocator();
+    try std.testing.expectEqual(1, try w.run());
+    try std.testing.expectEqual(sim_piece_count, w.good_pieces);
+    try std.testing.expectEqual(0, counter.allocations);
+    try std.testing.expectEqual(0, w.el.recheck_budget.bytes);
+}
+
 test "the rechecks of many torrents share a limit of pieces for each pass" {
     const w = try ManyRechecks.create();
     defer w.destroy();

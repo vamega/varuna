@@ -5,6 +5,8 @@ Update it whenever a milestone lands, the near-term backlog changes, or a new op
 
 ## Done
 
+- [Reuse single-span recheck storage](progress-reports/2026-12-26-recheck-storage.md)
+
 - [Reuse encrypted TCP batches](progress-reports/2026-12-26-encrypted-batches.md)
 
 - [Steady transfer measurements](progress-reports/2026-12-26-steady-allocations.md) separate SHA-1 from recheck I/O, plaintext from encrypted seeding, and sustained downloads from burst allocations. The two trial pool changes remain experimental.

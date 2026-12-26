@@ -3,6 +3,12 @@
 // in order. When the code moves on, the tool calls the entry stale: update it.
 .{
     .{
+        .name = "recheck-loses-returned-buffer",
+        .file = "src/io/recheck.zig",
+        .old = "spare != null and spare.?.len == plan.piece_length",
+        .new = "spare != null and spare.?.len == 0",
+    },
+    .{
         .name = "encrypted-pairs-miss-reuse",
         .file = "src/io/buffer_pools.zig",
         .old = "return (try self.pairs.acquire(allocator))[0..len];",
