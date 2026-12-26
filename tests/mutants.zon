@@ -4173,4 +4173,10 @@
         .old = "@min(pending, self.availablePayloadWindow())",
         .new = "@min(pending, max_payload)",
     },
+    .{
+        .name = "utp-drain-discards-tail",
+        .file = "src/net/utp.zig",
+        .old = "if (self.pending_send_offset == self.pending_send.items.len) {",
+        .new = "if (self.pending_send_offset != 0) {",
+    },
 }
