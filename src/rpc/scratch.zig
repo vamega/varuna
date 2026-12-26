@@ -96,6 +96,9 @@ pub const TieredArena = struct {
     /// All slots on a server share this counter on the event-loop thread.
     /// Charge actual allocations, including padding and headers.
     spill_available: ?*usize = null,
+    // Lifetime counters survive arena reset and client slot reuse.
+    spills: u64 = 0,
+    refused: u64 = 0,
     /// Diagnostics: peak used since init.
     high_water: usize = 0,
 
@@ -234,7 +237,10 @@ pub const TieredArena = struct {
 
     fn vtableAlloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
         const self: *TieredArena = @ptrCast(@alignCast(ctx));
-        if (len > self.cap_bytes - self.used_bytes) return null;
+        if (len > self.cap_bytes - self.used_bytes) {
+            self.refused +|= 1;
+            return null;
+        }
 
         // Try the slab first via the FBA's allocator.
         const fba_alloc = self.fba.allocator();
@@ -256,7 +262,10 @@ pub const TieredArena = struct {
         const align_bytes = alignment.toByteUnits();
         const header_size = std.mem.alignForward(usize, @sizeOf(SpillNode), align_bytes);
         const total = std.math.add(usize, header_size, len) catch return null;
-        if (self.spill_available) |available| if (total > available.*) return null;
+        if (self.spill_available) |available| if (total > available.*) {
+            self.refused +|= 1;
+            return null;
+        };
         const node_align = std.mem.Alignment.of(SpillNode);
         const eff_align = if (node_align.toByteUnits() > align_bytes) node_align else alignment;
         const raw_ptr = self.parent.rawAlloc(total, eff_align, ret_addr) orelse return null;
@@ -267,6 +276,7 @@ pub const TieredArena = struct {
             .total_len = total,
             .log2_align = @backingInt(eff_align),
         };
+        self.spills +|= 1;
         self.spill_head = node_ptr;
         self.used_bytes += len;
         const user_ptr: [*]u8 = @ptrFromInt(@intFromPtr(raw_ptr) + header_size);
@@ -490,6 +500,9 @@ test "client arenas share spill space and release headers on reset" {
     try std.testing.expectEqual(160, available);
     _ = try second.allocator().alloc(u8, 64);
     second.reset();
+    try std.testing.expectEqual(1, first.spills);
+    try std.testing.expectEqual(1, second.spills);
+    try std.testing.expectEqual(1, second.refused);
     try std.testing.expectEqual(160, available);
 }
 

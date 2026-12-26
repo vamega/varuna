@@ -2,6 +2,7 @@ const std = @import("std");
 const Clock = @import("../runtime/clock.zig").Clock;
 const StatusLog = @import("../runtime/status_log.zig");
 const server = @import("server.zig");
+const metrics = @import("metrics.zig");
 const auth = @import("auth.zig");
 const params_mod = @import("params.zig");
 const Params = params_mod.Params;
@@ -43,6 +44,8 @@ pub fn ApiHandlerOf(comptime IO: type) type {
         peer_sync_state: sync_mod.PeerSyncState,
         api_username: []const u8 = "admin",
         api_password: []const u8 = "adminadmin",
+        metrics_token: ?[]const u8 = null,
+        started_at: i64 = 0,
 
         /// Standard CORS headers attached to every API response.
         const cors_headers = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\n";
@@ -57,6 +60,16 @@ pub fn ApiHandlerOf(comptime IO: type) type {
         }
 
         pub fn handle(self: *Self, allocator: std.mem.Allocator, request_arg: server.Request) server.Response {
+            // The optional scrape credential is valid for this one resource
+            // only. This route never parses form fields, bodies or query strings.
+            if (std.mem.eql(u8, request_arg.path, "/metrics")) {
+                if (!auth.validMetricsToken(self.metrics_token, request_arg.authorization)) {
+                    const sid = request_arg.cookie_sid orelse return .{ .status = 403, .body = "Forbidden" };
+                    if (!self.session_store.validateSession(sid)) return .{ .status = 403, .body = "Forbidden" };
+                }
+                if (!std.mem.eql(u8, request_arg.method, "GET")) return .{ .status = 405, .extra_headers = "Allow: GET\r\n" };
+                return metrics.response(allocator, self.session_manager, self.started_at);
+            }
             var request = request_arg;
             var owned_path: ?[]u8 = null;
             defer if (owned_path) |path| allocator.free(path);

@@ -113,6 +113,15 @@ fn generateSessionId(random: *Random, buf: *[SessionStore.sid_len]u8) void {
     }
 }
 
+/// A separate read-only credential. It never creates or refreshes a session.
+pub fn validMetricsToken(configured: ?[]const u8, authorization: ?[]const u8) bool {
+    const expected = configured orelse return false;
+    const header = authorization orelse return false;
+    const prefix = "Bearer ";
+    if (expected.len != 64 or header.len != prefix.len + 64 or !std.ascii.eqlIgnoreCase(header[0..prefix.len], prefix)) return false;
+    return std.crypto.timing_safe.eql([64]u8, expected[0..64].*, header[prefix.len..][0..64].*);
+}
+
 /// The session id in the first Cookie header of a raw header block.
 pub fn extractSidFromHeaders(headers: []const u8) ?[]const u8 {
     return extractSidFromCookieValue(http_text.findHeader(headers, "cookie") orelse return null);

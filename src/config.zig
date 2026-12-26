@@ -256,6 +256,8 @@ pub const Config = struct {
         api_device: ?[]const []const u8 = null,
         api_username: []const u8 = "admin",
         api_password: []const u8 = "adminadmin",
+        /// Optional read-only bearer credential for GET /metrics.
+        metrics_token: ?[]const u8 = null,
         /// Runtime IO backend: "auto", "io_uring", "epoll_posix",
         /// "epoll_mmap", "kqueue_posix", or "kqueue_mmap".
         io_backend: []const u8 = "auto",
@@ -787,6 +789,10 @@ pub fn loadDefault(allocator: std.mem.Allocator) !LoadedConfig {
 
 pub fn validateConfig(config: Config) !void {
     _ = try config.logging.options();
+    if (config.daemon.metrics_token) |token| {
+        if (token.len != 64) return error.InvalidMetricsToken;
+        for (token) |c| if (!std.ascii.isHex(c)) return error.InvalidMetricsToken;
+    }
     _ = try parseRuntimeIoBackend(config.daemon.io_backend);
     _ = try parseEncryptionMode(config.network.encryption);
     if (try config.network.parse_proxy() == null) {
@@ -1465,4 +1471,15 @@ test "structured logging journal mode is optional and works as the only destinat
     const cfg = loaded.value.logging;
     try testing.expectEqualStrings("/run/systemd/journal/socket", cfg.journal_socket);
     try testing.expectEqual(logging.Journal.native, (try cfg.options()).journal);
+}
+
+test "runtime metrics require a complete hexadecimal token if configured" {
+    try std.testing.expect((Config{}).daemon.metrics_token == null);
+    for ([_][]const u8{ "", "abc", &@as([64]u8, @splat('z')), &@as([65]u8, @splat('a')) }) |token| {
+        try std.testing.expectError(error.InvalidMetricsToken, validateConfig(.{ .daemon = .{ .metrics_token = token } }));
+    }
+    const good = "abababababababababababababababababababababababababababababababab";
+    var cfg = try loadText("[daemon]\nmetrics_token = \"" ++ good ++ "\"\n");
+    defer cfg.deinit();
+    try std.testing.expectEqualStrings(good, cfg.value.daemon.metrics_token.?);
 }

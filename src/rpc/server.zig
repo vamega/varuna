@@ -46,6 +46,7 @@ pub const request_arena_slab = 256 * 1024;
 ///
 /// All active slots also share a 256 MiB spill limit including headers.
 pub const request_arena_capacity = 64 * 1024 * 1024;
+pub const spill_limit = 256 * 1024 * 1024;
 
 const ClientOp = struct {
     completion: io_interface.Completion = .{},
@@ -68,7 +69,7 @@ pub fn ApiServerOf(comptime IO: type) type {
         io: *IO,
         allocator: std.mem.Allocator,
         listeners: []Listener = &.{},
-        spill_available: usize = 256 * 1024 * 1024,
+        spill_available: usize = spill_limit,
         clients: [max_api_clients]ApiClient = @as([max_api_clients]ApiClient, @splat(.{})),
         client_generations: [max_api_clients]u32 = @as([max_api_clients]u32, @splat(0)),
         handler: *const fn (std.mem.Allocator, Request) Response = defaultHandler,
@@ -870,6 +871,7 @@ pub const Request = struct {
     path: []const u8,
     body: []const u8 = "",
     cookie_sid: ?[]const u8 = null,
+    authorization: ?[]const u8 = null,
     content_type: ?[]const u8 = null,
     keep_alive: bool = false,
     is_http_1_0: bool = false,
@@ -1011,10 +1013,12 @@ fn readRequest(client: *ApiClient) !?ParsedRequest {
     if (!parser.done) _ = try parser.readBody(data[parser.consumed..], client, requestBody);
     if (!parser.done) return null;
     const headers = data[0..parser.head_len];
+    const path = parser.target(headers);
     return .{
         .request = .{
             .method = parser.method(),
-            .path = parser.target(headers),
+            .path = path,
+            .authorization = if (std.mem.eql(u8, path, "/metrics")) http_text.findHeader(headers, "authorization") else null,
             .body = data[parser.head_len..][0..client.body_len],
             .cookie_sid = auth.extractSidFromHeaders(headers),
             .content_type = http_text.findHeader(headers, "content-type"),
@@ -1424,4 +1428,14 @@ test "finishing a response releases its spill before slot reuse" {
     try std.testing.expect(client.owned_body == null);
     try std.testing.expectEqual(0, client.request_arena.?.used_bytes);
     try std.testing.expect(client.request_arena.?.spill_head == null);
+}
+
+test "runtime metrics receive the authorization header only for the scrape path" {
+    for ([_][]const u8{ "/metrics", "/api/v2/app/version" }, 0..) |path, i| {
+        var client = ApiClient{};
+        const data = try std.fmt.bufPrint(&client.recv_inline, "GET {s} HTTP/1.1\r\nAuthorization: Bearer test\r\n\r\n", .{path});
+        client.recv_offset = data.len;
+        const req = (try readRequest(&client)).?.request;
+        if (i == 0) try std.testing.expectEqualStrings("Bearer test", req.authorization.?) else try std.testing.expectEqual(null, req.authorization);
+    }
 }

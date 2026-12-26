@@ -82,7 +82,7 @@ pub const RealHasher = struct {
     // (dequeued from pending_jobs but not yet added to completed_results).
     in_flight: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
 
-    const capacity = 2048;
+    pub const capacity = 2048;
     const merkle_capacity = 256;
 
     pub const Job = struct {

@@ -165,6 +165,12 @@
         .new = "            for (self.peers[0..0], 0..) |*peer, i| {",
     },
     .{
+        .name = "metrics-token-optional",
+        .file = "src/rpc/auth.zig",
+        .old = "const expected = configured orelse return false;",
+        .new = "const expected = configured orelse return true;",
+    },
+    .{
         .name = "metrics-lost-on-listener-stop",
         .file = "src/io/event_loop.zig",
         .old = "self.retired_packets = self.packetStats();",

@@ -1011,3 +1011,71 @@ test "structured logging statistics require a session and polling preserves loss
     try testing.expectEqual(4, file.dropped);
     try testing.expect(file.pending_bytes != 0);
 }
+
+test "runtime metrics are read-only, aggregate and repeatable with either credential" {
+    const t = std.testing;
+    const a = t.allocator;
+    const SimIO = varuna.io.sim_io.SimIO;
+    var el = try varuna.io.event_loop.EventLoopOf(SimIO).initBareWithIO(a, try SimIO.init(a, .{}), 0);
+    defer el.deinit();
+    var manager = varuna.daemon.session_manager.SessionManagerOf(SimIO).init(a);
+    defer manager.deinit();
+    var handler: handlers_mod.ApiHandlerOf(SimIO) = .{
+        .session_manager = &manager,
+        .sync_state = .{ .allocator = a },
+        .peer_sync_state = .{ .allocator = a },
+        .api_password = "private-password",
+    };
+    const token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const bearer = "Bearer " ++ token;
+    var req = server_mod.Request{ .method = "GET", .path = "/metrics" };
+    try t.expectEqual(403, handler.handle(a, req).status);
+    req.authorization = bearer;
+    try t.expectEqual(403, handler.handle(a, req).status);
+    handler.metrics_token = token;
+    try t.expectEqual(503, handler.handle(a, req).status);
+    manager.shared_event_loop = &el;
+    req.method = "POST";
+    try t.expectEqual(405, handler.handle(a, req).status);
+    req.method = "GET";
+    for ([_][]const u8{ "/api/v2/app/preferences", "/api/v2/varuna/log/stats", "/metrics?token=" ++ token }) |path| {
+        req.path = path;
+        try t.expectEqual(403, handler.handle(a, req).status);
+    }
+    req.path = "/metrics";
+    for ([_][]const u8{ "Basic " ++ token, "Bearer short", bearer ++ "a", "Bearer f" ++ token[1..] }) |bad| {
+        req.authorization = bad;
+        try t.expectEqual(403, handler.handle(a, req).status);
+    }
+    try t.expectEqual(0, handler.session_store.activeCount());
+
+    const id = try el.addTorrentContext(.{ .shared_fds = &.{}, .info_hash = "private-torrent-hash".*, .peer_id = "private-peer-name---".* });
+    el.accountTorrentBytes(id, 16384, 2048);
+    el.download_budget.assembling = 32768;
+    el.pending_send_pool.exhausted = 3;
+    req.authorization = bearer;
+    var slab: [server_mod.request_arena_slab]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&slab);
+    const first = handler.handle(fixed.allocator(), req);
+    try t.expectEqual(200, first.status);
+    try t.expectEqualStrings("text/plain; version=0.0.4; charset=utf-8", first.content_type);
+    try t.expect(std.mem.endsWith(u8, first.body, "\n"));
+    for ([_][]const u8{ "private-", token, "varuna_process_cpu", "varuna_event_loop_cpu" }) |secret|
+        try t.expect(std.mem.indexOf(u8, first.body, secret) == null);
+    for ([_][]const u8{
+        "# TYPE varuna_payload_received_bytes_total counter\nvaruna_payload_received_bytes_total 16384\n",
+        "varuna_payload_submitted_bytes_total 2048\n",
+        "varuna_download_bytes{stage=\"assembling\"} 32768\n",
+        "varuna_send_pool_exhaustions_total{pool=\"pending\"} 3\n",
+        "varuna_utp_packet_allocation_failures_total 0\n",
+    }) |sample| try t.expectEqual(1, std.mem.count(u8, first.body, sample));
+    const sid = handler.session_store.createSession(&el.random);
+    req.cookie_sid = &sid;
+    req.authorization = null;
+    const second = handler.handle(a, req);
+    defer a.free(second.owned_body.?);
+    try t.expectEqualStrings(first.body, second.body);
+    var tiny: [64]u8 = undefined;
+    var small = std.heap.FixedBufferAllocator.init(&tiny);
+    try t.expectEqual(500, handler.handle(small.allocator(), req).status);
+}

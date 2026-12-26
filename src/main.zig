@@ -352,6 +352,8 @@ fn runDaemonWithBackend(
         .peer_sync_state = varuna.rpc.sync.PeerSyncState.init(allocator),
         .api_username = cfg.daemon.api_username,
         .api_password = cfg.daemon.api_password,
+        .metrics_token = cfg.daemon.metrics_token,
+        .started_at = shared_el.clock.now(),
     };
     defer api_handler.sync_state.deinit();
     defer api_handler.peer_sync_state.deinit();
