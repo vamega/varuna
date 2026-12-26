@@ -298,6 +298,47 @@ pub const DownloadPool = struct {
     // typically precedes the next piece assignment on the same loop.
     metadata: [9]?Metadata = @splat(null),
 
+    // Exact allocations can still go straight to allocator.free on
+    // cancellation or hasher shutdown, even from a different thread.
+    payloads: [32][]u8 = undefined,
+    payload_count: usize = 0,
+    retained_bytes: usize = 0,
+
+    const payload_limit = 4 << 20;
+
+    fn takePayload(self: *DownloadPool, size: usize) ?[]u8 {
+        // The most recent return usually matches. Never round a final
+        // short piece up to the next class.
+        var i = self.payload_count;
+        while (i > 0) {
+            i -= 1;
+            const buf = self.payloads[i];
+            if (buf.len != size) continue;
+            self.payload_count -= 1;
+            self.payloads[i] = self.payloads[self.payload_count];
+            self.retained_bytes -= size;
+            return buf;
+        }
+        return null;
+    }
+
+    /// Only after all the file spans have completed.
+    pub fn releasePayload(self: *DownloadPool, allocator: std.mem.Allocator, buf: []u8) void {
+        if (buf.len < 16 * 1024 or buf.len > 1 << 20 or !std.math.isPowerOfTwo(buf.len) or
+            self.payload_count == self.payloads.len or self.retained_bytes + buf.len > payload_limit)
+            return allocator.free(buf);
+
+        self.payloads[self.payload_count] = buf;
+        self.payload_count += 1;
+        self.retained_bytes += buf.len;
+    }
+
+    pub fn clearPayloads(self: *DownloadPool, allocator: std.mem.Allocator) void {
+        for (self.payloads[0..self.payload_count]) |buf| allocator.free(buf);
+        self.payload_count = 0;
+        self.retained_bytes = 0;
+    }
+
     fn slot(self: *DownloadPool, blocks: u16) ?*?Metadata {
         if (blocks == 0 or !std.math.isPowerOfTwo(blocks)) return null;
         const index = @ctz(blocks);
@@ -326,6 +367,7 @@ pub const DownloadPool = struct {
     }
 
     pub fn deinit(self: *DownloadPool, allocator: std.mem.Allocator) void {
+        self.clearPayloads(allocator);
         for (self.metadata) |maybe| if (maybe) |bytes| allocator.free(bytes);
         self.* = .{};
     }
@@ -349,7 +391,8 @@ pub fn createPiece(
     piece_size: u32,
     block_count: u16,
 ) !*DownloadingPiece {
-    const buf = try allocator.alloc(u8, piece_size);
+    const payload = if (pool) |p| p.takePayload(piece_size) else null;
+    const buf = payload orelse try allocator.alloc(u8, piece_size);
     errdefer allocator.free(buf);
     const layout = MetadataLayout.init(block_count);
     const recycled = if (pool) |p| p.takeMetadata(block_count) else null;
@@ -659,4 +702,27 @@ test "download pool keeps one metadata allocation per supported block count" {
         a.free(buf);
     }
     try testing.expectEqual(3, counter.allocations - counter.deallocations);
+}
+
+test "download pool limits idle payloads in bytes and slots and matches exact lengths" {
+    const a = testing.allocator;
+    var pool: DownloadPool = .{};
+    defer pool.deinit(a);
+    for (0..6) |_| pool.releasePayload(a, try a.alloc(u8, 1 << 20));
+    try testing.expectEqual(4 << 20, pool.retained_bytes);
+    try testing.expect(pool.takePayload(65536) == null);
+    const large = pool.takePayload(1 << 20).?;
+    defer a.free(large);
+    try testing.expectEqual(3 << 20, pool.retained_bytes);
+    pool.clearPayloads(a);
+    try testing.expectEqual(0, pool.retained_bytes);
+
+    for ([_]usize{ 0, 8192, 65535, 2 << 20 }) |len| pool.releasePayload(a, try a.alloc(u8, len));
+    try testing.expectEqual(0, pool.retained_bytes);
+    pool.releasePayload(a, try a.alloc(u8, 65536));
+    for (0..40) |_| pool.releasePayload(a, try a.alloc(u8, 16384));
+    try testing.expectEqual(pool.payloads.len, pool.payload_count);
+    a.free(pool.takePayload(65536).?);
+    try testing.expectEqual(31 * 16384, pool.retained_bytes);
+    try testing.expect(pool.takePayload(65536) == null);
 }

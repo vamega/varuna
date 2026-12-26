@@ -4329,4 +4329,22 @@
         .old = "if (blocks == 0 or !std.math.isPowerOfTwo(blocks)) return null;",
         .new = "if (blocks == 0) return null;",
     },
+    .{
+        .name = "download-cache-exceeds-byte-limit",
+        .file = "src/io/downloading_piece.zig",
+        .old = "self.retained_bytes + buf.len > payload_limit",
+        .new = "self.retained_bytes > payload_limit",
+    },
+    .{
+        .name = "download-cache-kept-when-seeding",
+        .file = "src/io/peer_policy.zig",
+        .old = "self.download_pool.clearPayloads(self.allocator);",
+        .new = "{}",
+    },
+    .{
+        .name = "download-cache-misses-reuse",
+        .file = "src/io/disk_io.zig",
+        .old = "el.download_pool.releasePayload(el.allocator, done.buf);",
+        .new = "el.allocator.free(done.buf);",
+    },
 }

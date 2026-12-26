@@ -1426,3 +1426,20 @@ test "a peer that always sends bad blocks cannot spoil a shared piece for good" 
     try testing.expect(s.isBanned(bad));
     try testing.expect(!s.isBanned(honest));
 }
+
+test "download pool reuses a written payload then drains when seeding" {
+    const s = try Swarm.create(.{ .pieces = 2 });
+    defer s.destroy();
+    const r = try s.connect(.they_dialed);
+    try s.say(r, .bitfield, &.{&.{0x80}});
+    try s.say(r, .unchoke, &.{});
+    const buf = s.el.peers[r.slot].piece_buf.?.ptr;
+    try s.deliver(r, 0, 0, .good);
+    try testing.expectEqual(block_size, s.el.download_pool.retained_bytes);
+    try s.say(r, .have, &.{&be(1)});
+    try testing.expectEqual(buf, s.el.peers[r.slot].piece_buf.?.ptr);
+    try testing.expectEqual(0, s.el.download_pool.retained_bytes);
+    try s.deliver(r, 1, 0, .good);
+    try testing.expect(s.tracker.isComplete());
+    try testing.expectEqual(0, s.el.download_pool.retained_bytes);
+}

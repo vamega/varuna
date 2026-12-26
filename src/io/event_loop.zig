@@ -1321,6 +1321,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             const next_id = @addWithOverflow(torrent_id, types.torrent_generation_step);
             if (next_id[1] == 0) self.free_torrent_ids.append(self.allocator, next_id[0]) catch {};
             if (self.torrent_count > 0) self.torrent_count -= 1;
+            if (self.torrent_count == 0) self.download_pool.clearPayloads(self.allocator);
         }
 
         /// Drop the partly downloaded pieces of a torrent without peers.

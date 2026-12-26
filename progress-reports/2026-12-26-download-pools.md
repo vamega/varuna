@@ -67,3 +67,39 @@ and two mutations were caught.
 | TCP 64 KiB | 18 / 2239 → 18 / 1222 | 1257.4 → 1251.8 | 0.110 → 0.110 | 33.25 / 33.87 → 33.13 / 33.84 |
 | TCP 1 MiB | 18 / 273 → 18 / 255 | 442.9 → 448.4 | 0.120 → 0.120 | 35.67 / 37.73 → 35.64 / 38.18 |
 | uTP 1 MiB | 39 / 763 → 39 / 690 | 151.7 → 156.0 | 0.580 → 0.560 | 35.93 / 34.03 → 35.95 / 33.94 |
+
+### 2. Payloads after writing
+
+Keep at most 32 idle exact allocations totalling at most 4 MiB per loop.
+Only power-of-two sizes between 16 KiB and 1 MiB qualify. A short tail
+can match only its exact length. A bounded reverse search favours the
+most recent return. A miss takes the same allocation as before. An
+arena reset during a tick could invalidate pieces in the hasher, on
+disk or still shared by peers. A slab would require a new release
+protocol in the hasher. The existing allocator can still free any
+checked-out buffer on errors or shutdown.
+
+Recycle peer data after the last successful write span. Clear spare
+payloads on completion when there is no further assembly, hashing or
+writing, when the last torrent leaves, and at loop teardown. Failed or
+orphaned writes and web seed buffers bypass retention. Simulated
+peer tests check that the returned buffer is used on the next piece
+and released on completion. See `src/io/downloading_piece.zig:309,386,707`,
+`src/io/disk_io.zig:280`, `src/io/peer_policy.zig:1742`,
+`src/io/event_loop.zig:1324` and `tests/peer_rules_test.zig:1430`.
+
+In the first sampled 64 KiB TCP run 22 payload requests served 1,024
+pieces. The 1 MiB cases made five requests on TCP and three on uTP.
+Across the three profiles for small pieces the median total requested
+by the downloader fell from 67,249,660 to 1,587,538 bytes. The same
+64 MiB still went through the pipeline.
+
+| Piece size and transport | Calls, seed / leech | MiB/s | CPU s | Peak MiB, seed / leech |
+|---|---:|---:|---:|---:|
+| TCP 64 KiB | 18 / 1222 → 18 / 221 | 1224.1 → 1235.9 | 0.115 → 0.110 | 33.13 / 34.44 → 33.14 / 35.17 |
+| TCP 1 MiB | 18 / 255 → 18 / 156 | 449.4 → 449.2 | 0.120 → 0.120 | 35.66 / 37.67 → 35.70 / 37.60 |
+| uTP 1 MiB | 39 / 690 → 39 / 618 | 156.6 → 153.2 | 0.560 → 0.560 | 35.99 / 33.88 → 35.95 / 34.02 |
+
+148 focused tests passed, two skipped. Three mutations were caught.
+Two mutation tests were running during this short comparison. Check
+the uTP change and the small-piece peak in the longer rotation.

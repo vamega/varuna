@@ -1678,7 +1678,7 @@ fn rewardPeerTrust(peer: *Peer) void {
 
 /// Returns true if the given slot is a web seed sentinel (not a real peer slot).
 /// Web seed sentinel slots are >= max_peers and handled separately by WebSeedManager.
-fn isWebSeedSentinelSlot(slot: u16) bool {
+pub fn isWebSeedSentinelSlot(slot: u16) bool {
     return slot >= max_peers;
 }
 
@@ -1736,7 +1736,12 @@ pub fn onPieceVerifiedAndPersisted(
 
     // The wanted files are done: put them on disk now, not at the next
     // periodic sync.
-    if (pt.isComplete()) self.submitTorrentSync(torrent_id, true);
+    if (pt.isComplete()) {
+        // Don't leave a cache of large pieces on a seeder.
+        if (self.download_budget.assembling == 0 and self.download_budget.downstream() == 0)
+            self.download_pool.clearPayloads(self.allocator);
+        self.submitTorrentSync(torrent_id, true);
+    }
 }
 
 /// Helper: locate the file containing `piece_index` for v2/hybrid layouts.

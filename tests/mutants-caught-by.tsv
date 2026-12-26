@@ -176,6 +176,9 @@ dns-reload-keeps-query	tests.properties.all	dns.test.DNS reload rejects old repl
 dns-retries-after-interface-loss	src.root	io.dns_cares_async_test.test.c-ares stops pending Varlink requests and cannot retry through a missing device
 dns-warning-has-info-level	tests.all	bound_socket_test.test.live network interface changes replace both binds and keep the WebAPI socket
 dns-warning-misses-address	src.root	io.dns.test.system DNS warns only for a torrent interface or source address
+download-cache-exceeds-byte-limit	src.root	io.downloading_piece.test.download pool limits idle payloads in bytes and slots and matches exact lengths
+download-cache-kept-when-seeding	tests.all	peer_rules_test.test.download pool reuses a written payload then drains when seeding
+download-cache-misses-reuse	tests.all	peer_rules_test.test.download pool reuses a written payload then drains when seeding
 download-dials-all-over-utp-first	tests.all	magnet_test.test.a peer that gave the metadata over uTP is dialed over uTP first for the download
 download-forgets-who-has-utp	tests.all	magnet_test.test.a peer that gave the metadata over uTP is dialed over uTP first for the download
 download-metadata-never-reused	src.root	io.downloading_piece.test.download pool reuses only detached metadata and clears peer state

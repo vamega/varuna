@@ -277,9 +277,13 @@ fn finishWriteSpan(el: anytype, write_id: u32, ok: bool) void {
     if (pending.spans_remaining > 0) return;
 
     const done = el.removePendingWriteById(write_id).?;
-    defer el.allocator.free(done.buf);
-    // The torrent may have been removed while the write was in flight.
-    const tc = el.getTorrentContext(done.torrent_id) orelse return;
+    // The final span has completed. Nothing below reads the payload.
+    const tc = el.getTorrentContext(done.torrent_id) orelse return el.allocator.free(done.buf);
+    if (done.write_failed or peer_policy.isWebSeedSentinelSlot(done.slot))
+        el.allocator.free(done.buf)
+    else
+        el.download_pool.releasePayload(el.allocator, done.buf);
+
     const pt = tc.piece_tracker orelse return;
     if (done.write_failed) return peer_policy.releaseArrived(el, done.torrent_id, done.piece_index);
 
