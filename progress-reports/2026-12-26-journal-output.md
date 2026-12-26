@@ -21,5 +21,5 @@ A stalled journal is disabled until restart. Successful writes can still
 be rate limited downstream. See [encoding costs](../perf/README.md#logging-costs).
 
 - `src/logging.zig:128` maps priorities and `src/logging.zig:227` frames binary fields.
-- `src/io/log_output.zig:178` separates loss notices and entries. Lines 225 and 421 submit writes and open the socket.
-- `src/io/log_output.zig:718` exercises all Linux backends and `tests/properties/logging.zig:61` checks arbitrary field values.
+- `src/io/log_output.zig:179` separates loss notices and entries. Lines 226 and 422 submit writes and open the socket via `src/io/bound_socket.zig:211`.
+- `src/io/log_output.zig:719` exercises all Linux backends and `tests/properties/logging.zig:61` checks arbitrary field values.

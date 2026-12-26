@@ -160,7 +160,7 @@ pub const Request = struct {
             },
             .read_link => try io.read(.{ .fd = self.fd, .buf = &self.link_value, .offset = 0 }, c, self, done),
             .close_link => try io.close(.{ .fd = self.fd }, c, self, done),
-            .socket => try bound_socket.openUnix(io, c, self, done),
+            .socket => try bound_socket.openUnix(io, .stream, c, self, done),
             .connect => try io.connect(.{ .fd = self.fd, .addr = addr }, c, self, done),
             .send => try io.send(.{ .fd = self.fd, .buf = self.buf[self.offset..self.len], .flags = posix.MSG.NOSIGNAL }, c, self, done),
             .recv => try io.recv(.{ .fd = self.fd, .buf = self.buf[self.offset..] }, c, self, done),

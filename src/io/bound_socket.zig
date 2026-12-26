@@ -206,12 +206,13 @@ pub const Opening = struct {
     }
 };
 
-/// A local Unix stream has no IP source. A resolver using this socket
+/// A local Unix socket has no IP source. A resolver using this socket
 /// must send the selected interface index in its request to the service.
-pub fn openUnix(io: anytype, c: *ifc.Completion, userdata: ?*anyopaque, callback: ifc.Callback) !void {
+pub fn openUnix(io: anytype, comptime kind: enum { stream, datagram }, c: *ifc.Completion, userdata: ?*anyopaque, callback: ifc.Callback) !void {
+    const sock_type = if (kind == .stream) posix.SOCK.STREAM else posix.SOCK.DGRAM;
     try io.socket(.{
         .domain = posix.AF.UNIX,
-        .sock_type = posix.SOCK.STREAM | posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK,
+        .sock_type = sock_type | posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK,
         .protocol = 0,
     }, c, userdata, callback);
 }

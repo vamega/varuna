@@ -2,11 +2,12 @@
 //! at most one batch to the backend, even if the other destination stalls.
 const std = @import("std");
 const posix = @import("posix_compat");
+const net = @import("net_compat");
+const bound_socket = @import("bound_socket.zig");
 const logging = @import("logging");
 const ifc = @import("io_interface.zig");
 const Output = @This();
 
-const net = @import("net_compat");
 const stderr = 2;
 const Destination = enum { console, file, journal };
 const destinations = std.enums.values(Destination);
@@ -421,7 +422,7 @@ pub fn open(out: *Output, io: anytype, path: [:0]const u8) !void {
 pub fn openJournal(out: *Output, io: anytype, path: []const u8) !void {
     errdefer out.closeOwned(io) catch {};
     const address = try net.Address.initUnix(path);
-    try io.socket(.{ .domain = posix.AF.UNIX, .sock_type = posix.SOCK.DGRAM, .protocol = 0 }, &out.control, out, done);
+    try bound_socket.openUnix(io, .datagram, &out.control, out, done);
     const fd = try (try out.wait(io)).socket;
     out.journal_fd = fd;
     try io.connect(.{ .fd = fd, .addr = address, .deadline_ns = std.time.ns_per_s }, &out.control, out, done);
