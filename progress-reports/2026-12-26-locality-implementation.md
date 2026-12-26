@@ -218,3 +218,8 @@ warrants watching alongside the burst improvement. 235 focused tests
 passed plus a separate run covering slot reuse, exhaustion and retries.
 See `src/io/buffer_pools.zig:511`, `src/io/utp_handler.zig:221,279`,
 `src/perf/workloads.zig:1443,1927`.
+
+The first full compile caught an unrelated queue access in the session
+manager test that I changed during the deque conversion. Restored its
+array access at `src/daemon/session_manager.zig:4648`. This is test-only
+and has no effect on the measured release binaries.

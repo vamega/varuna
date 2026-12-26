@@ -4645,7 +4645,7 @@ test "the walk that starts waiting torrents takes a part of the queue in each pa
     // A removal moves the others to places that the walk has passed.
     sm.starts_waiting = true;
     sm.tickStarts();
-    sm.queue_manager.removeTorrent(sm.queue_manager.queue.front().?);
+    sm.queue_manager.removeTorrent(sm.queue_manager.queue.items[0]);
     for (0..2) |_| sm.tickStarts();
     try std.testing.expect(sm.starts_waiting);
 }
