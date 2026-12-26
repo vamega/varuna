@@ -290,3 +290,55 @@ transfers and 108 uninstrumented allocator comparisons over two CPU sets.
 Keep libc. Investigate grouping piece metadata and recycling bounded
 completion objects if their costs persist in larger swarms. See
 `src/main.zig`, `src/io/downloading_piece.zig` and `src/io/disk_io.zig`.
+
+## 12. Defer stream compaction until append
+
+Advance a cursor on a partial drain. Reset it on a full drain. Reclaim
+consumed space on append using the existing 64 KiB or half-full threshold.
+The operation still copies only live bytes and retains the same allocation
+on an empty queue. See `src/net/utp.zig:586,606,1081,2813`. A deliberate
+early reset on a partial drain failed the new test.
+
+Six runs per build on CPU 7, each with 80 drains of 1 MiB in 1,380-byte
+packets, gave 7,840,820 → 0 internal bytes shifted per drain and 6.45 →
+0.13 ms. With 48 interleaved 16 KiB appends, shifts fell from 18,668,396
+to 13,657,380 bytes, 13.63 → 6.99 ms. Both patterns retained 1,572,992
+bytes of queue capacity at both steps. The checksums were 7660800 and
+13404480. The combined window, drain and mixed probe consumed 1.570,
+1.484 and 0.569 CPU seconds at steps 10, 11 and 12 respectively.
+
+### Interleaved transfer comparison
+
+Same fixture within each transport, 12 runs per build, all 96 files
+matched. The host had less competing work during this comparison.
+Some trials overlapped other tests and measurements on other CPUs.
+
+| Metric | Original | Step 10 | Step 11 | Step 12 |
+|---|---:|---:|---:|---:|
+| TCP MiB/s | 768.9 | 1099.6 | 1026.8 | 1051.5 |
+| TCP CPU s | 0.170 | 0.125 | 0.130 | 0.135 |
+| TCP peak MiB, seed / leech | 32.1 / 31.1 | 32.2 / 33.1 | 32.3 / 33.2 | 32.3 / 33.4 |
+| uTP MiB/s | 104.6 | 103.2 | 112.3 | 124.0 |
+| uTP CPU s | 0.805 | 0.835 | 0.755 | 0.700 |
+| uTP peak MiB, seed / leech | 105.4 / 103.6 | 35.0 / 32.9 | 35.2 / 33.0 | 35.1 / 32.9 |
+
+The final two steps only touch uTP. TCP shows variation even with no
+change to the transfer path. Peak TCP leecher RSS increased by 2.3 MiB
+against the original in this run. uTP throughput ranges for the original
+and step 12 were 74–137 and 78–137 MiB/s. This experiment predates the
+concurrent logging and TUI integration. The driver used a new daemon pair
+per transfer. The measurements do not show behavior after days of churn.
+
+Within the 12 groups of four, step 12 used less combined CPU than the
+original 11 times on each transport. It finished faster in 11 TCP and
+10 uTP groups. The TCP leecher used more peak memory in 11 groups.
+
+A separate rotation on CPUs 4–7 used all ten builds through step 9,
+ten checked TCP transfers apiece. Seeder/leecher median peaks went from
+30.33/31.08 to 31.35/31.81 MiB. The leecher increase was present in all
+ten paired groups. No individual step consistently explained the larger
+2.3 MiB difference in the four-build run. Combined CPU went from 0.290
+to 0.195 s and throughput from 172 to 190 MiB/s. Step 9 followed a
+397 MiB/s median at step 8, but the paired speed differences ranged from
+−79% to +88% with median −13%, and median paired CPU change was zero.
+Host load rose from 17 to 33 during the rotation. Retest that pair.
