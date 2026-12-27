@@ -778,7 +778,7 @@ const Context = struct {
         const label = x.state.label();
         var at: usize = 1 + put(win, 1, 1, label, bold(t.state(x.state)), 14) + 2;
         const tail = self.fmt("  {s}  {s} of {s}", .{
-            self.with(text.percent, x.progress), self.with(text.size, x.size - x.amount_left), self.with(text.size, x.size),
+            self.with(text.percent, x.progress), self.with(text.size, x.size -| x.amount_left), self.with(text.size, x.size),
         });
         if (w > at + tail.len + 12) {
             const width = @min(w - at - tail.len - 1, 60);

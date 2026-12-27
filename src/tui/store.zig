@@ -107,12 +107,16 @@ pub const Torrent = struct {
         };
         if (patch.state) |s| self.state = .parse(s);
         inline for (.{
-            "size",     "progress", "dlspeed",    "upspeed",     "num_seeds", "num_leechs", "eta",      "ratio",
-            "priority", "added_on", "downloaded", "amount_left", "uploaded",  "dl_limit",   "up_limit",
+            "size",     "dlspeed",    "upspeed",     "num_seeds", "num_leechs", "eta",      "priority",
+            "added_on", "downloaded", "amount_left", "uploaded",  "dl_limit",   "up_limit",
         }) |f| if (@field(patch, f)) |new| {
             @field(self, f) = new;
         };
-        inline for (.{ "force_start", "super_seeding", "ratio_limit", "seeding_time_limit" }) |f| {
+        // The JSON parser takes "nan" and "inf" for numbers. They are no values.
+        inline for (.{ "progress", "ratio", "ratio_limit" }) |f| if (@field(patch, f)) |new| {
+            if (std.math.isFinite(new)) @field(self, f) = new;
+        };
+        inline for (.{ "force_start", "super_seeding", "seeding_time_limit" }) |f| {
             if (@field(patch, f)) |new| @field(self, f) = new;
         }
     }
@@ -304,4 +308,20 @@ test "tracker host" {
     try testing.expectEqualStrings("[::1]", hostOf("udp://[::1]:80/a"));
     try testing.expectEqualStrings("[::1", hostOf("udp://[::1"));
     try testing.expectEqualStrings("", hostOf(""));
+}
+
+test "a number that is not finite replaces no value" {
+    var s: Store = .init(testing.allocator);
+    defer s.deinit();
+    try applyJson(&s, "{\"rid\":1,\"torrents\":{\"" ++ h1 ++ "\":{\"progress\":0.5,\"ratio\":2,\"ratio_limit\":1.5},\"" ++ h2 ++
+        "\":{\"progress\":\"nan\",\"ratio\":\"inf\",\"ratio_limit\":\"-inf\"}}}");
+    try applyJson(&s, "{\"rid\":2,\"torrents\":{\"" ++ h1 ++ "\":{\"progress\":\"nan\",\"ratio\":\"-inf\",\"ratio_limit\":\"inf\"}}}");
+    const t = s.get(h1.*).?;
+    try testing.expectEqual(@as(f64, 0.5), t.progress);
+    try testing.expectEqual(@as(f64, 2), t.ratio);
+    try testing.expectEqual(@as(?f64, 1.5), t.ratio_limit);
+    const new = s.get(h2.*).?;
+    try testing.expectEqual(@as(f64, 0), new.progress);
+    try testing.expectEqual(@as(f64, 0), new.ratio);
+    try testing.expectEqual(@as(?f64, null), new.ratio_limit);
 }

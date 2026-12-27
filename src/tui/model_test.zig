@@ -153,9 +153,9 @@ test "marked queue moves keep a selected block pinned at the edge" {
     var s = try start(.{});
     defer s.deinit();
     try s.run("m m Q");
-    const first_torrent = s.state.store.get(first.*).?;
+    const first_torrent = s.state.store.get(first[0..40].*).?;
     first_torrent.priority = 1;
-    s.state.store.get(second.*).?.priority = 2;
+    s.state.store.get(second[0..40].*).?.priority = 2;
     try s.run("u");
     try testing.expectEqualStrings("", s.daemon.log.items);
     try expectText(&s, "No selected torrent can move in that direction.");
@@ -452,6 +452,91 @@ test "sorting, search and filters work together" {
     try testing.expect(s.state.visible.len > 1);
     try s.run("esc");
     try testing.expectEqual(s.state.store.torrents.items.len, s.state.visible.len);
+}
+
+/// Lets the daemon send `body` as its list.
+fn receiveList(s: *Session, body: []const u8) !void {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    const result = api.decode(arena.allocator(), .sync, 200, body) catch |err| {
+        arena.deinit();
+        return err;
+    };
+    try testing.expect(result == .sync);
+    try s.state.receive(.{ .request = .{ .kind = .sync, .path = "" }, .arena = arena.state, .result = result });
+}
+
+test "shift-tab goes back through the panes" {
+    var s = try start(.{});
+    defer s.deinit();
+    try testing.expectEqual(model.Pane.torrents, s.state.pane);
+    for ([_]model.Pane{ .sidebar, .details, .torrents, .sidebar }) |pane| {
+        try s.run("backtab");
+        try testing.expectEqual(pane, s.state.pane);
+    }
+    try s.run("tab tab backtab");
+    try testing.expectEqual(model.Pane.torrents, s.state.pane);
+}
+
+test "a daemon that sends numbers that are none does not stop the list" {
+    var s = try start(.{});
+    defer s.deinit();
+    const before = s.state.store.get(first[0..40].*).?.*;
+    try receiveList(&s, "{\"rid\":2,\"torrents\":{\"" ++ first ++ "\":{\"progress\":\"nan\",\"ratio\":\"nan\",\"ratio_limit\":\"nan\"},\"" ++
+        second ++ "\":{\"progress\":\"inf\",\"ratio\":\"-inf\",\"ratio_limit\":\"inf\"}}}");
+    for ([_]model.Sort{ .progress, .ratio }) |sort| {
+        s.state.sort = sort;
+        try s.state.refresh();
+        _ = try s.frame();
+    }
+    // What is not a number is not a value: the old one stays.
+    const after = s.state.store.get(first[0..40].*).?;
+    try testing.expectEqual(before.progress, after.progress);
+    try testing.expectEqual(before.ratio, after.ratio);
+    try testing.expectEqual(before.ratio_limit, after.ratio_limit);
+    try testing.expect(std.math.isFinite(s.state.store.get(second[0..40].*).?.progress));
+    try testing.expect(std.math.isFinite(s.state.store.get(second[0..40].*).?.ratio));
+}
+
+test "sorting puts what is not a number before every number" {
+    var s = try start(.{});
+    defer s.deinit();
+    for (s.state.store.torrents.items[2..5]) |*t| {
+        t.progress = std.math.nan(f64);
+        t.ratio = std.math.nan(f64);
+    }
+    for ([_]model.Sort{ .progress, .ratio }) |sort| {
+        s.state.sort = sort;
+        s.state.descending = false;
+        try s.state.refresh();
+        for (0..s.state.visible.len) |i| {
+            const value = if (sort == .progress) s.state.at(i).progress else s.state.at(i).ratio;
+            try testing.expectEqual(i < 3, std.math.isNan(value));
+            if (i > 3) try testing.expect(value >= if (sort == .progress) s.state.at(i - 1).progress else s.state.at(i - 1).ratio);
+        }
+        s.state.descending = true;
+        try s.state.refresh();
+        try testing.expect(std.math.isNan(s.state.at(s.state.visible.len - 1).progress));
+        _ = try s.frame();
+    }
+}
+
+test "sizes at the limits of the daemon's numbers are drawn" {
+    var s = try start(.{});
+    defer s.deinit();
+    const hash = s.state.selected.?;
+    for ([_][2]i64{
+        .{ std.math.maxInt(i64), -1 },
+        .{ std.math.maxInt(i64), std.math.minInt(i64) },
+        .{ std.math.minInt(i64), std.math.maxInt(i64) },
+        .{ -2, std.math.maxInt(i64) },
+    }) |numbers| {
+        const body = try std.fmt.allocPrint(testing.allocator, "{{\"rid\":2,\"torrents\":{{\"{s}\":{{\"size\":{d},\"amount_left\":{d}}}}}}}", .{ &hash, numbers[0], numbers[1] });
+        defer testing.allocator.free(body);
+        try receiveList(&s, body);
+        try testing.expectEqual(numbers[0], s.state.store.get(hash).?.size);
+        _ = try s.frame();
+    }
+    try expectText(&s, "0 B of 0 B");
 }
 
 // Every size, every dialog: no crash, and no control

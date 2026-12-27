@@ -807,13 +807,13 @@ pub const State = struct {
         const o: std.math.Order = switch (self.sort) {
             .name => std.ascii.orderIgnoreCase(a.name, b.name),
             .added => std.math.order(a.added_on, b.added_on),
-            .progress => std.math.order(a.progress, b.progress),
+            .progress => orderFractions(a.progress, b.progress),
             .size => std.math.order(a.size, b.size),
             .down => std.math.order(a.dlspeed, b.dlspeed),
             .up => std.math.order(a.upspeed, b.upspeed),
             // "Unknown" is later than any time.
             .eta => std.math.order(if (a.eta < 0) std.math.maxInt(i64) else a.eta, if (b.eta < 0) std.math.maxInt(i64) else b.eta),
-            .ratio => std.math.order(a.ratio, b.ratio),
+            .ratio => orderFractions(a.ratio, b.ratio),
             .state => std.math.order(@backingInt(a.state), @backingInt(b.state)),
             .queue => std.math.order(a.priority, b.priority),
         };
@@ -821,6 +821,13 @@ pub const State = struct {
         const n = std.ascii.orderIgnoreCase(a.name, b.name);
         if (n != .eq) return n == .lt;
         return std.mem.lessThan(u8, &a.hash, &b.hash);
+    }
+
+    /// `std.math.order` has no answer for NaN. Here it is before every number.
+    fn orderFractions(a: f64, b: f64) std.math.Order {
+        if (a < b) return .lt;
+        if (a > b) return .gt;
+        return std.math.order(@intFromBool(!std.math.isNan(a)), @intFromBool(!std.math.isNan(b)));
     }
 
     pub fn select(self: *State, row: usize) void {
@@ -914,8 +921,8 @@ pub const State = struct {
 
         const rows = self.visible.len;
         switch (k) {
-            .tab => self.pane = @fromBackingInt(@intCast((@backingInt(self.pane) + 1) % 3)),
-            .backtab => self.pane = @fromBackingInt(@intCast((@backingInt(self.pane) + 2) % 3)),
+            .tab => self.cyclePane(1),
+            .backtab => self.cyclePane(-1),
             .left => self.movePane(-1),
             .right => self.movePane(1),
             .up => try self.move(-1),
@@ -1051,6 +1058,10 @@ pub const State = struct {
     fn movePane(self: *State, by: i8) void {
         const i = @as(i8, @backingInt(self.pane)) + by;
         if (i >= 0 and i < 3) self.pane = @fromBackingInt(@intCast(i));
+    }
+
+    fn cyclePane(self: *State, by: i8) void {
+        self.pane = @fromBackingInt(@intCast(@mod(@as(i8, @backingInt(self.pane)) + by, 3)));
     }
 
     fn moveTab(self: *State, by: i8) void {
