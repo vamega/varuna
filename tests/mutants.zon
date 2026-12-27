@@ -105,6 +105,24 @@
         .new = "if (peer.fd < 0) continue;",
     },
     .{
+        .name = "failed-event-loop-keeps-send-pool",
+        .file = "src/io/event_loop.zig",
+        .old = "            errdefer pending_send_pool.deinit(allocator);\n",
+        .new = "",
+    },
+    .{
+        .name = "failed-event-loop-keeps-io",
+        .file = "src/io/event_loop.zig",
+        .old = "            errdefer owned_io.deinit();\n",
+        .new = "",
+    },
+    .{
+        .name = "failed-first-torrent-keeps-event-loop",
+        .file = "src/io/event_loop.zig",
+        .old = "            errdefer el.deinit();\n\n            const tid",
+        .new = "            const tid",
+    },
+    .{
         .name = "remove-torrent-index-only",
         .file = "src/io/event_loop.zig",
         .old = "            for (self.peers, 0..) |*peer, i| {",

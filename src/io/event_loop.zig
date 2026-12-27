@@ -577,8 +577,11 @@ pub fn EventLoopOf(comptime IO: type) type {
         /// Create a bare event loop with a pre-built IO backend instance.
         /// The caller is responsible for constructing the IO appropriate
         /// for the instantiation: `RealIO.init(...)` for the daemon path
-        /// or `SimIO.init(allocator, .{...})` for sim tests.
+        /// or `SimIO.init(allocator, .{...})` for sim tests. The event loop
+        /// owns it after this, also if this fails.
         pub fn initBareWithIO(allocator: std.mem.Allocator, io: IO, hasher_threads: u32) !@This() {
+            var owned_io = io;
+            errdefer owned_io.deinit();
             const peers = try allocator.alloc(Peer, max_peers);
             errdefer allocator.free(peers);
             @memset(peers, Peer{});
@@ -586,35 +589,50 @@ pub fn EventLoopOf(comptime IO: type) type {
             errdefer allocator.free(peer_times);
             @memset(peer_times, .{});
 
+            var torrents = try std.ArrayList(?TorrentContext).initCapacity(allocator, default_torrent_capacity);
+            errdefer torrents.deinit(allocator);
+            var active_torrent_ids = try std.ArrayList(TorrentId).initCapacity(allocator, default_torrent_capacity);
+            errdefer active_torrent_ids.deinit(allocator);
+            var queued_responses = try std.ArrayList(QueuedBlockResponse).initCapacity(allocator, 256);
+            errdefer queued_responses.deinit(allocator);
+            // Pool capacity: max_peers (4096) * worst-case in-flight tracked
+            // sends per peer (4 — pipeline refill + keepalive + piece response
+            // + extension handshake leeway). Sized once at init; if the pool
+            // exhausts under abnormal load, callers see error.OutOfMemory and
+            // the daemon retries on the next refill cycle.
+            var pending_send_pool = try PendingSendPool.init(allocator, max_peers * 4);
+            errdefer pending_send_pool.deinit(allocator);
+            var small_send_pool = try SmallSendPool.init(allocator, small_send_slots, small_send_capacity);
+            errdefer small_send_pool.deinit(allocator);
+
+            // Last, because its threads run from here on.
             const hasher = if (hasher_threads > 0)
-                Hasher.realInit(allocator, hasher_threads) catch null
+                Hasher.realInit(allocator, hasher_threads) catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    else => null,
+                }
             else
                 null;
 
             return .{
-                .io = io,
+                .io = owned_io,
                 .allocator = allocator,
                 .peers = peers,
                 .peer_times = peer_times,
                 .random = Random.realRandom(),
-                .torrents = try std.ArrayList(?TorrentContext).initCapacity(allocator, default_torrent_capacity),
+                .torrents = torrents,
                 .free_torrent_ids = std.ArrayList(TorrentId).empty,
-                .active_torrent_ids = try std.ArrayList(TorrentId).initCapacity(allocator, default_torrent_capacity),
+                .active_torrent_ids = active_torrent_ids,
                 .torrents_with_peers = std.ArrayList(TorrentId).empty,
                 .info_hash_to_torrent = std.AutoHashMap([20]u8, TorrentId).init(allocator),
                 .mse_req2_to_hash = std.AutoHashMap([20]u8, [20]u8).init(allocator),
                 .pending_writes = .empty,
                 .pending_write_lookup = .empty,
                 .pending_sends = std.ArrayList(*PendingSend).empty,
-                // Pool capacity: max_peers (4096) * worst-case in-flight tracked
-                // sends per peer (4 — pipeline refill + keepalive + piece response
-                // + extension handshake leeway). Sized once at init; if the pool
-                // exhausts under abnormal load, callers see error.OutOfMemory and
-                // the daemon retries on the next refill cycle.
-                .pending_send_pool = try PendingSendPool.init(allocator, max_peers * 4),
-                .small_send_pool = try SmallSendPool.init(allocator, small_send_slots, small_send_capacity),
+                .pending_send_pool = pending_send_pool,
+                .small_send_pool = small_send_pool,
                 .pending_reads = std.ArrayList(PendingPieceRead).empty,
-                .queued_responses = try std.ArrayList(QueuedBlockResponse).initCapacity(allocator, 256),
+                .queued_responses = queued_responses,
                 .announce_results = std.ArrayList(AnnounceResult).empty,
                 .idle_peers = std.ArrayList(u16).empty,
                 .active_peer_slots = std.ArrayList(u16).empty,
@@ -782,6 +800,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             hasher_threads: u32,
         ) !Self {
             var el = try initBare(allocator, hasher_threads);
+            errdefer el.deinit();
 
             const tid = try el.addTorrent(session, piece_tracker, shared_fds, peer_id);
             std.debug.assert(tid == 0);
@@ -4965,4 +4984,30 @@ test "a socket that opens during shutdown does not connect" {
     el.io.pre_tick_hook = Seen.look;
     el.deinit();
     try std.testing.expectEqual(0, seen.steps);
+}
+
+test "an event loop that cannot be made leaves nothing behind" {
+    const SimIO = @import("sim_io.zig").SimIO;
+    const Maker = struct {
+        fn make(allocator: std.mem.Allocator, hasher_threads: u32) !void {
+            // The simulator is not what this is about.
+            var el = try EventLoopOf(SimIO).initBareWithIO(allocator, try SimIO.init(std.testing.allocator, .{}), hasher_threads);
+            el.deinit();
+        }
+    };
+    for ([_]u32{ 0, 1 }) |threads| try std.testing.checkAllAllocationFailures(std.testing.allocator, Maker.make, .{threads});
+}
+
+test "an event loop whose first torrent fails leaves nothing behind" {
+    const allocator = std.testing.allocator;
+    const session = try session_mod.Session.load(allocator, "d4:infod6:lengthi5e4:name1:a12:piece lengthi16384e6:pieces20:" ++ @as([20]u8, @splat('h')) ++ "ee", "/tmp");
+    defer session.deinit(allocator);
+    const Maker = struct {
+        fn make(failing: std.mem.Allocator, s: *const session_mod.Session, hasher_threads: u32) !void {
+            var tracker: PieceTracker = undefined;
+            var el = try EventLoop.init(failing, s, &tracker, &.{}, @splat(1), hasher_threads);
+            el.deinit();
+        }
+    };
+    for ([_]u32{ 0, 1 }) |threads| try std.testing.checkAllAllocationFailures(allocator, Maker.make, .{ &session, threads });
 }
