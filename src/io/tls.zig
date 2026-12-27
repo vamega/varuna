@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const build_options = @import("build_options");
 const fs = @import("fs_compat");
 const log = @import("logging").scoped(.tls);
+const printReport = @import("logging").report;
 
 /// TLS client using BoringSSL memory BIOs.
 ///
@@ -146,18 +147,19 @@ const TlsStreamImpl = struct {
         }
 
         pub fn verified_stream(self: Trust, identity: []const u8) Error!TlsStreamImpl {
-            return init_on_context(self.ctx, identity, true);
+            return init_on_context(self.ctx, identity);
         }
     };
 
-    /// Create a new TLS client stream configured for the given SNI hostname.
+    /// Create a new TLS client stream. The server must have a certificate for
+    /// `hostname`, which may be an IP address.
     pub fn init(allocator: std.mem.Allocator, hostname: []const u8) (Error || error{OutOfMemory})!TlsStreamImpl {
         const trust = try Trust.init_with_paths(allocator, true);
         defer trust.deinit();
-        return init_on_context(trust.ctx, hostname, false);
+        return init_on_context(trust.ctx, hostname);
     }
 
-    fn init_on_context(ctx: *ssl_c.SSL_CTX, hostname: []const u8, verify_identity: bool) Error!TlsStreamImpl {
+    fn init_on_context(ctx: *ssl_c.SSL_CTX, hostname: []const u8) Error!TlsStreamImpl {
         const ssl = ssl_c.SSL_new(ctx) orelse
             return error.TlsSslFailed;
         errdefer ssl_c.SSL_free(ssl);
@@ -171,13 +173,13 @@ const TlsStreamImpl = struct {
         hostname_buf[hostname.len] = 0;
 
         const identity = hostname_buf[0..hostname.len :0].ptr;
-        const numeric = verify_identity and (if (@import("net_compat").Address.parseIp(hostname, 0)) |_| true else |_| false);
+        const numeric = if (@import("net_compat").Address.parseIp(hostname, 0)) |_| true else |_| false;
         if (numeric) {
             if (ssl_c.X509_VERIFY_PARAM_set1_ip_asc(ssl_c.SSL_get0_param(ssl), identity) != 1)
                 return error.TlsInitFailed;
         } else {
             if (ssl_c.SSL_set_tlsext_host_name(ssl, identity) != 1) return error.TlsInitFailed;
-            if (verify_identity and ssl_c.SSL_set1_host(ssl, identity) != 1) return error.TlsInitFailed;
+            if (ssl_c.SSL_set1_host(ssl, identity) != 1) return error.TlsInitFailed;
         }
 
         const internal_bio = ssl_c.BIO_new(ssl_c.BIO_s_mem()) orelse
@@ -399,6 +401,135 @@ test "TlsStream feedRecv with garbage returns no plaintext" {
         try std.testing.expect(r == .want_read);
     } else |_| {
         // Expected: handshake fails with garbage input
+    }
+}
+
+// Valid until 2120. The leaf is for `a.test`, 127.0.0.1 and ::1.
+const test_ca_pem =
+    \\-----BEGIN CERTIFICATE-----
+    \\MIIBmTCCAT+gAwIBAgIUci5bNIbk9lEd2c32NgoU6X2H5jowCgYIKoZIzj0EAwIw
+    \\GTEXMBUGA1UEAwwOdmFydW5hIHRlc3QgQ0EwIBcNMjAwMTAxMDAwMDAwWhgPMjEy
+    \\MDAxMDEwMDAwMDBaMBkxFzAVBgNVBAMMDnZhcnVuYSB0ZXN0IENBMFkwEwYHKoZI
+    \\zj0CAQYIKoZIzj0DAQcDQgAEe7PETxO6SC9Fmn3xtI4ybe+ecHEEBr/exAZJwuol
+    \\u62hn6BILe158R+uxaaKwudRGd5BsTdhfXf5CbGnDtFJKaNjMGEwHQYDVR0OBBYE
+    \\FCh8POvMUjCES/c61YVrojPRKHW7MB8GA1UdIwQYMBaAFCh8POvMUjCES/c61YVr
+    \\ojPRKHW7MA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgIEMAoGCCqGSM49
+    \\BAMCA0gAMEUCIQDaNgZIw9YRq9e0zfc9a8cxmFsC7DSqSx2za90AOfyXHQIgdsVs
+    \\FpshQnEa5w2X/IQyZqHCiGbTj/l1ZxSNc1OwKgg=
+    \\-----END CERTIFICATE-----
+;
+const test_leaf_pem =
+    \\-----BEGIN CERTIFICATE-----
+    \\MIIBpDCCAUqgAwIBAgIBAjAKBggqhkjOPQQDAjAZMRcwFQYDVQQDDA52YXJ1bmEg
+    \\dGVzdCBDQTAgFw0yMDAxMDEwMDAwMDBaGA8yMTIwMDEwMTAwMDAwMFowFjEUMBIG
+    \\A1UEAwwLdW51c2VkLnRlc3QwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAASc20Ds
+    \\VuHuhihqBL6TAXvWnsEBji2fu/ZnH0Oi++U1ziRBI/PbN2Zg3oCTG12UHHzxe2Dp
+    \\jfkP/WDZ3DyNQRnlo4GDMIGAMCkGA1UdEQQiMCCCBmEudGVzdIcEfwAAAYcQAAAA
+    \\AAAAAAAAAAAAAAAAATATBgNVHSUEDDAKBggrBgEFBQcDATAdBgNVHQ4EFgQUNBAW
+    \\u8H6W2ZNaZKQT5WBSZIFpNUwHwYDVR0jBBgwFoAUKHw868xSMIRL9zrVhWuiM9Eo
+    \\dbswCgYIKoZIzj0EAwIDSAAwRQIhAOu1QTZDtq1wOMuxfWpk6vpkAPRi+zxSCot5
+    \\cZi2g35QAiB6nIMeg7VRYY8QXYI6sz4DwJ5OUzzXRTho1sHTb04O6Q==
+    \\-----END CERTIFICATE-----
+;
+const test_leaf_key_pem =
+    \\-----BEGIN PRIVATE KEY-----
+    \\MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgxBEAmGRyTM3UdMxC
+    \\eyqQK58hFBWCnmHQKXui6omjOFqhRANCAASc20DsVuHuhihqBL6TAXvWnsEBji2f
+    \\u/ZnH0Oi++U1ziRBI/PbN2Zg3oCTG12UHHzxe2DpjfkP/WDZ3DyNQRnl
+    \\-----END PRIVATE KEY-----
+;
+
+/// A server in memory for the certificate above, and a client that trusts its CA.
+const TestServer = struct {
+    const ssl_c = TlsStreamImpl.ssl_c;
+    const X509 = opaque {};
+    const PrivateKey = opaque {};
+
+    extern "c" fn BIO_new_mem_buf(data: *const anyopaque, len: isize) ?*ssl_c.BIO;
+    extern "c" fn PEM_read_bio_X509(bio: *ssl_c.BIO, out: ?*anyopaque, password: ?*const anyopaque, context: ?*anyopaque) ?*X509;
+    extern "c" fn PEM_read_bio_PrivateKey(bio: *ssl_c.BIO, out: ?*anyopaque, password: ?*const anyopaque, context: ?*anyopaque) ?*PrivateKey;
+    extern "c" fn X509_free(cert: *X509) void;
+    extern "c" fn EVP_PKEY_free(key: *PrivateKey) void;
+    extern "c" fn X509_STORE_add_cert(store: *anyopaque, cert: *X509) c_int;
+    extern "c" fn SSL_CTX_get_cert_store(ctx: *ssl_c.SSL_CTX) *anyopaque;
+    extern "c" fn SSL_CTX_use_certificate(ctx: *ssl_c.SSL_CTX, cert: *X509) c_int;
+    extern "c" fn SSL_CTX_use_PrivateKey(ctx: *ssl_c.SSL_CTX, key: *PrivateKey) c_int;
+    extern "c" fn SSL_set_accept_state(ssl: *ssl_c.SSL) void;
+
+    server: *ssl_c.SSL_CTX,
+    client: *ssl_c.SSL_CTX,
+
+    fn init() !TestServer {
+        const server = ssl_c.SSL_CTX_new(ssl_c.TLS_method()) orelse return error.TlsInitFailed;
+        errdefer ssl_c.SSL_CTX_free(server);
+        const client = ssl_c.SSL_CTX_new(ssl_c.TLS_method()) orelse return error.TlsInitFailed;
+        errdefer ssl_c.SSL_CTX_free(client);
+
+        const ca = try readCertificate(test_ca_pem);
+        defer X509_free(ca);
+        try std.testing.expectEqual(1, X509_STORE_add_cert(SSL_CTX_get_cert_store(client), ca));
+        ssl_c.SSL_CTX_set_verify(client, ssl_c.SSL_VERIFY_PEER, null);
+
+        const leaf = try readCertificate(test_leaf_pem);
+        defer X509_free(leaf);
+        try std.testing.expectEqual(1, SSL_CTX_use_certificate(server, leaf));
+        const bio = BIO_new_mem_buf(test_leaf_key_pem, test_leaf_key_pem.len) orelse return error.TlsInitFailed;
+        defer _ = ssl_c.BIO_free(bio);
+        const key = PEM_read_bio_PrivateKey(bio, null, null, null) orelse return error.TlsInitFailed;
+        defer EVP_PKEY_free(key);
+        try std.testing.expectEqual(1, SSL_CTX_use_PrivateKey(server, key));
+        return .{ .server = server, .client = client };
+    }
+
+    fn deinit(self: TestServer) void {
+        ssl_c.SSL_CTX_free(self.server);
+        ssl_c.SSL_CTX_free(self.client);
+    }
+
+    fn readCertificate(pem: [:0]const u8) !*X509 {
+        const bio = BIO_new_mem_buf(pem.ptr, @intCast(pem.len)) orelse return error.TlsInitFailed;
+        defer _ = ssl_c.BIO_free(bio);
+        return PEM_read_bio_X509(bio, null, null, null) orelse error.TlsInitFailed;
+    }
+
+    /// What the client thinks of the server when it asked for `hostname`.
+    fn handshake(self: TestServer, hostname: []const u8) !void {
+        var client = try TlsStreamImpl.init_on_context(self.client, hostname);
+        defer client.deinit();
+        var server = try TlsStreamImpl.init_on_context(self.server, "unused");
+        defer server.deinit();
+        SSL_set_accept_state(server.ssl);
+        for (0..8) |_| {
+            const result = try client.doHandshake();
+            try pump(&client, &server);
+            if (result == .complete) return;
+            _ = try server.doHandshake();
+            try pump(&server, &client);
+        }
+        return error.HandshakeStalled;
+    }
+
+    fn pump(from: *TlsStreamImpl, to: *TlsStreamImpl) !void {
+        var buf: [4096]u8 = undefined;
+        while (true) {
+            const n = try from.pendingSend(&buf);
+            if (n == 0) return;
+            try to.feedRecv(buf[0..n]);
+        }
+    }
+};
+
+test "a server must have a certificate for the name or address in the URL" {
+    if (build_options.tls_backend == .none) return error.SkipZigTest;
+    const server = try TestServer.init();
+    defer server.deinit();
+    for ([_][]const u8{ "a.test", "A.TEST", "127.0.0.1", "::1" }) |name| {
+        errdefer printReport("rejected: {s}\n", .{name});
+        try server.handshake(name);
+    }
+    for ([_][]const u8{ "b.test", "sub.a.test", "unused.test", "127.0.0.2", "::2" }) |name| {
+        errdefer printReport("accepted: {s}\n", .{name});
+        try std.testing.expectError(error.TlsCertVerifyFailed, server.handshake(name));
     }
 }
 
