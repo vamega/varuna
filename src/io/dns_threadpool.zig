@@ -143,7 +143,7 @@ pub const DnsResolver = struct {
         if (dns.blocksSystemLookup(self.pool.source)) return error.DnsDeviceBindingUnsupported;
         if (host.len > DnsJob.max_host_len) return error.HostNameTooLong;
 
-        const job = try DnsJob.create();
+        const job = try DnsJob.create(self.pool.job_allocator);
         errdefer job.release();
 
         @memcpy(job.host_buf[0..host.len], host);
@@ -159,10 +159,7 @@ pub const DnsResolver = struct {
             if (self.pool.shutdown) return error.DnsResolutionFailed;
             if (self.pool.count >= ThreadPool.max_pending) return error.DnsQueueFull;
 
-            self.pool.jobs[self.pool.tail] = job;
-            self.pool.tail = (self.pool.tail + 1) % ThreadPool.max_pending;
-            self.pool.count += 1;
-            self.pool.cond.signal();
+            self.pool.enqueueLocked(job);
         }
 
         return .{ .pending = job };
@@ -211,6 +208,9 @@ pub const DnsResolver = struct {
 /// safety even when the caller times out before the worker finishes.
 const ThreadPool = struct {
     source: ?*const Source,
+    /// Jobs outlive a caller that timed out, so they do not use the
+    /// caller's allocator. Must be thread-safe.
+    job_allocator: std.mem.Allocator = std.heap.page_allocator,
     workers: [pool_size]std.Thread = undefined,
     spawned: usize = 0,
     mutex: sync.Mutex = .{},
@@ -276,8 +276,7 @@ const ThreadPool = struct {
     fn resolve(self: *ThreadPool, host: []const u8, port: u16) !net.Address {
         if (host.len > DnsJob.max_host_len) return error.HostNameTooLong;
 
-        const job = try DnsJob.create();
-        // Caller holds one ref, worker will hold the other (set in create).
+        const job = try DnsJob.create(self.job_allocator);
         defer job.release();
 
         @memcpy(job.host_buf[0..host.len], host);
@@ -292,10 +291,7 @@ const ThreadPool = struct {
             if (self.shutdown) return error.DnsResolutionFailed;
             if (self.count >= max_pending) return error.DnsQueueFull;
 
-            self.jobs[self.tail] = job;
-            self.tail = (self.tail + 1) % max_pending;
-            self.count += 1;
-            self.cond.signal();
+            self.enqueueLocked(job);
         }
 
         // Wait for the worker to finish or time out.
@@ -303,6 +299,16 @@ const ThreadPool = struct {
 
         if (job.err) |err| return err;
         return job.address orelse error.DnsResolutionFailed;
+    }
+
+    /// The queue takes a reference of its own, which the worker releases.
+    /// A job that never gets here has only the caller's.
+    fn enqueueLocked(self: *ThreadPool, job: *DnsJob) void {
+        _ = job.ref_count.fetchAdd(1, .monotonic);
+        self.jobs[self.tail] = job;
+        self.tail = (self.tail + 1) % max_pending;
+        self.count += 1;
+        self.cond.signal();
     }
 
     fn workerMain(self: *ThreadPool) void {
@@ -355,10 +361,10 @@ fn signalCompletion(job: *DnsJob) void {
 
 /// Heap-allocated DNS job shared between the submitter and worker thread.
 ///
-/// Uses atomic refcounting (initial count = 2: one for the caller, one for
-/// the worker) to ensure the job is freed safely even when the caller times
-/// out before the worker finishes. Whoever decrements the refcount to zero
-/// frees the job.
+/// Uses atomic refcounting to ensure the job is freed safely even when the
+/// caller times out before the worker finishes. The caller holds the first
+/// reference; the queue adds one for the worker. Whoever decrements the
+/// refcount to zero frees the job.
 ///
 /// When `notify_fd` is set (>= 0), the worker writes a u64(1) to it after
 /// setting `done`, allowing event loops to detect completion via POLL_ADD
@@ -370,22 +376,23 @@ pub const DnsJob = struct {
     address: ?net.Address = null,
     err: ?anyerror = null,
     done: sync.ResetEvent = .{},
-    ref_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(2),
+    ref_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(1),
     /// If >= 0, the worker writes u64(1) to this fd after setting done.
     /// Used to wake an event loop's io_uring via eventfd + POLL_ADD.
     notify_fd: posix.fd_t = -1,
+    allocator: std.mem.Allocator,
 
     pub const max_host_len = 253;
 
-    pub fn create() !*DnsJob {
-        const job = std.heap.page_allocator.create(DnsJob) catch return error.OutOfMemory;
-        job.* = .{};
+    pub fn create(allocator: std.mem.Allocator) !*DnsJob {
+        const job = allocator.create(DnsJob) catch return error.OutOfMemory;
+        job.* = .{ .allocator = allocator };
         return job;
     }
 
     pub fn release(self: *DnsJob) void {
         if (self.ref_count.fetchSub(1, .acq_rel) == 1) {
-            std.heap.page_allocator.destroy(self);
+            self.allocator.destroy(self);
         }
     }
 
@@ -464,6 +471,22 @@ test "threadpool refuses new system lookups after a live Linux device binding" {
     } else |_| {}
     try std.testing.expectError(error.DnsDeviceBindingUnsupported, result);
     try std.testing.expect((try resolver.resolveAsync("127.0.0.1", 80, -1)) == .resolved);
+}
+
+test "a lookup that the pool refuses frees its job" {
+    // No workers: nothing takes the entries that `count` claims.
+    var pool: ThreadPool = .{ .source = null, .job_allocator = std.testing.allocator };
+    var resolver: DnsResolver = .{ .cache = dns_cache.Cache.init(DnsResolver.max_entries), .pool = &pool };
+    defer resolver.cache.deinit(std.testing.allocator);
+
+    pool.count = ThreadPool.max_pending;
+    try std.testing.expectError(error.DnsQueueFull, resolver.resolveAsync("full.test", 80, -1));
+    try std.testing.expectError(error.DnsQueueFull, resolver.resolve(std.testing.allocator, "full.test", 80));
+
+    pool.count = 0;
+    pool.shutdown = true;
+    try std.testing.expectError(error.DnsResolutionFailed, resolver.resolveAsync("stopped.test", 80, -1));
+    try std.testing.expectError(error.DnsResolutionFailed, resolver.resolve(std.testing.allocator, "stopped.test", 80));
 }
 
 test "threadpool resolves numeric addresses without caching" {
