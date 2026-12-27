@@ -71,6 +71,9 @@ pub fn PieceStoreOf(comptime IO: type) type {
         /// The event loop uses the keys to look up its open handles.
         identities: []Identity = &.{},
         pool_keys: []posix.fd_t = &.{},
+        /// A backend failed while it had operations on `files`. It may still
+        /// run them, so the descriptors stay open for good.
+        files_in_flight: bool = false,
 
         pub fn init(
             allocator: std.mem.Allocator,
@@ -99,9 +102,10 @@ pub fn PieceStoreOf(comptime IO: type) type {
             defer allocator.free(created);
 
             var opened: usize = 0;
+            var in_flight = false;
             // Closing and deleting a file gives back all the space it took.
             errdefer for (files[0..opened], created[0..opened], entries[0..opened]) |file, ours, entry| {
-                file.close();
+                if (!in_flight) file.close();
                 if (ours) fs.cwd().deleteFile(entry.full_path) catch {};
             };
             for (files, created, entries) |*file, *ours, entry| {
@@ -113,7 +117,7 @@ pub fn PieceStoreOf(comptime IO: type) type {
             // The kernel takes all that is free before it reports that a
             // file does not fit, so check first.
             try requireSpace(files, entries, file_priorities);
-            try sizeFiles(allocator, io, files, entries, file_priorities);
+            try sizeFiles(allocator, io, files, entries, file_priorities, &in_flight);
 
             return .{
                 .allocator = allocator,
@@ -157,16 +161,17 @@ pub fn PieceStoreOf(comptime IO: type) type {
                 const batch_identities = identities[start..][0..len];
                 const priorities = if (file_priorities) |fp| fp[start..][0..len] else null;
                 var opened: usize = 0;
-                defer for (batch[0..opened]) |file| file.close();
+                var in_flight = false;
+                defer if (!in_flight) for (batch[0..opened]) |file| file.close();
                 for (batch, batch_entries, batch_identities, created[start..][0..len]) |*file, entry, *identity, *ours| {
                     file.* = try openOrCreate(entry.full_path, ours);
                     opened += 1;
                     identity.* = try fileIdentity(file.handle);
                 }
                 try requireSpace(batch, batch_entries, priorities);
-                try sizeFiles(allocator, io, batch, batch_entries, priorities);
+                try sizeFiles(allocator, io, batch, batch_entries, priorities, &in_flight);
                 if (drop_page_cache) {
-                    try syncFiles(allocator, io, batch);
+                    try syncFiles(allocator, io, batch, &in_flight);
                     for (batch) |file| posix.dropCleanPages(file.handle);
                 }
                 for (batch, batch_entries, batch_identities, 0..) |file, entry, *identity, index| {
@@ -180,7 +185,7 @@ pub fn PieceStoreOf(comptime IO: type) type {
         }
 
         pub fn deinit(self: *Self) void {
-            for (self.files) |file| file.close();
+            if (!self.files_in_flight) for (self.files) |file| file.close();
             self.allocator.free(self.files);
             self.allocator.free(self.identities);
             self.allocator.free(self.pool_keys);
@@ -382,14 +387,14 @@ pub fn PieceStoreOf(comptime IO: type) type {
                     // Adjust pending to match what we actually submitted
                     // so the drain loop terminates cleanly.
                     ctx.pending -= (spans.len - submitted);
-                    while (ctx.pending > 0) try io.tick(1);
+                    drainPiece(io, &ctx.pending);
                     if (ctx.first_error) |first| return first;
                     return err;
                 };
                 submitted += 1;
             }
 
-            while (ctx.pending > 0) try io.tick(1);
+            drainPiece(io, &ctx.pending);
             if (ctx.first_error) |err| return err;
         }
 
@@ -436,14 +441,14 @@ pub fn PieceStoreOf(comptime IO: type) type {
                     readSpanCallback,
                 ) catch |err| {
                     ctx.pending -= (spans.len - submitted);
-                    while (ctx.pending > 0) try io.tick(1);
+                    drainPiece(io, &ctx.pending);
                     if (ctx.first_error) |first| return first;
                     return err;
                 };
                 submitted += 1;
             }
 
-            while (ctx.pending > 0) try io.tick(1);
+            drainPiece(io, &ctx.pending);
             if (ctx.first_error) |err| return err;
         }
 
@@ -461,7 +466,7 @@ pub fn PieceStoreOf(comptime IO: type) type {
         /// fan-out on the long-lived loop's `IO`. This method is reached
         /// from CLI verify and tests today.
         pub fn sync(self: *Self, io: *IO) !void {
-            return syncFiles(self.allocator, io, self.files);
+            return syncFiles(self.allocator, io, self.files, &self.files_in_flight);
         }
 
         /// Return the raw fd_t values for sharing with other threads.
@@ -524,6 +529,35 @@ fn requireSpace(files: []const fs.File, entries: []const Manifest.File, prioriti
     }
 }
 
+/// Failures of `tick` in a row after which a wait gives the backend up. A
+/// single one may be over with the next call.
+const drain_attempts = 3;
+
+/// Tick `io` until `pending` is 0. A signal that ends the wait is no failure.
+/// Returns the error of the backend if operations are still in flight then:
+/// their memory and their descriptors remain in use.
+fn drain(io: anytype, pending: *const usize) ?anyerror {
+    var failures: usize = 0;
+    while (pending.* > 0) {
+        if (io.tick(1)) |_| {
+            failures = 0;
+        } else |err| {
+            const failure: anyerror = err;
+            if (failure == error.SignalInterrupt) continue;
+            failures += 1;
+            if (failures == drain_attempts and pending.* > 0) return failure;
+        }
+    }
+    return null;
+}
+
+/// The caller of `writePiece` or `readPiece` owns the buffer that the
+/// operations use, and frees it once the call returns. So there is no return
+/// while the backend can still run them.
+fn drainPiece(io: anytype, pending: *const usize) void {
+    if (drain(io, pending)) |err| std.debug.panic("backend failed with piece operations in flight: {t}", .{err});
+}
+
 /// What gives one file its length.
 const Sizing = struct {
     batch: *Batch,
@@ -533,11 +567,27 @@ const Sizing = struct {
     /// Without space, or because the file system reserves none.
     truncate: bool,
 
-    const Batch = struct { pending: usize = 0, first_error: ?anyerror = null };
+    /// On the heap, with `all`: if the backend fails, the operations outlive
+    /// the call that waits for them.
+    const Batch = struct {
+        allocator: std.mem.Allocator,
+        all: []Sizing = &.{},
+        pending: usize = 0,
+        first_error: ?anyerror = null,
+        /// Nobody waits any more. The last operation frees everything.
+        abandoned: bool = false,
+
+        fn destroy(self: *Batch) void {
+            const allocator = self.allocator;
+            allocator.free(self.all);
+            allocator.destroy(self);
+        }
+    };
 
     fn done(userdata: ?*anyopaque, _: *io_interface.Completion, result: io_interface.Result) io_interface.CallbackAction {
         const self: *Sizing = @ptrCast(@alignCast(userdata.?));
-        self.batch.pending -= 1;
+        const batch = self.batch;
+        batch.pending -= 1;
         const outcome = switch (result) {
             .fallocate, .truncate => |r| r,
             else => unreachable,
@@ -545,8 +595,9 @@ const Sizing = struct {
         outcome catch |err| {
             if (err == error.OperationNotSupported and !self.truncate) {
                 self.truncate = true;
-            } else if (self.batch.first_error == null) self.batch.first_error = err;
+            } else if (batch.first_error == null) batch.first_error = err;
         };
+        if (batch.abandoned and batch.pending == 0) batch.destroy();
         return .disarm;
     }
 };
@@ -554,23 +605,29 @@ const Sizing = struct {
 /// Give each file its length, and a wanted one its space. Where the file system
 /// reserves no space (`error.OperationNotSupported`: FAT32, some FUSE file
 /// systems), all files get only their length. No file becomes shorter.
+///
+/// Sets `in_flight` if the backend failed and may still run operations on
+/// `files`. The caller must then leave them open.
 fn sizeFiles(
     allocator: std.mem.Allocator,
     io: anytype,
     files: []const fs.File,
     entries: []const Manifest.File,
     priorities: ?[]const FilePriority,
+    in_flight: *bool,
 ) !void {
-    const all = try allocator.alloc(Sizing, files.len);
-    defer allocator.free(all);
-    var batch: Sizing.Batch = .{};
+    const batch = try allocator.create(Sizing.Batch);
+    batch.* = .{ .allocator = allocator };
+    defer if (!batch.abandoned) batch.destroy();
+    batch.all = try allocator.alloc(Sizing, files.len);
+    const all = batch.all;
     var count: usize = 0;
     for (files, entries, 0..) |file, entry, index| {
         // The kernel refuses to allocate 0 bytes.
         if (entry.length == 0) continue;
         const skipped = isSkipped(priorities, index);
         if (skipped and (try file.stat()).size >= entry.length) continue;
-        all[count] = .{ .batch = &batch, .fd = file.handle, .length = entry.length, .truncate = skipped };
+        all[count] = .{ .batch = batch, .fd = file.handle, .length = entry.length, .truncate = skipped };
         count += 1;
     }
     for ([_]bool{ false, true }) |truncate| {
@@ -588,7 +645,11 @@ fn sizeFiles(
             batch.pending += 1;
         }
         // Also after an error: the kernel still holds the completions.
-        while (batch.pending > 0) try io.tick(1);
+        if (drain(io, &batch.pending)) |err| {
+            batch.abandoned = true;
+            in_flight.* = true;
+            return err;
+        }
         if (batch.first_error) |err| return err;
     }
 }
@@ -597,34 +658,55 @@ fn sizeFiles(
 /// async fsync completions. Updated from the io_interface callback fired
 /// by every fsync CQE; the caller polls `pending` and surfaces
 /// `first_error` once all completions have landed.
+///
+/// On the heap, with `completions`: if the backend fails, the operations
+/// outlive the call that waits for them.
 const SyncContext = struct {
-    pending: usize,
+    allocator: std.mem.Allocator,
+    completions: []io_interface.Completion = &.{},
+    pending: usize = 0,
     first_error: ?anyerror = null,
+    /// Nobody waits any more. The last operation frees everything.
+    abandoned: bool = false,
+
+    fn destroy(self: *SyncContext) void {
+        const allocator = self.allocator;
+        allocator.free(self.completions);
+        allocator.destroy(self);
+    }
 };
 
-fn syncFiles(allocator: std.mem.Allocator, io: anytype, files: []const fs.File) !void {
+/// Sets `in_flight` if the backend failed and may still run operations on
+/// `files`. The caller must then leave them open.
+fn syncFiles(allocator: std.mem.Allocator, io: anytype, files: []const fs.File, in_flight: *bool) !void {
     if (files.len == 0) return;
-    const completions = try allocator.alloc(io_interface.Completion, files.len);
-    defer allocator.free(completions);
-    @memset(completions, .{});
+    const ctx = try allocator.create(SyncContext);
+    ctx.* = .{ .allocator = allocator };
+    defer if (!ctx.abandoned) ctx.destroy();
+    ctx.completions = try allocator.alloc(io_interface.Completion, files.len);
+    @memset(ctx.completions, .{});
 
-    var ctx = SyncContext{ .pending = 0 };
-    for (files, completions) |file, *completion| {
+    var submit_error: ?anyerror = null;
+    for (files, ctx.completions) |file, *completion| {
         io.fsync(
             .{ .fd = file.handle, .datasync = true },
             completion,
-            &ctx,
+            ctx,
             syncCompleteCallback,
         ) catch |err| {
-            while (ctx.pending > 0) try io.tick(1);
-            if (ctx.first_error) |first| return first;
-            return err;
+            submit_error = err;
+            break;
         };
         ctx.pending += 1;
     }
 
-    while (ctx.pending > 0) try io.tick(1);
+    if (drain(io, &ctx.pending)) |err| {
+        ctx.abandoned = true;
+        in_flight.* = true;
+        return err;
+    }
     if (ctx.first_error) |err| return err;
+    if (submit_error) |err| return err;
 }
 
 fn syncCompleteCallback(
@@ -641,6 +723,7 @@ fn syncCompleteCallback(
         },
         else => unreachable,
     }
+    if (ctx.abandoned and ctx.pending == 0) ctx.destroy();
     return .disarm;
 }
 
@@ -759,6 +842,8 @@ const FakeDisk = struct {
     queued: usize = 0,
     peak_queued: usize = 0,
     last_fd: posix.fd_t = -1,
+    /// Waits that end early, as `RealIO.tick` did on a signal.
+    signals: usize = 0,
 
     pub fn fallocate(self: *FakeDisk, op: io_interface.FallocateOp, c: *io_interface.Completion, ud: ?*anyopaque, cb: io_interface.Callback) !void {
         const err = if (self.calls < self.results.len) self.results[self.calls] else null;
@@ -779,6 +864,10 @@ const FakeDisk = struct {
         self.queued += 1;
     }
     pub fn tick(self: *FakeDisk, _: u32) !void {
+        if (self.signals > 0) {
+            self.signals -= 1;
+            return error.SignalInterrupt;
+        }
         self.queued -= 1;
         const c, const ud, const cb, const result = self.queue[self.queued];
         _ = cb(ud, c, result);
@@ -846,6 +935,20 @@ test "a failed allocation deletes only the files it created" {
     var disk: FakeDisk = .{ .truncate_error = error.FileTooBig };
     try std.testing.expectError(error.FileTooBig, Store.initWithPriorities(std.testing.allocator, &t.session, &disk, &.{ .normal, .do_not_download }));
     try t.expectAsBefore();
+}
+
+test "signals during the wait for the files do not end it" {
+    var t: DiskTest = try .init("5", "16384");
+    defer t.deinit();
+    var disk: FakeDisk = .{ .signals = 2 * drain_attempts };
+    var store: PieceStoreOf(FakeDisk) = try .init(std.testing.allocator, &t.session, &disk);
+    defer store.deinit();
+    try std.testing.expectEqual(0, disk.signals);
+
+    disk.signals = 2 * drain_attempts;
+    try store.sync(&disk);
+    try std.testing.expectEqual(0, disk.signals);
+    try std.testing.expectEqual(2, disk.synced);
 }
 
 test "pooled storage prepares one batch at a time and leaves no descriptors open" {

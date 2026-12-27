@@ -25,6 +25,7 @@ const Session = varuna.torrent.session.Session;
 const writer_mod = varuna.storage.writer;
 const sim_io_mod = varuna.io.sim_io;
 const SimIO = sim_io_mod.SimIO;
+const LoanCheckingAllocator = varuna.io.kernel_loans.LoanCheckingAllocator;
 
 const PieceStoreOfSim = writer_mod.PieceStoreOf(SimIO);
 
@@ -147,6 +148,67 @@ test "PieceStoreOf(SimIO): fsync fault propagates from sync" {
     sim.config.faults.fsync_error_probability = 1.0;
 
     try std.testing.expectError(error.InputOutput, store.sync(&sim));
+}
+
+test "PieceStoreOf(SimIO): init leaves its operations alone when the backend fails" {
+    var loans: LoanCheckingAllocator = .{ .child = std.testing.allocator };
+    const allocator = loans.allocator();
+
+    var tmp = fs.tmpDir(.{});
+    defer tmp.cleanup();
+    const target_root = try fs.path.join(std.testing.allocator, &.{
+        ".zig-cache", "tmp", &tmp.sub_path, "download",
+    });
+    defer std.testing.allocator.free(target_root);
+    const session = try Session.load(std.testing.allocator, torrent_multifile, target_root);
+    defer session.deinit(std.testing.allocator);
+
+    var sim = try SimIO.init(std.testing.allocator, .{ .seed = 0x7ea5e });
+    defer sim.deinit();
+
+    // The backend still has both files, and the memory of both operations.
+    sim.fail_all_ticks = true;
+    try std.testing.expectError(error.InjectedTickFailure, PieceStoreOfSim.init(allocator, &session, &sim));
+    try std.testing.expectEqual(2, sim.loans.items.len);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access("download/root/alpha", .{}));
+    // The operations free their memory when they end.
+    sim.fail_all_ticks = false;
+    while (sim.loans.items.len > 0) try sim.tick(1);
+
+    // One failure is not the end of the backend.
+    sim.fail_next_tick = true;
+    var store = try PieceStoreOfSim.init(allocator, &session, &sim);
+    store.deinit();
+}
+
+test "PieceStoreOf(SimIO): sync leaves its operations alone when the backend fails" {
+    var loans: LoanCheckingAllocator = .{ .child = std.testing.allocator };
+    const allocator = loans.allocator();
+
+    var tmp = fs.tmpDir(.{});
+    defer tmp.cleanup();
+    const target_root = try fs.path.join(std.testing.allocator, &.{
+        ".zig-cache", "tmp", &tmp.sub_path, "download",
+    });
+    defer std.testing.allocator.free(target_root);
+    const session = try Session.load(std.testing.allocator, torrent_multifile, target_root);
+    defer session.deinit(std.testing.allocator);
+
+    var sim = try SimIO.init(std.testing.allocator, .{ .seed = 0x7ea5f });
+    defer sim.deinit();
+    var store = try PieceStoreOfSim.init(allocator, &session, &sim);
+    errdefer store.deinit();
+
+    sim.fail_next_tick = true;
+    try store.sync(&sim);
+
+    sim.fail_all_ticks = true;
+    try std.testing.expectError(error.InjectedTickFailure, store.sync(&sim));
+    try std.testing.expectEqual(2, sim.loans.items.len);
+    // The backend still has the files, so the store may not close them.
+    store.deinit();
+    sim.fail_all_ticks = false;
+    while (sim.loans.items.len > 0) try sim.tick(1);
 }
 
 test "PieceStoreOf(SimIO): do_not_download priority skips fallocate" {

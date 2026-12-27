@@ -4116,8 +4116,8 @@
     .{
         .name = "pooled-storage-leaks-batches",
         .file = "src/storage/writer.zig",
-        .old = "defer for (batch[0..opened]) |file| file.close();",
-        .new = "defer for (batch[opened..opened]) |file| file.close();",
+        .old = "defer if (!in_flight) for (batch[0..opened]) |file| file.close();",
+        .new = "defer if (!in_flight) for (batch[opened..opened]) |file| file.close();",
     },
     .{
         .name = "pooled-merkle-keeps-pin",
