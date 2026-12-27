@@ -6,6 +6,7 @@ const posix = @import("posix_compat");
 const Sha1 = @import("../crypto/root.zig").Sha1;
 const Sha256 = @import("../crypto/root.zig").Sha256;
 const merkle = @import("merkle.zig");
+const max_piece_length = @import("metainfo.zig").max_piece_length;
 
 const BenchTimer = struct {
     started: std.Io.Timestamp,
@@ -87,6 +88,7 @@ pub fn createSingleFile(
 
     const name = options.name orelse fs.path.basename(file_path);
     const piece_length = if (options.piece_length == 0) autoPieceLength(file_size) else options.piece_length;
+    if (piece_length > max_piece_length) return error.PieceLengthTooLarge;
 
     // Validate piece length for hybrid mode
     if (options.hybrid) try validateHybridPieceLength(piece_length);
@@ -294,6 +296,7 @@ pub fn createDirectory(
     if (total_size == 0) return error.EmptyDirectory;
 
     const piece_length = if (options.piece_length == 0) autoPieceLength(total_size) else options.piece_length;
+    if (piece_length > max_piece_length) return error.PieceLengthTooLarge;
 
     // Validate piece length for hybrid mode
     if (options.hybrid) try validateHybridPieceLength(piece_length);
@@ -1182,6 +1185,21 @@ test "auto piece length selection" {
 
     // Zero-size fallback
     try std.testing.expectEqual(@as(u32, 256 * 1024), autoPieceLength(0));
+}
+
+test "the creator refuses a piece that no client would load" {
+    var tmp = fs.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(.{ .sub_path = "data", .data = "data" });
+    var buf: [100]u8 = undefined;
+    const dir = try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    var file_buf: [110]u8 = undefined;
+    const file = try std.fmt.bufPrint(&file_buf, "{s}/data", .{dir});
+    for ([_]u32{ max_piece_length + 1, 1 << 30, std.math.maxInt(u32) }) |piece_length| {
+        const options: CreateOptions = .{ .announce_url = "http://t", .piece_length = piece_length };
+        try std.testing.expectError(error.PieceLengthTooLarge, createSingleFile(std.testing.allocator, file, options, null));
+        try std.testing.expectError(error.PieceLengthTooLarge, createDirectory(std.testing.allocator, dir, options, null));
+    }
 }
 
 test "hybrid piece length validation" {

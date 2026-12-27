@@ -335,6 +335,20 @@ test "file lengths whose sum does not fit are an error" {
     }
 }
 
+test "a session refuses a piece with more blocks than a u16 counts" {
+    const start = "d4:infod6:lengthi5e4:name1:a12:piece lengthi";
+    const end = "e6:pieces20:aaaaaaaaaaaaaaaaaaaaee";
+    inline for (.{ "1073741824", "4294967295" }) |length| {
+        const torrent = start ++ length ++ end;
+        try std.testing.expectError(error.InvalidPieceLength, Session.load(std.testing.allocator, torrent, "/srv/torrents"));
+        try std.testing.expectError(error.InvalidPieceLength, Session.loadForSeeding(std.testing.allocator, torrent, "/srv/torrents"));
+        try std.testing.expectError(error.InvalidPieceLength, Session.loadBorrowedV1(std.testing.allocator, torrent, "/srv/torrents"));
+    }
+    const largest = try Session.load(std.testing.allocator, start ++ "1073725440" ++ end, "/srv/torrents");
+    defer largest.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(u32, 1), try largest.geometry().blockCount(0));
+}
+
 test "borrowed v1 session reuses the input for paths and hashes across recheck" {
     const input = "d4:infod5:filesld6:lengthi4e4:pathl1:aeee4:name1:t12:piece lengthi4e6:pieces20:abcdefghijklmnopqrstee";
     var loaded = try Session.loadBorrowedV1(std.testing.allocator, input, "/data");

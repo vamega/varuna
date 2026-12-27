@@ -815,7 +815,8 @@ const DiskTest = struct {
 };
 
 test "a torrent that does not fit is refused before it takes space" {
-    var t: DiskTest = try .init("4611686018427387904", "4294967295");
+    // The largest piece. A file of twice this length has more of them than a u32 counts.
+    var t: DiskTest = try .init("2305843009213693952", "1073725440");
     defer t.deinit();
     var disk: FakeDisk = .{};
     const Store = PieceStoreOf(FakeDisk);

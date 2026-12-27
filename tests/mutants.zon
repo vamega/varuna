@@ -4575,4 +4575,28 @@
         .old = "errdefer current.deinit();",
         .new = "errdefer {\n            current.deinit();\n            self.current_rid = response_rid;\n        }",
     },
+    .{
+        .name = "block-count-wraps",
+        .file = "src/torrent/blocks.zig",
+        .old = "return (piece_size - 1) / block_size + 1;",
+        .new = "return (piece_size + block_size - 1) / block_size;",
+    },
+    .{
+        .name = "piece-length-unlimited",
+        .file = "src/torrent/metainfo.zig",
+        .old = "if (piece_length == 0 or piece_length > max_piece_length) return error.InvalidPieceLength;",
+        .new = "if (piece_length == 0) return error.InvalidPieceLength;",
+    },
+    .{
+        .name = "v2-piece-count-unchecked",
+        .file = "src/torrent/metainfo.zig",
+        .old = "_ = try v2PieceCount(v2_files, piece_length);",
+        .new = "",
+    },
+    .{
+        .name = "creator-piece-length-unlimited",
+        .file = "src/torrent/create.zig",
+        .old = "if (piece_length > max_piece_length) return error.PieceLengthTooLarge;",
+        .new = "",
+    },
 }

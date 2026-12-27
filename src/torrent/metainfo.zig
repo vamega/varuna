@@ -3,6 +3,17 @@ const bencode = @import("bencode.zig");
 const info_hash = @import("info_hash.zig");
 const merkle = @import("merkle.zig");
 const file_tree = @import("file_tree.zig");
+const blocks = @import("blocks.zig");
+
+/// The largest piece: 65535 blocks, because the downloader counts the blocks
+/// of a piece in a u16. 1 GiB is one block more. A v2 piece is a power of two,
+/// which makes its limit 512 MiB. libtorrent stops at 32767 blocks.
+pub const max_piece_length: u32 = std.math.maxInt(u16) * blocks.default_block_size;
+
+comptime {
+    std.debug.assert(blocks.blockCount(max_piece_length, blocks.default_block_size) == std.math.maxInt(u16));
+    std.debug.assert(blocks.blockCount(max_piece_length + 1, blocks.default_block_size) > std.math.maxInt(u16));
+}
 
 /// Torrent version: v1 (BEP 3), v2 (BEP 52), or hybrid (both).
 pub const TorrentVersion = enum {
@@ -102,15 +113,7 @@ pub const Metainfo = struct {
     /// In v2, pieces are file-aligned, so each file contributes ceil(length / piece_length) pieces.
     /// Requires v2 file tree metadata; returns error.V2FileTreeRequired if absent.
     pub fn pieceCountFromFiles(self: Metainfo) !u32 {
-        const v2_files = self.file_tree_v2 orelse return error.V2FileTreeRequired;
-        var total: u64 = 0;
-        for (v2_files) |f| {
-            if (f.length > 0) {
-                const file_piece_count = try std.math.divCeil(u64, f.length, self.piece_length);
-                total = try std.math.add(u64, total, file_piece_count);
-            }
-        }
-        return std.math.cast(u32, total) orelse error.PieceCountOverflow;
+        return v2PieceCount(self.file_tree_v2 orelse return error.V2FileTreeRequired, self.piece_length);
     }
 
     pub fn pieceHash(self: Metainfo, piece_index: u32) ![]const u8 {
@@ -169,6 +172,18 @@ pub fn detectVersion(info: []const bencode.Value.Entry) !TorrentVersion {
     return if (has_v1) .hybrid else .v2;
 }
 
+/// Each file has its own pieces. The sum never wraps: a file has fewer pieces
+/// than 2^64, and the count stops at the first sum above a u32.
+fn v2PieceCount(v2_files: []const V2File, piece_length: u32) error{ InvalidPieceLength, PieceCountOverflow }!u32 {
+    if (piece_length == 0) return error.InvalidPieceLength;
+    var total: u32 = 0;
+    for (v2_files) |file| {
+        const count = file.length / piece_length + @intFromBool(file.length % piece_length != 0);
+        total = std.math.add(u32, total, std.math.cast(u32, count) orelse return error.PieceCountOverflow) catch return error.PieceCountOverflow;
+    }
+    return total;
+}
+
 pub fn parse(allocator: std.mem.Allocator, input: []const u8) !Metainfo {
     return parseWithOptions(allocator, input, .{});
 }
@@ -215,7 +230,7 @@ pub fn parseWithOptions(
     const version = try detectVersion(info);
     const name = try expectBytes(try getRequired(info, "name"));
     const piece_length = try expectU32(try getRequired(info, "piece length"));
-    if (piece_length == 0) return error.InvalidPieceLength;
+    if (piece_length == 0 or piece_length > max_piece_length) return error.InvalidPieceLength;
     if (version != .v1 and (piece_length < merkle.block_size or !std.math.isPowerOfTwo(piece_length))) return error.InvalidPieceLength;
 
     // v1 pieces field: required for v1 and hybrid, absent for pure v2.
@@ -258,6 +273,8 @@ pub fn parseWithOptions(
     }
 
     if (file_tree_v2) |v2_files| {
+        // No piece layer bounds the lengths that a file tree claims.
+        _ = try v2PieceCount(v2_files, piece_length);
         if (bencode.dictGet(root_dict, "piece layers")) |value| {
             try addPieceLayers(allocator, v2_files, try expectDict(value), piece_length);
         }
@@ -981,6 +998,38 @@ test "a v2 piece is a power of two of at least 16 KiB" {
         // A v1 torrent may have any.
         freeMetainfo(std.testing.allocator, try parse(std.testing.allocator, "d4:infod" ++ v1 ++ "4:name1:a12:piece lengthi" ++ text ++ pieces));
     }
+}
+
+test "a piece has at most as many blocks as a u16 counts" {
+    const tree = "9:file treed1:ad0:d6:lengthi5e11:pieces root32:" ++ @as([32]u8, @splat('r')) ++ "eee";
+    const v1 = "6:lengthi5e";
+    const v2 = "12:meta versioni2e";
+    const middle = "4:name1:a12:piece lengthi";
+    const pieces = "e6:pieces20:" ++ @as([20]u8, @splat('h')) ++ "ee";
+    // One byte more than 65535 blocks, 1 GiB, and the largest number.
+    inline for (.{ 1073725441, 1 << 30, 1 << 31, 4294967295 }) |length| {
+        const text = std.fmt.comptimePrint("{d}", .{length});
+        try std.testing.expectError(error.InvalidPieceLength, parse(std.testing.allocator, "d4:infod" ++ v1 ++ middle ++ text ++ pieces));
+        try std.testing.expectError(error.InvalidPieceLength, parseSeedingOnly(std.testing.allocator, "d4:infod" ++ v1 ++ middle ++ text ++ pieces));
+        try std.testing.expectError(error.InvalidPieceLength, parse(std.testing.allocator, "d4:infod" ++ tree ++ v2 ++ middle ++ text ++ "eee"));
+        try std.testing.expectError(error.InvalidPieceLength, parse(std.testing.allocator, "d4:infod" ++ tree ++ v1 ++ v2 ++ middle ++ text ++ pieces));
+    }
+    // 65535 blocks, and the largest power of two below that.
+    freeMetainfo(std.testing.allocator, try parse(std.testing.allocator, "d4:infod" ++ v1 ++ middle ++ "1073725440" ++ pieces));
+    freeMetainfo(std.testing.allocator, try parse(std.testing.allocator, "d4:infod" ++ tree ++ v2 ++ middle ++ "536870912eee"));
+}
+
+test "a v2 torrent has at most as many pieces as a u32 counts" {
+    const root = "11:pieces root32:" ++ @as([32]u8, @splat('r'));
+    const end = "e12:meta versioni2e4:name1:a12:piece lengthi16384eee";
+    // Each file alone fits, both together do not.
+    const half = "d0:d6:lengthi35184372088832e" ++ root ++ "ee";
+    try std.testing.expectError(error.PieceCountOverflow, parse(std.testing.allocator, "d4:infod9:file treed1:a" ++ half ++ "1:b" ++ half ++ end));
+    try std.testing.expectError(error.PieceCountOverflow, parse(std.testing.allocator, "d4:infod9:file treed1:ad0:d6:lengthi70368744177664e" ++ root ++ "ee" ++ end));
+    // One piece less.
+    const info = try parse(std.testing.allocator, "d4:infod9:file treed1:ad0:d6:lengthi70368744161280e" ++ root ++ "ee" ++ end);
+    defer freeMetainfo(std.testing.allocator, info);
+    try std.testing.expectEqual(@as(u32, std.math.maxInt(u32)), try info.pieceCount());
 }
 
 test "the parts of a torrent follow from its meta version" {
