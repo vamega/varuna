@@ -123,6 +123,42 @@
         .new = "            const tid",
     },
     .{
+        .name = "shortened-buffer-changes-class",
+        .file = "src/io/buffer_pools.zig",
+        .old = "        switch (buffer.class) {",
+        .new = "        switch (classOf(buffer.buf.len)) {",
+    },
+    .{
+        .name = "send-has-too-many-parts",
+        .file = "src/io/seed_handler.zig",
+        .old = " and j - i < buffer_pools.max_send_blocks",
+        .new = "",
+    },
+    .{
+        .name = "huge-page-cache-size-overflows",
+        .file = "src/storage/huge_page_cache.zig",
+        .old = "if (capacity == 0 or capacity > std.math.maxInt(usize) - (std.heap.page_size_min - 1)) {",
+        .new = "if (capacity == 0) {",
+    },
+    .{
+        .name = "huge-page-cache-forgets-holes",
+        .file = "src/storage/huge_page_cache.zig",
+        .old = "return self.capacity - self.in_use;",
+        .new = "return self.capacity - self.used;",
+    },
+    .{
+        .name = "freed-packet-handle-stays-valid",
+        .file = "src/net/utp_packet_pool.zig",
+        .old = "        if (slot.refs != 0) return;\n        slot.gen +%= 1;\n",
+        .new = "        if (slot.refs != 0) return;\n",
+    },
+    .{
+        .name = "stateless-reset-has-a-slot",
+        .file = "src/net/utp_manager.zig",
+        .old = ".slot = null,",
+        .new = ".slot = 0,",
+    },
+    .{
         .name = "remove-torrent-index-only",
         .file = "src/io/event_loop.zig",
         .old = "            for (self.peers, 0..) |*peer, i| {",
@@ -203,8 +239,8 @@
     .{
         .name = "encrypted-pairs-miss-reuse",
         .file = "src/io/buffer_pools.zig",
-        .old = "return (try self.pairs.acquire(allocator))[0..len];",
-        .new = "return try allocator.alloc(u8, len);",
+        .old = ".pair => try self.pairs.acquire(allocator),",
+        .new = ".pair => try allocator.create([capacity * 2]u8),",
     },
     .{
         .name = "socks5-direct-udp-for-ip-literals",
@@ -1704,7 +1740,7 @@
     .{
         .name = "utp-peer-outlives-connection",
         .file = "src/io/utp_handler.zig",
-        .old = "if (findPeerByUtpSlot(self, result.slot)) |peer_slot| peerClosedUtp(self, peer_slot);",
+        .old = "if (findPeerByUtpSlot(self, slot)) |peer_slot| peerClosedUtp(self, peer_slot);",
         .new = "",
     },
     .{
@@ -2562,8 +2598,8 @@
     .{
         .name = "block-gets-new-memory",
         .file = "src/io/buffer_pools.zig",
-        .old = "return (try self.blocks.acquire(allocator))[0..len];",
-        .new = "return (try allocator.create([capacity]u8))[0..len];",
+        .old = ".block => (try self.blocks.acquire(allocator))[0..len],",
+        .new = ".block => (try allocator.create([capacity]u8))[0..len],",
     },
     .{
         .name = "piece-read-for-each-request",
@@ -2676,8 +2712,8 @@
     .{
         .name = "no-room-for-next-header",
         .file = "src/io/event_loop.zig",
-        .old = "peer.body_is_heap = len > types.small_body_len;",
-        .new = "peer.body_is_heap = len > types.small_body_len + types.next_header_len;",
+        .old = "const room: []u8 = if (len > types.small_body_len) blk: {",
+        .new = "const room: []u8 = if (len > types.small_body_len + types.next_header_len) blk: {",
     },
     .{
         .name = "flush-enters-for-nothing",
@@ -4620,8 +4656,8 @@
     .{
         .name = "control-message-misses-reuse",
         .file = "src/io/buffer_pools.zig",
-        .old = "return (try self.controls.acquire(allocator))[0..len];",
-        .new = "return (try allocator.create([control_capacity]u8))[0..len];",
+        .old = ".control => (try self.controls.acquire(allocator))[0..len],",
+        .new = ".control => (try allocator.create([control_capacity]u8))[0..len],",
     },
     .{
         .name = "utp-queue-overallocates",

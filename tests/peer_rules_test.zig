@@ -681,7 +681,10 @@ test "an encrypted stream stays intact when a message cannot be sent at once" {
     // No room for the bookkeeping of the message. It is lost as a whole.
     var claimed: std.ArrayList(@typeInfo(@TypeOf(s.el.pending_send_pool.claim())).optional.child) = .empty;
     defer claimed.deinit(testing.allocator);
-    while (s.el.pending_send_pool.claim()) |send| try claimed.append(testing.allocator, send);
+    while (s.el.pending_send_pool.claim()) |send| {
+        send.storage = .{ .owned = .{ .buf = &.{} } };
+        try claimed.append(testing.allocator, send);
+    }
     try testing.expectError(error.OutOfMemory, submitMessage(&s.el, slot, 4, &be(1)));
     for (claimed.items) |send| s.el.pending_send_pool.release(send);
 

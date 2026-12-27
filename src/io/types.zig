@@ -121,7 +121,8 @@ pub const Peer = struct {
     small_body_buf: [small_body_len + next_header_len]u8 = undefined,
     /// The message alone. `next_header_len` more bytes follow it in memory.
     body_buf: ?[]u8 = null,
-    body_is_heap: bool = false,
+    /// Null for `small_body_buf`.
+    body_class: ?@import("buffer_pools.zig").MessageBufferPool.Class = null,
     /// Goes past `body_expected` if the next header has started.
     body_offset: usize = 0,
     body_expected: usize = 0,

@@ -2612,6 +2612,7 @@ pub fn EventLoopOf(comptime IO: type) type {
 
         pub fn removePeer(self: *Self, slot: u16) void {
             const peer = &self.peers[slot];
+            std.debug.assert(peer.state != .free);
             if (peer.state == .disconnecting) return;
             // Tells how far a peer came that is in no list when somebody looks.
             log.debug("closing peer connection", .{
@@ -4007,8 +4008,8 @@ pub fn EventLoopOf(comptime IO: type) type {
                 .owned => |owned| {
                     if (owned.small_slot) |small_slot| {
                         self.small_send_pool.release(small_slot);
-                    } else if (owned.pooled) {
-                        self.message_buffers.release(self.allocator, owned.buf);
+                    } else if (owned.message_class) |class| {
+                        self.message_buffers.release(self.allocator, .{ .buf = owned.buf, .class = class });
                     } else {
                         self.allocator.free(owned.buf);
                     }
@@ -4181,11 +4182,11 @@ pub fn EventLoopOf(comptime IO: type) type {
         }
 
         /// Takes a buffer of `message_buffers`, unless it fails.
-        pub fn trackPendingSendPooled(self: *Self, slot: u16, send_id: u32, buf: []u8) !*PendingSend {
+        pub fn trackPendingSendPooled(self: *Self, slot: u16, send_id: u32, buffer: bp.MessageBufferPool.Buffer) !*PendingSend {
             return try self.appendPendingSend(.{
                 .slot = slot,
                 .send_id = send_id,
-                .storage = .{ .owned = .{ .buf = buf, .pooled = true } },
+                .storage = .{ .owned = .{ .buf = buffer.buf, .message_class = buffer.class } },
             });
         }
 
@@ -4290,8 +4291,11 @@ pub fn EventLoopOf(comptime IO: type) type {
 
         /// Room for the message that `peer` starts to send.
         pub fn acquireBody(self: *Self, peer: *Peer, len: u32) !void {
-            peer.body_is_heap = len > types.small_body_len;
-            const room: []u8 = if (peer.body_is_heap) try self.message_buffers.acquire(self.allocator, @as(usize, len) + types.next_header_len) else &peer.small_body_buf;
+            const room: []u8 = if (len > types.small_body_len) blk: {
+                const buffer = try self.message_buffers.acquire(self.allocator, @as(usize, len) + types.next_header_len);
+                peer.body_class = buffer.class;
+                break :blk buffer.buf;
+            } else &peer.small_body_buf;
             // The first slice checks that there is room.
             peer.body_buf = room[0 .. @as(usize, len) + types.next_header_len][0..len];
             peer.body_offset = 0;
@@ -4299,9 +4303,12 @@ pub fn EventLoopOf(comptime IO: type) type {
         }
 
         pub fn releaseBody(self: *Self, peer: *Peer) void {
-            if (peer.body_is_heap) if (peer.body_buf) |buf| self.message_buffers.release(self.allocator, buf.ptr[0 .. buf.len + types.next_header_len]);
+            if (peer.body_class) |class| self.message_buffers.release(self.allocator, .{
+                .buf = peer.body_buf.?.ptr[0 .. peer.body_buf.?.len + types.next_header_len],
+                .class = class,
+            });
             peer.body_buf = null;
-            peer.body_is_heap = false;
+            peer.body_class = null;
         }
 
         fn cleanupPeer(self: *Self, peer: *Peer) void {

@@ -159,7 +159,8 @@ fn submitCopiedPieceBatch(self: anytype, slot: u16, batch: anytype) bool {
         total_len += 4 + 1 + 8 + @as(usize, resp.block_length);
     }
 
-    const send_buf = self.message_buffers.acquire(self.allocator, total_len) catch return false;
+    const buffer = self.message_buffers.acquire(self.allocator, total_len) catch return false;
+    const send_buf = buffer.buf;
 
     var offset: usize = 0;
     for (batch) |resp| {
@@ -175,8 +176,8 @@ fn submitCopiedPieceBatch(self: anytype, slot: u16, batch: anytype) bool {
     }
 
     const send_id = self.nextSendId();
-    const ps = self.trackPendingSendPooled(slot, send_id, send_buf) catch {
-        self.message_buffers.release(self.allocator, send_buf);
+    const ps = self.trackPendingSendPooled(slot, send_id, buffer) catch {
+        self.message_buffers.release(self.allocator, buffer);
         return false;
     };
 
@@ -569,7 +570,7 @@ pub fn flushQueuedResponses(self: anytype) void {
 
         // Find end of this peer's batch
         var j = i + 1;
-        while (j < items.len and items[j].slot == current_slot) j += 1;
+        while (j < items.len and items[j].slot == current_slot and j - i < buffer_pools.max_send_blocks) j += 1;
         const batch = items[i..j];
         const peer = &self.peers[current_slot];
 
@@ -921,4 +922,25 @@ test "displaced cached pieces live until their answers are sent, also if the tor
         flushQueuedResponses(el);
         try std.testing.expectEqual(0, pool.live_bytes);
     }
+}
+
+test "one send has no more parts than the kernel takes" {
+    const SimIO = @import("sim_io.zig").SimIO;
+    var el = try @import("event_loop.zig").EventLoopOf(SimIO).initBareWithIO(std.testing.allocator, try SimIO.init(std.testing.allocator, .{}), 0);
+    defer el.deinit();
+    const torrent_id = try el.addTorrentContext(.{ .shared_fds = &.{}, .info_hash = @splat(1), .peer_id = @splat(2) });
+    el.peers[0] = .{ .state = .active_recv_header, .torrent_id = torrent_id };
+    // Only what is queued behind this is looked at.
+    el.peers[0].send_stalled = true;
+    const piece = try el.createPieceBuffer(1300);
+    defer el.releasePieceBuffer(piece);
+    for (0..1300) |i| try queuePieceBlockResponse(&el, 0, 0, @intCast(i), 1, piece);
+    flushQueuedResponses(&el);
+    var parts: usize = 0;
+    for (el.pending_sends.items) |ps| {
+        try std.testing.expect(ps.storage.vectored.msg.iovlen <= std.posix.IOV_MAX);
+        parts += ps.storage.vectored.msg.iovlen;
+    }
+    try std.testing.expectEqual(2 * 1300, parts);
+    el.removePeer(0);
 }

@@ -379,7 +379,7 @@ pub const UtpManager = struct {
             .ack_nr = hdr.seq_nr,
         };
         return .{
-            .slot = 0,
+            .slot = null,
             .response = utp.AckPacket.fromHeader(rst.encode()).bytes,
             .response_len = Header.size,
             .data = null,
@@ -476,7 +476,8 @@ pub const ConnectResult = struct {
 
 /// Result of processing a received packet.
 pub const PacketResult = struct {
-    slot: u16,
+    /// None if the answer is a RESET for a connection that does not exist.
+    slot: ?u16,
     response: ?[utp.max_ack_size]u8,
     response_len: u8 = 0,
     data: ?[]const u8,
@@ -571,6 +572,8 @@ test "manager resets unknown connection_id" {
     // Should get a RESET response.
     const resp = Header.decode(&result.?.response.?).?;
     try std.testing.expectEqual(utp.PacketType.st_reset, resp.packet_type);
+    // It must not pass for the connection in the first slot.
+    try std.testing.expectEqual(null, result.?.slot);
 }
 
 test "manager does not answer a reset of an unknown connection" {
@@ -604,7 +607,7 @@ test "a connection ends when the other side has forgotten it" {
     const conn = try ours.connect(&random, remote, 1_000_000);
     const syn_ack = theirs.processPacket(&conn.syn_packet, remote, 1_000_000).?;
     _ = ours.processPacket(syn_ack.response.?[0..syn_ack.response_len], remote, 1_000_000).?;
-    _ = theirs.reset(syn_ack.slot, 1_000_000);
+    _ = theirs.reset(syn_ack.slot.?, 1_000_000);
 
     var data: [Header.size + 1]u8 = @splat(0);
     data[0..Header.size].* = ours.createDataPacket(conn.slot, 1, 1_000_000).?;

@@ -380,17 +380,18 @@ pub fn handleDatagram(self: anytype, data: []const u8, remote: net.Address) void
 
     // Process the packet through the UtpManager
     const result = mgr.processPacket(data, remote, now_us) orelse return;
-    const generation = mgr.generations[result.slot];
+    const generation = if (result.slot) |slot| mgr.generations[slot] else 0;
 
     // Send response packet if any
     if (result.response) |resp| {
         utpSendPacket(self, resp[0..result.response_len], result.remote);
     }
+    const slot = result.slot orelse return;
 
     if (result.closed) {
         // Else the next connection in this slot would be taken for this peer.
-        if (findPeerByUtpSlot(self, result.slot)) |peer_slot| peerClosedUtp(self, peer_slot);
-        if (findFetchByUtpSlot(self, result.slot)) |at| at.fetch.utpEnded(at.slot);
+        if (findPeerByUtpSlot(self, slot)) |peer_slot| peerClosedUtp(self, peer_slot);
+        if (findFetchByUtpSlot(self, slot)) |at| at.fetch.utpEnded(at.slot);
         return;
     }
 
@@ -402,23 +403,23 @@ pub fn handleDatagram(self: anytype, data: []const u8, remote: net.Address) void
     // Check if an outbound connection just completed the handshake
     // (SYN-ACK received, socket transitioned to connected).
     if (!result.new_connection) {
-        checkOutboundUtpConnect(self, result.slot, mgr);
+        checkOutboundUtpConnect(self, slot, mgr);
     }
 
-    flushUtpPendingData(self, result.slot) catch |err| {
-        log.debug("uTP pending send drain failed", .{ .slot = result.slot, .reason = err });
+    flushUtpPendingData(self, slot) catch |err| {
+        log.debug("uTP pending send drain failed", .{ .slot = slot, .reason = err });
     };
 
     // Handle delivered data for existing connections.
     if (result.data) |utp_data| {
-        deliverUtpData(self, result.slot, generation, utp_data);
+        deliverUtpData(self, slot, generation, utp_data);
     }
     // Drain any payloads that the reorder buffer flushed in this call
     // (out-of-order packets whose gap was just filled). The connection owns
     // them, so they are gone when it ends.
     for (0..result.reorder_delivered) |i| {
         if (result.reorder_data[i]) |buf| {
-            deliverUtpData(self, result.slot, generation, buf);
+            deliverUtpData(self, slot, generation, buf);
         }
     }
 }

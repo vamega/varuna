@@ -185,21 +185,40 @@ pub const MessageBufferPool = struct {
     pairs: BatchPool([capacity * 2]u8, 4) = .{},
     triples: BatchPool([capacity * 3]u8, 4) = .{},
 
-    /// Return the original slice to release. Its length identifies the pool.
-    pub fn acquire(self: *MessageBufferPool, allocator: std.mem.Allocator, len: usize) ![]u8 {
-        if (len <= control_capacity) return (try self.controls.acquire(allocator))[0..len];
-        if (len <= capacity) return (try self.blocks.acquire(allocator))[0..len];
-        if (len == capacity * 2) return (try self.pairs.acquire(allocator))[0..len];
-        if (len == capacity * 3) return (try self.triples.acquire(allocator))[0..len];
-        return allocator.alloc(u8, len);
+    /// Where a buffer goes back to. `exact` has memory of its own.
+    pub const Class = enum { control, block, pair, triple, exact };
+
+    /// `buf` may lose bytes at its end, unless its class is `exact`.
+    pub const Buffer = struct { buf: []u8, class: Class };
+
+    pub fn acquire(self: *MessageBufferPool, allocator: std.mem.Allocator, len: usize) !Buffer {
+        const class = classOf(len);
+        return .{ .class = class, .buf = switch (class) {
+            .control => (try self.controls.acquire(allocator))[0..len],
+            .block => (try self.blocks.acquire(allocator))[0..len],
+            .pair => try self.pairs.acquire(allocator),
+            .triple => try self.triples.acquire(allocator),
+            .exact => try allocator.alloc(u8, len),
+        } };
     }
 
-    pub fn release(self: *MessageBufferPool, allocator: std.mem.Allocator, buf: []u8) void {
-        if (buf.len <= control_capacity) return self.controls.release(allocator, buf.ptr[0..control_capacity]);
-        if (buf.len <= capacity) return self.blocks.release(allocator, buf.ptr[0..capacity]);
-        if (buf.len == capacity * 2) return self.pairs.release(allocator, buf.ptr[0 .. capacity * 2]);
-        if (buf.len == capacity * 3) return self.triples.release(allocator, buf.ptr[0 .. capacity * 3]);
-        allocator.free(buf);
+    pub fn release(self: *MessageBufferPool, allocator: std.mem.Allocator, buffer: Buffer) void {
+        const ptr = buffer.buf.ptr;
+        switch (buffer.class) {
+            .control => self.controls.release(allocator, ptr[0..control_capacity]),
+            .block => self.blocks.release(allocator, ptr[0..capacity]),
+            .pair => self.pairs.release(allocator, ptr[0 .. capacity * 2]),
+            .triple => self.triples.release(allocator, ptr[0 .. capacity * 3]),
+            .exact => allocator.free(buffer.buf),
+        }
+    }
+
+    fn classOf(len: usize) Class {
+        if (len <= control_capacity) return .control;
+        if (len <= capacity) return .block;
+        if (len == capacity * 2) return .pair;
+        if (len == capacity * 3) return .triple;
+        return .exact;
     }
 
     pub fn deinit(self: *MessageBufferPool, allocator: std.mem.Allocator) void {
@@ -220,14 +239,14 @@ test "encrypted batches reuse exact sizes only after release" {
         const first = try pool.acquire(a, len);
         defer pool.release(a, first);
         const second = try pool.acquire(a, len);
-        try std.testing.expect(first.ptr != second.ptr);
+        try std.testing.expect(first.buf.ptr != second.buf.ptr);
         pool.release(a, second);
         const before = counter.allocated_bytes;
         const reused = try pool.acquire(a, len);
         defer pool.release(a, reused);
         try std.testing.expectEqual(before, counter.allocated_bytes);
-        try std.testing.expectEqual(len, reused.len);
-        try std.testing.expectEqual(second.ptr, reused.ptr);
+        try std.testing.expectEqual(len, reused.buf.len);
+        try std.testing.expectEqual(second.buf.ptr, reused.buf.ptr);
     }
 }
 
@@ -249,16 +268,32 @@ test "message buffers reuse within each class and allocate oversized messages ex
     defer pool.release(a, second);
     const piece = try pool.acquire(a, large);
     defer pool.release(a, piece);
-    try std.testing.expectEqual(first.ptr, second.ptr);
-    try std.testing.expectEqual(block.ptr, piece.ptr);
-    try std.testing.expectEqual(large, piece.len);
+    try std.testing.expectEqual(first.buf.ptr, second.buf.ptr);
+    try std.testing.expectEqual(block.buf.ptr, piece.buf.ptr);
+    try std.testing.expectEqual(large, piece.buf.len);
     const long = try pool.acquire(a, large + 1);
     pool.release(a, long);
     try std.testing.expectEqual(large + 1, counter.freed_bytes);
 }
 
+test "a shortened message buffer goes back to its own class" {
+    const a = std.testing.allocator;
+    var pool: MessageBufferPool = .{};
+    defer pool.deinit(a);
+    for ([_]usize{ MessageBufferPool.capacity, MessageBufferPool.capacity * 2 }) |len| {
+        var buffer = try pool.acquire(a, len);
+        const ptr = buffer.buf.ptr;
+        buffer.buf = buffer.buf[0..100];
+        pool.release(a, buffer);
+        const reused = try pool.acquire(a, len);
+        defer pool.release(a, reused);
+        try std.testing.expectEqual(ptr, reused.buf.ptr);
+    }
+    try std.testing.expectEqual(0, pool.controls.count);
+}
+
 pub const VectoredSendState = struct {
-    backing: []align(@alignOf(posix.iovec_const)) u8,
+    backing: []align(vectored_send_backing_align) u8,
     backing_capacity: usize = 0,
     pool_class: u8 = std.math.maxInt(u8),
     next_free: ?*VectoredSendState = null,
@@ -291,9 +326,15 @@ pub const VectoredSendState = struct {
 };
 
 pub const vectored_send_backing_align = @max(
-    @alignOf(VectoredSendState),
-    @max(@alignOf([13]u8), @max(@alignOf(posix.iovec_const), @alignOf(*PieceBuffer))),
+    @alignOf(usize),
+    @max(@alignOf(posix.msghdr_const), @max(@alignOf(posix.iovec_const), @alignOf(*PieceBuffer))),
 );
+comptime {
+    std.debug.assert(vectored_send_backing_align >= @alignOf(VectoredSendState));
+}
+
+/// The kernel refuses more parts in one send, and each block has two.
+pub const max_send_blocks = std.posix.IOV_MAX / 2;
 
 pub const VectoredSendLayout = struct {
     total_bytes: usize,
@@ -383,6 +424,7 @@ pub const VectoredSendPool = struct {
 };
 
 pub fn vectoredSendLayout(block_capacity: usize) VectoredSendLayout {
+    std.debug.assert(block_capacity <= max_send_blocks);
     const state_bytes = @sizeOf(VectoredSendState);
     const headers_bytes = @sizeOf([13]u8) * block_capacity;
     const iovecs_bytes = @sizeOf(posix.iovec_const) * block_capacity * 2;
@@ -425,8 +467,8 @@ pub const PendingSend = struct {
         owned: struct {
             buf: []u8,
             small_slot: ?u16 = null,
-            /// From `message_buffers`.
-            pooled: bool = false,
+            /// Of a buffer from `message_buffers`.
+            message_class: ?MessageBufferPool.Class = null,
         },
         vectored: *VectoredSendState,
     } = .{ .free = 0 },
@@ -499,8 +541,11 @@ pub const PendingSendPool = struct {
     pub fn release(self: *PendingSendPool, ps: *PendingSend) void {
         const base = @intFromPtr(self.storage.ptr);
         const offset = @intFromPtr(ps) - base;
+        std.debug.assert(offset % @sizeOf(PendingSend) == 0);
         const idx: u32 = @intCast(offset / @sizeOf(PendingSend));
         std.debug.assert(idx < self.storage.len);
+        std.debug.assert(ps.storage != .free);
+        std.debug.assert(!ps.in_flight);
         const next: u32 = if (self.free_head) |h| h else free_tail;
         ps.* = .{ .storage = .{ .free = next } };
         self.free_head = idx;
@@ -509,20 +554,26 @@ pub const PendingSendPool = struct {
     }
 };
 
+fn claimForTest(pool: *PendingSendPool) !*PendingSend {
+    const ps = pool.claim() orelse return error.PoolExhausted;
+    ps.* = .{ .storage = .{ .owned = .{ .buf = &.{} } } };
+    return ps;
+}
+
 test "PendingSendPool claims and releases slots in LIFO order" {
     var pool = try PendingSendPool.init(std.testing.allocator, 4);
     defer pool.deinit(std.testing.allocator);
 
     try std.testing.expectEqual(@as(u32, 0), pool.in_use);
-    const a = pool.claim() orelse return error.PoolExhausted;
-    const b = pool.claim() orelse return error.PoolExhausted;
-    const c = pool.claim() orelse return error.PoolExhausted;
+    const a = try claimForTest(&pool);
+    const b = try claimForTest(&pool);
+    const c = try claimForTest(&pool);
     try std.testing.expectEqual(@as(u32, 3), pool.in_use);
 
     // LIFO: release c then claim should return c again.
     pool.release(c);
     try std.testing.expectEqual(@as(u32, 2), pool.in_use);
-    const c2 = pool.claim() orelse return error.PoolExhausted;
+    const c2 = try claimForTest(&pool);
     try std.testing.expectEqual(c, c2);
 
     pool.release(a);
@@ -535,8 +586,8 @@ test "PendingSendPool returns null when exhausted" {
     var pool = try PendingSendPool.init(std.testing.allocator, 2);
     defer pool.deinit(std.testing.allocator);
 
-    const a = pool.claim() orelse return error.PoolExhausted;
-    const b = pool.claim() orelse return error.PoolExhausted;
+    const a = try claimForTest(&pool);
+    const b = try claimForTest(&pool);
     try std.testing.expectEqual(@as(?*PendingSend, null), pool.claim());
     pool.release(a);
     pool.release(b);
@@ -545,6 +596,7 @@ test "PendingSendPool returns null when exhausted" {
 pub const SmallSendPool = struct {
     storage: []u8,
     free: []u64,
+    slot_count: usize,
     /// A release may reopen a word before the current one.
     first: usize = 0,
 
@@ -557,7 +609,7 @@ pub const SmallSendPool = struct {
         @memset(free, std.math.maxInt(u64));
         const tail: u6 = @truncate(slot_count);
         if (tail != 0) free[free.len - 1] = (@as(u64, 1) << tail) - 1;
-        return .{ .storage = total, .free = free };
+        return .{ .storage = total, .free = free, .slot_count = slot_count };
     }
 
     pub fn deinit(self: *SmallSendPool, allocator: std.mem.Allocator) void {
@@ -582,6 +634,7 @@ pub const SmallSendPool = struct {
     }
 
     pub fn release(self: *SmallSendPool, slot: u16) void {
+        std.debug.assert(slot < self.slot_count);
         const index = slot / 64;
         const bit = @as(u64, 1) << @as(u6, @truncate(slot));
         std.debug.assert(self.free[index] & bit == 0);

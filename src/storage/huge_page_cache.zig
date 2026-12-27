@@ -21,6 +21,7 @@ pub const HugePageCache = struct {
     capacity: usize,
     used: usize = 0,
     outstanding: usize = 0,
+    in_use: usize = 0,
     huge_page_hint_enabled: bool,
     free_ranges: std.ArrayListUnmanaged(Range) = .empty,
 
@@ -31,7 +32,8 @@ pub const HugePageCache = struct {
     ///
     /// If capacity is 0, no allocation is performed and the cache is a no-op.
     pub fn init(allocator: std.mem.Allocator, capacity: usize) HugePageCache {
-        if (capacity == 0) {
+        // Also if no whole pages can hold it.
+        if (capacity == 0 or capacity > std.math.maxInt(usize) - (std.heap.page_size_min - 1)) {
             return .{
                 .allocator = allocator,
                 .buffer = &.{},
@@ -69,6 +71,7 @@ pub const HugePageCache = struct {
     }
 
     pub fn deinit(self: *HugePageCache) void {
+        std.debug.assert(self.outstanding == 0);
         self.free_ranges.deinit(self.allocator);
         if (self.buffer.len > 0) {
             posix.munmap(self.buffer);
@@ -87,11 +90,13 @@ pub const HugePageCache = struct {
         self.free_ranges.ensureUnusedCapacity(self.allocator, self.outstanding + 1) catch return null;
         if (self.allocFromFreeRange(size)) |offset| {
             self.outstanding += 1;
+            self.in_use += size;
             return self.buffer[offset..][0..size];
         }
 
         if (size > self.capacity - self.used) return null;
         self.outstanding += 1;
+        self.in_use += size;
         const start = self.used;
         self.used += size;
         return self.buffer[start..][0..size];
@@ -99,19 +104,23 @@ pub const HugePageCache = struct {
 
     /// Return a previously allocated slice to the cache.
     pub fn free(self: *HugePageCache, buf: []u8) void {
-        if (buf.len == 0 or self.capacity == 0) return;
+        if (buf.len == 0) return;
 
         const base = @intFromPtr(self.buffer.ptr);
         const start = @intFromPtr(buf.ptr);
         const end = start + buf.len;
         std.debug.assert(start >= base);
-        std.debug.assert(end <= base + self.capacity);
+        std.debug.assert(end <= base + self.used);
+        std.debug.assert(self.outstanding > 0);
 
         self.outstanding -= 1;
+        self.in_use -= buf.len;
         const offset = start - base;
         const range_end = offset + buf.len;
+        const holes = self.free_ranges.items;
 
         if (range_end == self.used) {
+            std.debug.assert(holes.len == 0 or holes[holes.len - 1].offset + holes[holes.len - 1].len <= offset);
             self.used = offset;
             self.collapseTail();
             return;
@@ -121,6 +130,8 @@ pub const HugePageCache = struct {
         while (insert_index < self.free_ranges.items.len and self.free_ranges.items[insert_index].offset < offset) {
             insert_index += 1;
         }
+        std.debug.assert(insert_index == 0 or holes[insert_index - 1].offset + holes[insert_index - 1].len <= offset);
+        std.debug.assert(insert_index == holes.len or range_end <= holes[insert_index].offset);
 
         const merge_prev = insert_index > 0 and self.free_ranges.items[insert_index - 1].offset + self.free_ranges.items[insert_index - 1].len == offset;
         const merge_next = insert_index < self.free_ranges.items.len and range_end == self.free_ranges.items[insert_index].offset;
@@ -145,15 +156,16 @@ pub const HugePageCache = struct {
 
     /// Reset the cache, allowing all space to be reused.
     /// Does not actually free memory -- just resets the bump pointer.
+    /// Every slice must be back.
     pub fn reset(self: *HugePageCache) void {
+        std.debug.assert(self.outstanding == 0);
         self.used = 0;
-        self.outstanding = 0;
         self.free_ranges.clearRetainingCapacity();
     }
 
-    /// Return the amount of free space remaining.
+    /// Return the amount of free space, with the holes between slices.
     pub fn available(self: *const HugePageCache) usize {
-        return self.capacity - self.used;
+        return self.capacity - self.in_use;
     }
 
     /// Check if the cache was successfully allocated.
@@ -233,6 +245,13 @@ test "huge page cache init with zero capacity is no-op" {
     cache.deinit();
 }
 
+test "huge page cache of more bytes than there are addresses is empty" {
+    var cache = HugePageCache.init(std.testing.allocator, std.math.maxInt(usize));
+    defer cache.deinit();
+    try std.testing.expect(!cache.isAllocated());
+    try std.testing.expect(cache.alloc(1) == null);
+}
+
 test "huge page cache fallback to regular mmap" {
     var cache = HugePageCache.init(std.testing.allocator, 64 * 1024);
     if (!cache.isAllocated()) return; // mmap failed (shouldn't happen)
@@ -256,6 +275,10 @@ test "huge page cache alloc and reset" {
     // Verify disjoint
     try std.testing.expect(buf1.?.ptr != buf2.?.ptr);
 
+    cache.free(buf1.?);
+    // The hole counts too, although the next slice may not fit in it.
+    try std.testing.expectEqual(cache.capacity - 1024, cache.available());
+    cache.free(buf2.?);
     cache.reset();
     try std.testing.expectEqual(cache.capacity, cache.available());
 }
@@ -265,7 +288,8 @@ test "huge page cache exhaustion returns null" {
     if (!cache.isAllocated()) return;
     defer cache.deinit();
 
-    _ = cache.alloc(cache.capacity);
+    const whole = cache.alloc(cache.capacity).?;
+    defer cache.free(whole);
     const buf = cache.alloc(1);
     try std.testing.expect(buf == null);
 }
@@ -279,6 +303,7 @@ test "huge page cache with huge page hint flag" {
 
     const buf = cache.alloc(16384);
     try std.testing.expect(buf != null);
+    cache.free(buf.?);
 }
 
 test "huge page cache reuses freed ranges" {

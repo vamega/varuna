@@ -22,6 +22,8 @@ pub const PoolStats = struct {
 
 pub const UtpPacketHandle = struct {
     slot_index: usize,
+    /// Of the slot. A handle that was freed does not fit it any more.
+    gen: u32,
     capacity: usize,
     len: usize,
     buf: []u8,
@@ -55,6 +57,7 @@ pub const UtpPacketPool = struct {
         next_free: usize,
         class: u8,
         refs: u8 = 0,
+        gen: u32 = 0,
     };
 
     pub fn init(allocator: std.mem.Allocator, config: PoolConfig) !UtpPacketPool {
@@ -72,6 +75,7 @@ pub const UtpPacketPool = struct {
     }
 
     pub fn deinit(self: *UtpPacketPool) void {
+        std.debug.assert(self.used_bytes == 0);
         for (self.slabs.items) |slab| self.allocator.free(slab);
         self.slabs.deinit(self.allocator);
         self.slots.deinit(self.allocator);
@@ -100,10 +104,12 @@ pub const UtpPacketPool = struct {
         self.free_heads[class] = if (slot.next_free == none) null else slot.next_free;
         const capacity = self.classCapacity(class);
         slot.refs = 1;
+        slot.gen +%= 1;
         self.used_bytes += capacity;
         if (class == mtu_class) self.mtu_used += capacity;
         return .{
             .slot_index = slot_index,
+            .gen = slot.gen,
             .capacity = capacity,
             .len = len,
             .buf = slot.ptr[0..capacity],
@@ -112,26 +118,33 @@ pub const UtpPacketPool = struct {
 
     /// The event loop owns both the send and the retransmission window.
     pub fn retainSend(self: *UtpPacketPool, handle: UtpPacketHandle) void {
-        const slot = &self.slots.items[handle.slot_index];
+        const slot = self.slotOf(handle);
         std.debug.assert(slot.refs == 1);
         slot.refs += 1;
     }
 
     pub fn isShared(self: *const UtpPacketPool, handle: UtpPacketHandle) bool {
-        return self.slots.items[handle.slot_index].refs > 1;
+        return self.slotOf(handle).refs > 1;
     }
 
     pub fn free(self: *UtpPacketPool, handle: UtpPacketHandle) void {
-        if (handle.slot_index >= self.slots.items.len) return;
-        var slot = &self.slots.items[handle.slot_index];
-        if (slot.refs == 0) return;
+        const slot = self.slotOf(handle);
         slot.refs -= 1;
         if (slot.refs != 0) return;
+        slot.gen +%= 1;
         slot.next_free = self.free_heads[slot.class] orelse none;
         self.free_heads[slot.class] = handle.slot_index;
         const capacity = self.classCapacity(slot.class);
         self.used_bytes -= capacity;
         if (slot.class == mtu_class) self.mtu_used -= capacity;
+    }
+
+    fn slotOf(self: *const UtpPacketPool, handle: UtpPacketHandle) *Slot {
+        std.debug.assert(handle.slot_index < self.slots.items.len);
+        const slot = &self.slots.items[handle.slot_index];
+        std.debug.assert(slot.gen == handle.gen);
+        std.debug.assert(slot.refs > 0);
+        return slot;
     }
 
     pub fn stats(self: *const UtpPacketPool) PoolStats {
@@ -157,7 +170,7 @@ pub const UtpPacketPool = struct {
         const required = self.classCapacity(class);
         const remaining = self.config.max_bytes - self.capacity_bytes;
         if (remaining < required) return error.PacketPoolExhausted;
-        const budget = @min(remaining, @max(required, self.config.growth_chunk_bytes));
+        const budget = @min(remaining, @max(required, self.config.growth_chunk_bytes), std.math.maxInt(usize));
         if (self.capacity_bytes == 0) {
             // Lazy pools still need room for both data and control packets.
             try self.growMixed(budget, class);
@@ -379,4 +392,16 @@ test "one preallocated packet slab covers all bins" {
     }
     try std.testing.expectEqual(0, pool.stats().used_bytes);
     try std.testing.expectEqual(0, pool.stats().small_used_bytes);
+}
+
+test "a packet handle does not fit its slot after it was freed" {
+    var pool = try UtpPacketPool.init(std.testing.allocator, .{ .initial_bytes = 64, .max_bytes = 64 });
+    defer pool.deinit();
+    const old = try pool.alloc(64);
+    pool.free(old);
+    try std.testing.expect(pool.slots.items[old.slot_index].gen != old.gen);
+    const new = try pool.alloc(64);
+    defer pool.free(new);
+    try std.testing.expectEqual(old.slot_index, new.slot_index);
+    try std.testing.expect(new.gen != old.gen);
 }
