@@ -266,7 +266,8 @@ fn getOrCreateDownloadingPiece(self: anytype, torrent_id: u32, piece_index: u32,
     if (self.download_budget.downstream() >= self.download_budget.limit) return error.DownloadBackpressure;
     // Leave space for seed reads and rechecks even with many partial pieces.
     if (self.verificationRoom() <= 64) return error.DownloadBackpressure;
-    const dp = try dp_mod.createPiece(self.allocator, &self.download_pool, piece_index, torrent_id, piece_size, @intCast(block_count));
+    const blocks = std.math.cast(u16, block_count) orelse return error.InvalidPieceLength;
+    const dp = try dp_mod.createPiece(self.allocator, &self.download_pool, piece_index, torrent_id, piece_size, blocks);
     errdefer dp_mod.destroyDownloadingPieceFull(self.allocator, dp);
     dp.started_at = self.clock.now();
     if (self.smart_ban) |sb| dp.one_peer_only = sb.hasFailed(torrent_id, piece_index, block_count);
@@ -2852,6 +2853,13 @@ test "a hybrid piece needs both hashes, and nobody is blamed if they contradict 
         try std.testing.expect(!fx.pt.in_progress.has(0));
         try std.testing.expect(!fx.pt.isPieceComplete(0));
     };
+}
+
+test "a piece with more blocks than a block index can tell is refused" {
+    var el = try EventLoop.initBare(std.testing.allocator, 0);
+    defer el.deinit();
+    try std.testing.expectError(error.InvalidPieceLength, getOrCreateDownloadingPiece(&el, 0, 0, 16, 1 << 16));
+    try std.testing.expectEqual(0, el.downloading_pieces.count());
 }
 
 test "piece holders overflow safely and ignore a reused slot" {

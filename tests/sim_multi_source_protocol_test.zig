@@ -105,7 +105,7 @@ test "multi-source: markBlockReceived records sender, not requester" {
     // a block that peer A had reserved. The attribution updates to the
     // peer that actually sent the bytes — that's the one we'd hold
     // accountable for the data quality.
-    const block_data = [_]u8{ 0x42, 0x43 };
+    const block_data: [16 * 1024]u8 = @splat(0x42);
     try testing.expect(dp.markBlockReceived(0, slot_b, test_address, 0, &block_data));
     try testing.expectEqual(slot_b, dp.block_infos[0].peer_slot);
     try testing.expectEqual(BlockState.received, dp.block_infos[0].state);
@@ -121,7 +121,7 @@ test "multi-source: releaseBlocksForPeer returns only that peer's requested bloc
     try testing.expect(dp.markBlockRequested(2, slot_a));
     // Peer B receives block 1 — that block is now `.received`, not
     // `.requested`. release for B should NOT touch it.
-    const block_data = [_]u8{0xff};
+    const block_data: [16 * 1024]u8 = @splat(0xff);
     try testing.expect(dp.markBlockReceived(1, slot_b, test_address, 16 * 1024, &block_data));
 
     // Peer A disconnects — release blocks 0 and 2.
@@ -146,7 +146,7 @@ test "multi-source: markBlockReceived rejects duplicate delivery" {
     const dp = try makeDP(allocator);
     defer dp_mod.destroyDownloadingPieceFull(allocator, dp);
 
-    const block_data = [_]u8{0xaa};
+    const block_data: [16 * 1024]u8 = @splat(0xaa);
     try testing.expect(dp.markBlockRequested(0, slot_a));
     try testing.expect(dp.markBlockReceived(0, slot_a, test_address, 0, &block_data));
     // Endgame mode: peer B also delivers block 0. Should be rejected as
@@ -173,7 +173,7 @@ test "multi-source: full-piece happy path attributes every block" {
     }
 
     // All received in order.
-    const block_data = [_]u8{0x99};
+    const block_data: [16 * 1024]u8 = @splat(0x99);
     for (assignments) |a| {
         const offset: u32 = @as(u32, a.block) * 16 * 1024;
         try testing.expect(dp.markBlockReceived(a.block, a.slot, test_address, offset, &block_data));
@@ -208,7 +208,7 @@ test "multi-source: piece-completion lifecycle preserves attribution" {
     const dp = try makeDP(allocator);
     defer dp_mod.destroyDownloadingPieceFull(allocator, dp);
 
-    const block_data = [_]u8{0x11};
+    const block_data: [16 * 1024]u8 = @splat(0x11);
     // A: blocks 0, 1
     _ = dp.markBlockRequested(0, slot_a);
     _ = dp.markBlockRequested(1, slot_a);

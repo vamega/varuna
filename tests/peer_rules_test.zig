@@ -1390,6 +1390,33 @@ test "the peer that ends a shared piece is not blamed for the block of another o
     try testing.expectEqual(0, s.el.peers[honest.slot].hashfails);
 }
 
+test "a block never covers the blocks of other peers" {
+    // One of them put bad bytes where three blocks of an honest peer were. The
+    // piece was wrong then, and the next time the honest peer got the blame.
+    const s = try Swarm.create(.{ .pieces = 1, .piece_size = 4 * block_size });
+    defer s.destroy();
+    const honest = try seeder(s);
+    const bad = try seeder(s);
+    for (1..4) |block| try s.deliver(honest, 0, @intCast(block), .good);
+    const garbage: [4 * block_size]u8 = @splat(0xee);
+    for ([_]struct { u32, u32 }{
+        .{ 0, 4 * block_size },
+        .{ 0, 2 * block_size },
+        .{ 1, block_size },
+        .{ 0, block_size - 1 },
+        .{ 0, 100 },
+        .{ 0, 0 },
+    }) |case| {
+        const offset, const len = case;
+        try s.say(bad, .piece, &.{ &be(0), &be(offset), garbage[0..len] });
+    }
+    try s.deliver(honest, 0, 0, .good);
+    for (0..4) |block| try s.deliver(bad, 0, @intCast(block), .good);
+    try testing.expect(s.tracker.isPieceComplete(0));
+    try testing.expect(!s.isBanned(honest));
+    try testing.expectEqual(0, s.el.peers[honest.slot].hashfails);
+}
+
 test "a banned peer loses its other connections too" {
     const s = try Swarm.create(.{ .pieces = 1 });
     defer s.destroy();

@@ -1,6 +1,8 @@
 const std = @import("std");
 
 const net = @import("net_compat");
+const block_size = @import("../torrent/blocks.zig").default_block_size;
+
 /// Per-block state in a DownloadingPiece.
 pub const BlockState = enum(u2) {
     /// No peer has claimed or received this block.
@@ -118,7 +120,8 @@ pub const DownloadingPiece = struct {
 
     /// Mark a block as received.  Writes the block data into the shared
     /// buffer.  Returns true if this block was not yet received (first
-    /// delivery wins), false for duplicates.
+    /// delivery wins), false for duplicates and for anything but the exact
+    /// bytes of the block.
     ///
     /// Capture the endpoint now, before the slot can be reused.
     pub fn markBlockReceived(
@@ -132,10 +135,9 @@ pub const DownloadingPiece = struct {
         if (block_index >= self.blocks_total) return false;
         const bi = &self.block_infos[block_index];
         if (bi.state == .received) return false; // duplicate
-        const start: usize = @intCast(block_offset);
-        const end = start + block_data.len;
-        if (end > self.buf.len) return false;
-        @memcpy(self.buf[start..end], block_data);
+        if (block_offset / block_size != block_index) return false;
+        if (!isWholeBlock(self.buf.len, block_offset, block_data.len)) return false;
+        @memcpy(self.buf[block_offset..][0..block_data.len], block_data);
         if (bi.state == .none) {
             // Was unrequested (e.g. unsolicited block) -- count it as requested too
             self.blocks_requested += 1;
@@ -167,6 +169,7 @@ pub const DownloadingPiece = struct {
 
     /// Release one block. Returns false if it is not requested from this peer.
     pub fn releaseBlock(self: *DownloadingPiece, block_index: u32, peer_slot: u16) bool {
+        if (block_index >= self.blocks_total) return false;
         const bi = &self.block_infos[block_index];
         if (bi.state != .requested) return false;
         if (bi.second_slot) |second| {
@@ -241,6 +244,14 @@ pub const DownloadingPiece = struct {
         return .{ bi.peer_slot, bi.second_slot };
     }
 };
+
+/// Whether a peer sent all bytes of one block and no others. More would cover the
+/// blocks of other peers, who then get the blame. With fewer, the piece would
+/// keep bytes that nobody sent.
+pub fn isWholeBlock(piece_len: usize, block_offset: u32, data_len: usize) bool {
+    if (block_offset % block_size != 0 or block_offset >= piece_len) return false;
+    return data_len == @min(block_size, piece_len - block_offset);
+}
 
 /// Composite key for the downloading_pieces registry.
 pub const DownloadingPieceKey = struct {
@@ -478,6 +489,7 @@ const test_address = net.Address.initIp4(.{ 0, 0, 0, 0 }, 0);
 // ── Unit tests ──────────────────────────────────────────
 
 const testing = std.testing;
+const test_block: [block_size]u8 = @splat(0xab);
 
 test "nextUnrequestedBlock returns first unrequested" {
     const allocator = testing.allocator;
@@ -499,41 +511,40 @@ test "nextUnrequestedBlock returns first unrequested" {
 
 test "markBlockReceived writes data and increments counter" {
     const allocator = testing.allocator;
-    const dp = try createDownloadingPiece(allocator, 0, 0, 4, 2);
+    const dp = try createDownloadingPiece(allocator, 0, 0, 2 * block_size, 2);
     defer destroyDownloadingPieceFull(allocator, dp);
 
     _ = dp.markBlockRequested(0, 5);
-    const ok = dp.markBlockReceived(0, 5, test_address, 0, &.{ 0xAA, 0xBB });
+    const ok = dp.markBlockReceived(0, 5, test_address, 0, &test_block);
     try testing.expect(ok);
     try testing.expectEqual(@as(u16, 1), dp.blocks_received);
-    try testing.expectEqual(@as(u8, 0xAA), dp.buf[0]);
-    try testing.expectEqual(@as(u8, 0xBB), dp.buf[1]);
+    try testing.expectEqualSlices(u8, &test_block, dp.buf[0..block_size]);
     try testing.expectEqual(BlockState.received, dp.block_infos[0].state);
 }
 
 test "markBlockReceived rejects duplicate" {
     const allocator = testing.allocator;
-    const dp = try createDownloadingPiece(allocator, 0, 0, 4, 2);
+    const dp = try createDownloadingPiece(allocator, 0, 0, 2 * block_size, 2);
     defer destroyDownloadingPieceFull(allocator, dp);
 
     _ = dp.markBlockRequested(0, 5);
-    _ = dp.markBlockReceived(0, 5, test_address, 0, &.{ 0xAA, 0xBB });
-    const dup = dp.markBlockReceived(0, 7, test_address, 0, &.{ 0xCC, 0xDD });
+    _ = dp.markBlockReceived(0, 5, test_address, 0, &test_block);
+    const dup = dp.markBlockReceived(0, 7, test_address, 0, &@as([block_size]u8, @splat(0xCC)));
     try testing.expect(!dup);
     try testing.expectEqual(@as(u16, 1), dp.blocks_received);
     // Original data preserved
-    try testing.expectEqual(@as(u8, 0xAA), dp.buf[0]);
+    try testing.expectEqualSlices(u8, &test_block, dp.buf[0..block_size]);
 }
 
 test "isComplete returns true when all blocks received" {
     const allocator = testing.allocator;
-    const dp = try createDownloadingPiece(allocator, 0, 0, 4, 2);
+    const dp = try createDownloadingPiece(allocator, 0, 0, 2 * block_size, 2);
     defer destroyDownloadingPieceFull(allocator, dp);
 
     try testing.expect(!dp.isComplete());
-    _ = dp.markBlockReceived(0, 1, test_address, 0, &.{ 0x01, 0x02 });
+    _ = dp.markBlockReceived(0, 1, test_address, 0, &test_block);
     try testing.expect(!dp.isComplete());
-    _ = dp.markBlockReceived(1, 2, test_address, 2, &.{ 0x03, 0x04 });
+    _ = dp.markBlockReceived(1, 2, test_address, block_size, &test_block);
     try testing.expect(dp.isComplete());
 }
 
@@ -545,7 +556,7 @@ test "releaseBlocksForPeer frees requested blocks" {
     _ = dp.markBlockRequested(0, 10);
     _ = dp.markBlockRequested(1, 10);
     _ = dp.markBlockRequested(2, 20);
-    _ = dp.markBlockReceived(0, 10, test_address, 0, &.{0xFF});
+    _ = dp.markBlockReceived(0, 10, test_address, 0, &test_block);
 
     _ = dp.releaseBlocksForPeer(10);
 
@@ -600,20 +611,65 @@ test "unrequestedCount tracks available blocks" {
     try testing.expectEqual(@as(u16, 4), dp.unrequestedCount());
     _ = dp.markBlockRequested(0, 1);
     try testing.expectEqual(@as(u16, 3), dp.unrequestedCount());
-    _ = dp.markBlockReceived(1, 2, test_address, 16384, &.{0});
+    _ = dp.markBlockReceived(1, 2, test_address, block_size, &test_block);
     try testing.expectEqual(@as(u16, 2), dp.unrequestedCount());
 }
 
 test "markBlockReceived on unsolicited block counts as requested" {
     const allocator = testing.allocator;
-    const dp = try createDownloadingPiece(allocator, 0, 0, 4, 2);
+    const dp = try createDownloadingPiece(allocator, 0, 0, 2 * block_size, 2);
     defer destroyDownloadingPieceFull(allocator, dp);
 
     // Receive block 0 without prior request
-    const ok = dp.markBlockReceived(0, 5, test_address, 0, &.{ 0xAA, 0xBB });
+    const ok = dp.markBlockReceived(0, 5, test_address, 0, &test_block);
     try testing.expect(ok);
     try testing.expectEqual(@as(u16, 1), dp.blocks_requested);
     try testing.expectEqual(@as(u16, 1), dp.blocks_received);
+}
+
+test "only the exact bytes of a block are taken" {
+    // The last block is short.
+    const dp = try createDownloadingPiece(testing.allocator, 0, 0, 2 * block_size + 100, 3);
+    defer destroyDownloadingPieceFull(testing.allocator, dp);
+    @memset(dp.buf, 0);
+    try testing.expect(dp.markBlockReceived(1, 1, test_address, block_size, &test_block));
+
+    const garbage: [3 * block_size]u8 = @splat(0xee);
+    for ([_]struct { u16, u32, usize }{
+        .{ 0, 0, 2 * block_size },
+        .{ 0, 0, block_size + 1 },
+        .{ 0, 0, block_size - 1 },
+        .{ 0, 0, 100 },
+        .{ 0, 0, 0 },
+        .{ 0, 1, block_size },
+        .{ 0, block_size, block_size },
+        .{ 0, std.math.maxInt(u32), block_size },
+        .{ 2, 2 * block_size, 99 },
+        .{ 2, 2 * block_size, 101 },
+        .{ 2, 2 * block_size + 1, 99 },
+        .{ 2, 2 * block_size, 0 },
+        .{ 3, 3 * block_size, 0 },
+    }) |case| {
+        const index, const offset, const len = case;
+        try testing.expect(!dp.markBlockReceived(index, 2, test_address, offset, garbage[0..len]));
+    }
+    try testing.expectEqual(1, dp.blocks_received);
+    try testing.expect(std.mem.allEqual(u8, dp.buf[0..block_size], 0));
+    try testing.expectEqualSlices(u8, &test_block, dp.buf[block_size..][0..block_size]);
+    try testing.expect(std.mem.allEqual(u8, dp.buf[2 * block_size ..], 0));
+
+    try testing.expect(dp.markBlockReceived(2, 2, test_address, 2 * block_size, garbage[0..100]));
+    try testing.expect(dp.markBlockReceived(0, 2, test_address, 0, garbage[0..block_size]));
+    try testing.expect(dp.isComplete());
+}
+
+test "a block past the end of the piece is not released" {
+    const dp = try createDownloadingPiece(testing.allocator, 0, 0, block_size, 1);
+    defer destroyDownloadingPieceFull(testing.allocator, dp);
+    try testing.expect(dp.markBlockRequested(0, 7));
+    for ([_]u32{ 1, std.math.maxInt(u32) }) |index| try testing.expect(!dp.releaseBlock(index, 7));
+    try testing.expectEqual(1, dp.blocks_requested);
+    try testing.expect(dp.releaseBlock(0, 7));
 }
 
 test "peer_count tracks references" {
@@ -634,12 +690,12 @@ test "a piece for one peer only keeps no blocks of another peer" {
     const a = try net.Address.parseIp4("10.0.0.1", 1);
     const b = try net.Address.parseIp4("10.0.0.2", 1);
     for ([_]bool{ false, true }) |one_peer_only| {
-        const dp = try createDownloadingPiece(std.testing.allocator, 0, 0, 4, 2);
+        const dp = try createDownloadingPiece(std.testing.allocator, 0, 0, 2 * block_size, 2);
         defer destroyDownloadingPieceFull(std.testing.allocator, dp);
         dp.one_peer_only = one_peer_only;
         try std.testing.expectEqual(0, dp.addPeer(a));
         try std.testing.expect(dp.markBlockRequested(0, 0));
-        try std.testing.expect(dp.markBlockReceived(0, 0, a, 0, "ab"));
+        try std.testing.expect(dp.markBlockReceived(0, 0, a, 0, &test_block));
         try std.testing.expectEqual(0, dp.addPeer(a));
         const forgotten: u16 = if (one_peer_only) 1 else 0;
         try std.testing.expectEqual(forgotten, dp.addPeer(b));
@@ -649,10 +705,10 @@ test "a piece for one peer only keeps no blocks of another peer" {
 }
 
 test "block cursor handles holes, unsolicited blocks and a second endgame request" {
-    const dp = try createDownloadingPiece(testing.allocator, 0, 0, 4, 4);
+    const dp = try createDownloadingPiece(testing.allocator, 0, 0, 4 * block_size, 4);
     defer destroyDownloadingPieceFull(testing.allocator, dp);
     try testing.expect(dp.markBlockRequested(2, 7));
-    try testing.expect(dp.markBlockReceived(0, 7, test_address, 0, "a"));
+    try testing.expect(dp.markBlockReceived(0, 7, test_address, 0, &test_block));
     try testing.expectEqual(1, dp.nextUnrequestedBlock().?);
     try testing.expect(dp.markBlockRequested(1, 9));
     try testing.expectEqual(3, dp.nextUnrequestedBlock().?);
@@ -704,23 +760,23 @@ test "download pool reuses only detached metadata and clears peer state" {
     const a = counter.allocator();
     var pool: DownloadPool = .{};
     defer pool.deinit(a);
-    var charged: usize = 8;
-    const first = try createPiece(a, &pool, 1, 2, 8, 4);
+    var charged: usize = 3 * block_size + 1;
+    const first = try createPiece(a, &pool, 1, 2, 3 * block_size + 1, 4);
     first.assembly_bytes = &charged;
     const payload = first.buf;
     defer a.free(payload);
     first.noteHolder(42);
-    try testing.expect(first.markBlockReceived(0, 42, test_address, 0, "ok"));
+    try testing.expect(first.markBlockReceived(0, 42, test_address, 0, &test_block));
     pool.releaseMetadata(a, first);
     try testing.expectEqual(0, charged);
 
     // The hasher still owns the payload. Only a new payload can allocate.
     counter.fail_index = counter.alloc_index + 1;
-    const second = try createPiece(a, &pool, 8, 9, 8, 4);
+    const second = try createPiece(a, &pool, 8, 9, 3 * block_size + 1, 4);
     defer destroyDownloadingPieceFull(a, second);
     try testing.expectEqual(first, second);
     try testing.expect(second.buf.ptr != payload.ptr);
-    try testing.expectEqualStrings("ok", payload[0..2]);
+    try testing.expectEqualSlices(u8, &test_block, payload[0..block_size]);
     try testing.expectEqual(0, second.holder_count);
     try testing.expectEqual(4, second.unrequestedCount());
     try testing.expect(second.deliveredAddress(0) == null);

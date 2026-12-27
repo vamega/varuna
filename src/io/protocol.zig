@@ -17,6 +17,7 @@ const hash_messages = @import("hash_messages.zig");
 const seed_handler = @import("seed_handler.zig");
 const utp_handler = @import("utp_handler.zig");
 const have = @import("have.zig");
+const isWholeBlock = @import("downloading_piece.zig").isWholeBlock;
 
 // ── Peer wire protocol message processing ─────────────────
 
@@ -169,8 +170,7 @@ pub fn processMessage(self: anytype, slot: u16) void {
                 // pre-check below, a hostile PIECE message with
                 // `block_offset >= 65536 * 16384` (= 1 GiB) would panic
                 // the `@intCast` in safe mode (real DoS vector).
-                // `markBlockReceived` and the legacy bounds check below
-                // both reject blocks past the piece end anyway, so
+                // `isWholeBlock` rejects blocks past the piece end anyway, so
                 // dropping out-of-range messages here is the same
                 // observable behaviour.
                 const block_index_u32: u32 = block_offset / block_size;
@@ -224,10 +224,8 @@ pub fn processMessage(self: anytype, slot: u16) void {
                         }
                     } else if (peer.piece_buf) |pbuf| {
                         // Legacy path (no DownloadingPiece)
-                        const start: usize = @intCast(block_offset);
-                        const end = start + block_data.len;
-                        if (end <= pbuf.len) {
-                            @memcpy(pbuf[start..end], block_data);
+                        if (isWholeBlock(pbuf.len, block_offset, block_data.len)) {
+                            @memcpy(pbuf[block_offset..][0..block_data.len], block_data);
                             peer.blocks_received += 1;
                             peer.bytes_downloaded_from += block_data.len;
                             self.accountTorrentBytes(peer.torrent_id, block_data.len, 0);
@@ -258,10 +256,8 @@ pub fn processMessage(self: anytype, slot: u16) void {
                             }
                         }
                     } else if (policy.prefetchBuffer(peer, prefetch_idx)) |nbuf| {
-                        const start: usize = @intCast(block_offset);
-                        const end = start + block_data.len;
-                        if (end <= nbuf.len) {
-                            @memcpy(nbuf[start..end], block_data);
+                        if (isWholeBlock(nbuf.len, block_offset, block_data.len)) {
+                            @memcpy(nbuf[block_offset..][0..block_data.len], block_data);
                             policy.incrementPrefetchBlocksReceived(peer, prefetch_idx);
                             peer.bytes_downloaded_from += block_data.len;
                             self.accountTorrentBytes(peer.torrent_id, block_data.len, 0);
@@ -1018,7 +1014,8 @@ test "piece copies block data to piece_buf at correct offset" {
 
     // Simulate downloading piece 5
     peer.current_piece = 5;
-    const piece_size: usize = 64;
+    const last_block = 16 * 1024;
+    const piece_size: usize = last_block + "HELLO".len;
     peer.piece_buf = try testing.allocator.alloc(u8, piece_size);
     // EventLoop.deinit frees peer.piece_buf via `self.allocator.free(buf)`,
     // so the test must NOT also free it: a double-free aborts the runner.
@@ -1029,26 +1026,24 @@ test "piece copies block data to piece_buf at correct offset" {
     peer.peer_choking = false;
 
     // Build PIECE message: body = [id=7, piece_index(4), block_offset(4), data...]
-    // piece_index=5, block_offset=16, data = "HELLO" (5 bytes)
+    // piece_index=5, block_offset=16 KiB, data = "HELLO" (5 bytes)
     const data = "HELLO";
     const body_len = 1 + 4 + 4 + data.len; // id + piece_index + offset + data
     const body = try testing.allocator.alloc(u8, body_len);
     defer testing.allocator.free(body);
     body[0] = 7; // piece
     std.mem.writeInt(u32, body[1..5], 5, .big); // piece_index
-    std.mem.writeInt(u32, body[5..9], 16, .big); // block_offset
+    std.mem.writeInt(u32, body[5..9], last_block, .big); // block_offset
     @memcpy(body[9..], data);
 
     peer.body_buf = body;
 
     processMessage(&el, slot);
 
-    // Verify data was copied at offset 16
-    try testing.expectEqualSlices(u8, data, peer.piece_buf.?[16 .. 16 + data.len]);
+    // Verify data was copied at the offset
+    try testing.expectEqualSlices(u8, data, peer.piece_buf.?[last_block..]);
     // Verify surrounding data is still zero
-    try testing.expectEqual(@as(u8, 0), peer.piece_buf.?[0]);
-    try testing.expectEqual(@as(u8, 0), peer.piece_buf.?[15]);
-    try testing.expectEqual(@as(u8, 0), peer.piece_buf.?[21]);
+    try testing.expect(std.mem.allEqual(u8, peer.piece_buf.?[0..last_block], 0));
 
     try testing.expectEqual(@as(u32, 1), peer.blocks_received);
     try testing.expectEqual(@as(u32, 1), peer.inflight_requests);
@@ -1142,7 +1137,8 @@ test "piece for next_piece updates next piece buffers" {
     peer.blocks_expected = 2;
 
     peer.next_piece = 7;
-    peer.next_piece_buf = try testing.allocator.alloc(u8, 32);
+    const last_block = 16 * 1024;
+    peer.next_piece_buf = try testing.allocator.alloc(u8, last_block + "NEXT".len);
     // peer.next_piece_buf is freed by EventLoop.deinit (no manual defer free).
     @memset(peer.next_piece_buf.?, 0);
     peer.next_blocks_received = 0;
@@ -1156,15 +1152,15 @@ test "piece for next_piece updates next piece buffers" {
     defer testing.allocator.free(body);
     body[0] = 7;
     std.mem.writeInt(u32, body[1..5], 7, .big); // piece_index = 7 (next_piece)
-    std.mem.writeInt(u32, body[5..9], 4, .big); // block_offset = 4
+    std.mem.writeInt(u32, body[5..9], last_block, .big); // block_offset
     @memcpy(body[9..], data);
 
     peer.body_buf = body;
 
     processMessage(&el, slot);
 
-    // Data should be in next_piece_buf at offset 4
-    try testing.expectEqualSlices(u8, data, peer.next_piece_buf.?[4 .. 4 + data.len]);
+    // Data should be in next_piece_buf at that offset
+    try testing.expectEqualSlices(u8, data, peer.next_piece_buf.?[last_block..]);
     try testing.expectEqual(@as(u32, 1), peer.next_blocks_received);
     try testing.expectEqual(@as(u64, data.len), peer.bytes_downloaded_from);
     // inflight_requests decrements for any piece block
@@ -1181,7 +1177,7 @@ test "piece with zero inflight_requests does not underflow" {
     const peer = &el.peers[slot];
 
     peer.current_piece = 0;
-    peer.piece_buf = try testing.allocator.alloc(u8, 16);
+    peer.piece_buf = try testing.allocator.alloc(u8, 1);
     // peer.piece_buf is freed by EventLoop.deinit (no manual defer free).
     @memset(peer.piece_buf.?, 0);
     peer.blocks_received = 0;
@@ -1298,6 +1294,46 @@ test "piece with block_offset = maxInt(u32) does not panic" {
         try testing.expectEqual(@as(u8, 0), b);
     }
     try testing.expectEqual(@as(u32, 0), peer.blocks_received);
+}
+
+test "a PIECE that is not one whole block is ignored without a DownloadingPiece too" {
+    const block = 16 * 1024;
+    const cases = [_]struct { offset: u32, len: usize }{
+        .{ .offset = 0, .len = block + 1 },
+        .{ .offset = 0, .len = block - 1 },
+        .{ .offset = 0, .len = 0 },
+        .{ .offset = 1, .len = block },
+        .{ .offset = block, .len = 99 },
+        .{ .offset = block + 1, .len = 99 },
+    };
+    for (cases) |case| for ([_]bool{ false, true }) |is_next| {
+        var el = try EventLoop.initBare(testing.allocator, 0);
+        defer el.deinit();
+        try setupTestTorrent(&el, null);
+        const slot = try setupTestPeer(&el);
+        const peer = &el.peers[slot];
+        peer.current_piece = 0;
+        peer.piece_buf = try testing.allocator.alloc(u8, block + 100);
+        peer.blocks_expected = 2;
+        peer.next_piece = 1;
+        peer.next_piece_buf = try testing.allocator.alloc(u8, block + 100);
+        peer.next_blocks_expected = 2;
+        for ([_][]u8{ peer.piece_buf.?, peer.next_piece_buf.? }) |buf| @memset(buf, 0);
+
+        const body = try testing.allocator.alloc(u8, 9 + case.len);
+        defer testing.allocator.free(body);
+        @memset(body, 0xee);
+        body[0] = 7;
+        std.mem.writeInt(u32, body[1..5], @intFromBool(is_next), .big);
+        std.mem.writeInt(u32, body[5..9], case.offset, .big);
+        peer.body_buf = body;
+        processMessage(&el, slot);
+
+        for ([_][]u8{ peer.piece_buf.?, peer.next_piece_buf.? }) |buf| try testing.expect(std.mem.allEqual(u8, buf, 0));
+        try testing.expectEqual(0, peer.blocks_received);
+        try testing.expectEqual(0, peer.next_blocks_received);
+        try testing.expectEqual(0, peer.bytes_downloaded_from);
+    };
 }
 
 test "piece with out-of-bounds offset is rejected" {
