@@ -61,6 +61,14 @@
 //! the ones that a worker is running. Otherwise a queued operation would look
 //! up a number that belongs to another file by then.
 //!
+//! ## Unmapping a file
+//!
+//! An `.msync` reads a mapping on a worker while the backend goes on. Whatever
+//! unmaps the file therefore waits for the older operations that run on its
+//! descriptor: a resize or a new mapping that takes the old one along, and
+//! `unmapFd`. A canceled operation hands its mapping to an `.unmap` in its
+//! place in the queue.
+//!
 //! ## Static-allocation invariant
 //!
 //! All bounded buffers are allocated once at `create`. Workers do not
@@ -110,6 +118,12 @@ pub const MmapTruncateOp = struct {
     mapping: ?MappedRegion,
 };
 
+/// Unmap once no older operation runs on `fd`. Has no completion.
+pub const UnmapOp = struct {
+    fd: posix.fd_t,
+    mapping: MappedRegion,
+};
+
 pub const MmapSetupResult = anyerror!MappedRegion;
 
 pub const MmapSetupOp = struct {
@@ -147,6 +161,16 @@ pub const BlockingOp = union(enum) {
     mmap_fallocate: MmapFallocateOp,
     mmap_truncate: MmapTruncateOp,
     mmap_setup: MmapSetupOp,
+    unmap: UnmapOp,
+
+    /// The mapping that the operation unmaps before anything else.
+    fn mappingToDrop(op: BlockingOp) ?MappedRegion {
+        return switch (op) {
+            inline .mmap_close, .mmap_fallocate, .mmap_truncate, .mmap_setup => |o| o.mapping,
+            .unmap => |o| o.mapping,
+            else => null,
+        };
+    }
 };
 
 /// Back-compat alias for older file-op-only call sites.
@@ -243,6 +267,11 @@ pub const BlockingOpPool = struct {
     taken: usize = 0,
     /// What each worker runs now. Guarded by `pending_mutex`.
     running_fds: []Fds,
+    /// The place in `taken_total` of what each worker runs now. Guarded by
+    /// `pending_mutex`.
+    running_order: []u64,
+    /// Operations that workers have taken so far. Guarded by `pending_mutex`.
+    taken_total: u64 = 0,
     /// Signaled when a worker has finished an operation.
     finished_cond: sync.Condition = .{},
     /// Operations with a completion that the backend has not collected yet.
@@ -284,6 +313,10 @@ pub const BlockingOpPool = struct {
         errdefer allocator.free(running_fds);
         @memset(running_fds, .{});
 
+        const running_order = try allocator.alloc(u64, cfg.worker_count);
+        errdefer allocator.free(running_order);
+        @memset(running_order, 0);
+
         const worker_scratch = try allocator.alloc([]u8, cfg.worker_count);
         errdefer allocator.free(worker_scratch);
         for (worker_scratch) |*buf| buf.* = &.{};
@@ -302,6 +335,7 @@ pub const BlockingOpPool = struct {
             .workers = workers,
             .worker_scratch = worker_scratch,
             .running_fds = running_fds,
+            .running_order = running_order,
         };
         errdefer self.pending.deinit(allocator);
         errdefer self.completed.deinit(allocator);
@@ -336,6 +370,7 @@ pub const BlockingOpPool = struct {
         for (self.workers) |t| t.join();
         self.allocator.free(self.workers);
         self.allocator.free(self.running_fds);
+        self.allocator.free(self.running_order);
 
         // Cancel anything still in the pending queue so the contract
         // ("every submitted op fires its callback") is preserved if a
@@ -412,10 +447,27 @@ pub const BlockingOpPool = struct {
         if (queued) self.pending_cond.signal() else _ = executeOp(op, &.{});
     }
 
+    /// Unmap `mapping` of `fd` once the operations that may still read it
+    /// have ended: those that are queued or running now. Has no callback, and
+    /// cannot fail.
+    pub fn unmapFd(self: *BlockingOpPool, fd: posix.fd_t, mapping: MappedRegion) void {
+        const entry = PendingEntry.init(.{ .unmap = .{ .fd = fd, .mapping = mapping } }, null);
+        self.pending_mutex.lock();
+        const queued = if (self.pending.append(self.allocator, entry)) true else |_| false;
+        // Without a place in the queue, wait here for all that is in it.
+        if (!queued) while (self.usesLocked(fd)) self.finished_cond.wait(&self.pending_mutex);
+        self.pending_mutex.unlock();
+        if (queued) self.pending_cond.signal() else executeUnmap(mapping);
+    }
+
     /// True if a queued or running operation will look up `fd`.
     pub fn uses(self: *BlockingOpPool, fd: posix.fd_t) bool {
         self.pending_mutex.lock();
         defer self.pending_mutex.unlock();
+        return self.usesLocked(fd);
+    }
+
+    fn usesLocked(self: *BlockingOpPool, fd: posix.fd_t) bool {
         for (self.waiting()) |entry| if (entry.fds.has(fd)) return true;
         return self.isRunningOn(fd);
     }
@@ -428,6 +480,20 @@ pub const BlockingOpPool = struct {
     /// Wait for the workers that use `fd`. Needs `pending_mutex`.
     fn waitUntilUnused(self: *BlockingOpPool, fd: posix.fd_t) void {
         while (self.isRunningOn(fd)) self.finished_cond.wait(&self.pending_mutex);
+    }
+
+    /// Wait for the workers that use `fd` for an operation taken before
+    /// `order`. Two that wait on one descriptor so never wait for each other.
+    /// Needs `pending_mutex`.
+    fn waitForOlder(self: *BlockingOpPool, fd: posix.fd_t, order: u64) void {
+        while (self.isOlderRunningOn(fd, order)) self.finished_cond.wait(&self.pending_mutex);
+    }
+
+    fn isOlderRunningOn(self: *BlockingOpPool, fd: posix.fd_t, order: u64) bool {
+        for (self.running_fds, self.running_order) |fds, taken| {
+            if (taken < order and fds.has(fd)) return true;
+        }
+        return false;
     }
 
     /// What no worker has taken yet, oldest first. Needs `pending_mutex`.
@@ -450,11 +516,13 @@ pub const BlockingOpPool = struct {
     /// `index` is one of `waiting`. Needs `pending_mutex`. Keeps the order of
     /// the others.
     fn cancelPendingAt(self: *BlockingOpPool, index: usize) void {
-        const entry = self.pending.orderedRemove(self.taken + index);
-        // The operation took the mapping over, and will not unmap it now.
-        switch (entry.op) {
-            inline .mmap_close, .mmap_fallocate, .mmap_truncate, .mmap_setup => |op| executeUnmap(op.mapping),
-            else => {},
+        const entry = self.waiting()[index];
+        // The operation took the mapping over, and will not unmap it now. A
+        // worker may still sync the mapping, so that waits in the same place.
+        if (entry.op.mappingToDrop()) |mapping| {
+            self.waiting()[index] = .init(.{ .unmap = .{ .fd = entry.fds.a, .mapping = mapping } }, null);
+        } else {
+            _ = self.pending.orderedRemove(self.taken + index);
         }
         self.completed_mutex.lock();
         self.completed.appendAssumeCapacity(.{
@@ -540,11 +608,21 @@ pub const BlockingOpPool = struct {
                 return;
             }
             const entry = self.takeFirst();
+            self.taken_total += 1;
+            const order = self.taken_total;
             _ = self.in_flight.fetchAdd(1, .acq_rel);
             switch (entry.op) {
                 // What was queued before the close has been taken before it.
                 .close, .mmap_close => self.waitUntilUnused(entry.fds.a),
-                else => self.running_fds[worker_index] = entry.fds,
+                .unmap => self.waitForOlder(entry.fds.a, order),
+                else => {
+                    // A close that comes later has to wait for this one,
+                    // also while it waits itself.
+                    self.running_fds[worker_index] = entry.fds;
+                    self.running_order[worker_index] = order;
+                    // An older sync may still read the mapping.
+                    if (entry.op.mappingToDrop() != null) self.waitForOlder(entry.fds.a, order);
+                },
             }
             self.pending_mutex.unlock();
 
@@ -611,6 +689,10 @@ fn executeOp(op: BlockingOp, scratch: []u8) Result {
         .mmap_setup => |p| blk: {
             p.result.* = executeMmapSetup(p);
             break :blk .{ .read = @as(usize, 0) };
+        },
+        .unmap => |p| blk: {
+            executeUnmap(p.mapping);
+            break :blk .{ .close = {} };
         },
     };
 }
@@ -972,6 +1054,7 @@ fn makeCancelledResult(op: BlockingOp) Result {
         .mmap_fallocate => .{ .fallocate = error.OperationCanceled },
         .mmap_truncate => .{ .truncate = error.OperationCanceled },
         .mmap_setup => .{ .read = error.OperationCanceled },
+        .unmap => .{ .close = error.OperationCanceled },
     };
 }
 

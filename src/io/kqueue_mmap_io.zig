@@ -763,17 +763,20 @@ pub const KqueueMmapIO = struct {
         const entry = FileMapping{ .base = region.base, .len = region.len };
         if (region.len == 0) return entry;
         // Another operation may have mapped the file at the same time.
+        var smaller: ?FileMapping = null;
         if (self.file_mappings.get(fd)) |other| {
             if (other.len >= region.len) {
                 posix.munmap(region.base[0..region.len]);
                 return other;
             }
-            posix.munmap(@alignCast(other.base[0..other.len]));
+            smaller = other;
         }
         self.file_mappings.put(self.allocator, fd, entry) catch |err| {
             posix.munmap(region.base[0..region.len]);
             return err;
         };
+        // A sync on a worker may still read the smaller mapping.
+        if (smaller) |other| self.pool.unmapFd(fd, .{ .base = other.base, .len = other.len });
         return entry;
     }
 

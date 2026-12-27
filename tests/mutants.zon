@@ -876,8 +876,8 @@
     .{
         .name = "canceled-resize-leaks-mapping",
         .file = "src/io/posix_file_pool.zig",
-        .old = "=> |op| executeUnmap(op.mapping),\n            else => {},",
-        .new = "=> |op| _ = op.mapping,\n            else => {},",
+        .old = "self.waiting()[index] = .init(.{ .unmap = .{ .fd = entry.fds.a, .mapping = mapping } }, null);",
+        .new = "_ = self.pending.orderedRemove(self.taken + index);\n            _ = mapping;",
     },
     .{
         .name = "file-pool-queue-bounded",

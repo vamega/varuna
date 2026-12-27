@@ -1111,6 +1111,123 @@ test "closeSocket unmaps a file whose resize still waits" {
     try MappedFile.expectUnmapped(&io, name);
 }
 
+test "a resize leaves the mapping to a sync that still reads it" {
+    if (!is_linux) return error.SkipZigTest;
+    const name = "varuna-mapped-sync-resize";
+    var io = try EpollMmapIO.init(testing.allocator, .{ .file_pool_workers = 2 });
+    defer io.deinit();
+    defer release(io.pool);
+    var f = try MappedFile.init(name);
+    defer f.deinit();
+    var cs: [3]Completion = @splat(.{});
+    var counter: Counter = .{};
+    var buf: [4]u8 = undefined;
+    try io.read(.{ .fd = f.file.handle, .buf = &buf, .offset = 0 }, &cs[0], &counter, counterCallback);
+    while (counter.fires == 0) try io.tick(1);
+    try testing.expectEqual(1, try MappedFile.countMappings(name));
+
+    hold(io.pool, .msync);
+    try io.fsync(.{ .fd = f.file.handle }, &cs[1], &counter, counterCallback);
+    while (io.pool.in_flight.load(.acquire) == 0) thread.sleep(std.time.ns_per_ms);
+    // The other worker is free to run the resize, which unmaps the file first.
+    try io.truncate(.{ .fd = f.file.handle, .length = 5 }, &cs[2], &counter, counterCallback);
+    while (io.pool.in_flight.load(.acquire) < 2 and !hasResult(io.pool)) thread.sleep(std.time.ns_per_ms);
+    thread.sleep(20 * std.time.ns_per_ms);
+    try testing.expectEqual(1, try MappedFile.countMappings(name));
+    try testing.expect(!hasResult(io.pool));
+
+    release(io.pool);
+    while (counter.fires < 3) try io.tick(1);
+    try counter.last_result.?.truncate;
+    try MappedFile.expectUnmapped(&io, name);
+}
+
+test "closeSocket leaves the mapping of a canceled resize to a sync that still reads it" {
+    if (!is_linux) return error.SkipZigTest;
+    const name = "varuna-mapped-sync-cancel";
+    var io = try EpollMmapIO.init(testing.allocator, .{ .file_pool_workers = 1 });
+    defer io.deinit();
+    defer release(io.pool);
+    var f = try MappedFile.init(name);
+    defer f.deinit();
+    var cs: [3]Completion = @splat(.{});
+    var counter: Counter = .{};
+    var buf: [4]u8 = undefined;
+    try io.read(.{ .fd = f.file.handle, .buf = &buf, .offset = 0 }, &cs[0], &counter, counterCallback);
+    while (counter.fires == 0) try io.tick(1);
+
+    hold(io.pool, .msync);
+    try io.fsync(.{ .fd = f.file.handle }, &cs[1], &counter, counterCallback);
+    while (io.pool.in_flight.load(.acquire) == 0) thread.sleep(std.time.ns_per_ms);
+    // The only worker is busy, so the resize stays in the queue with the mapping.
+    try io.truncate(.{ .fd = f.file.handle, .length = 5 }, &cs[2], &counter, counterCallback);
+    io.closeSocket(f.file.handle);
+    f.gave_up = true;
+    try testing.expectEqual(1, try MappedFile.countMappings(name));
+
+    release(io.pool);
+    while (counter.fires < 3) try io.tick(1);
+    try MappedFile.expectUnmapped(&io, name);
+}
+
+test "a larger mapping of a file leaves the first one to a sync that still reads it" {
+    if (!is_linux) return error.SkipZigTest;
+    const name = "varuna-mapped-grown";
+    var io = try EpollMmapIO.init(testing.allocator, .{ .file_pool_workers = 1 });
+    defer io.deinit();
+    defer release(io.pool);
+    var f = try MappedFile.init(name);
+    defer f.deinit();
+
+    const Scene = struct {
+        io: *EpollMmapIO,
+        fd: posix.fd_t,
+        sync: Completion = .{},
+        fires: u32 = 0,
+
+        /// Syncs the mapping that this read has installed.
+        fn firstRead(ud: ?*anyopaque, _: *Completion, _: Result) CallbackAction {
+            const scene: *@This() = @ptrCast(@alignCast(ud.?));
+            scene.fires += 1;
+            scene.io.fsync(.{ .fd = scene.fd }, &scene.sync, scene, done) catch unreachable;
+            return .disarm;
+        }
+
+        fn done(ud: ?*anyopaque, _: *Completion, _: Result) CallbackAction {
+            const scene: *@This() = @ptrCast(@alignCast(ud.?));
+            scene.fires += 1;
+            return .disarm;
+        }
+    };
+    var scene: Scene = .{ .io = &io, .fd = f.file.handle };
+    var reads: [2]Completion = @splat(.{});
+    var bufs: [2][4]u8 = undefined;
+
+    // Two reads map the file, the second one after it has grown.
+    try io.read(.{ .fd = f.file.handle, .buf = &bufs[0], .offset = 0 }, &reads[0], &scene, Scene.firstRead);
+    while (resultCount(io.pool) < 1) thread.sleep(std.time.ns_per_ms);
+    try f.file.setEndPos(64 * 1024);
+    try io.read(.{ .fd = f.file.handle, .buf = &bufs[1], .offset = 4 }, &reads[1], &scene, Scene.done);
+    while (resultCount(io.pool) < 2) thread.sleep(std.time.ns_per_ms);
+
+    hold(io.pool, .msync);
+    while (scene.fires < 2) try io.tick(1);
+    try testing.expectEqual(2, try MappedFile.countMappings(name));
+
+    release(io.pool);
+    while (scene.fires < 3) try io.tick(1);
+    for (0..200) |_| {
+        if (try MappedFile.countMappings(name) == 1) break;
+        thread.sleep(std.time.ns_per_ms);
+    } else return error.StillMapped;
+}
+
+fn resultCount(pool: *BlockingOpPool) usize {
+    pool.completed_mutex.lock();
+    defer pool.completed_mutex.unlock();
+    return pool.completed.items.len;
+}
+
 test "two first reads of a file leave one mapping" {
     if (!is_linux) return error.SkipZigTest;
     const name = "varuna-mapped-twice";
