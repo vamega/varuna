@@ -2622,6 +2622,32 @@ test "a deletion of the last run spares files that another torrent has now" {
     try testing.expectEqual(0, try world.countDeletions());
 }
 
+test "a deletion of the last run waits while a torrent of that run is unusable" {
+    var world = try World.init();
+    defer world.deinit();
+    const removed = try Content.init(world.arena.allocator(), "same");
+    try removed.write(world.tmp.dir, "data");
+    try world.apply(&.{ .{ .add = .{ .torrent = .{
+        .info_hash = removed.info_hash,
+        .source = .{ .metainfo = removed.metainfo },
+        .name = removed.name,
+        .save_path = world.path("data"),
+        .added_on = 1,
+        .run_state = .running,
+        .files_created = true,
+    } } }, .{ .remove = .{ .info_hash = removed.info_hash, .delete_files = true } } });
+
+    const daemon = try Daemon.create(&world);
+    defer daemon.stop();
+    // As after a torrent that the manager had no memory to adopt or even to
+    // list: nobody knows which files it has, by which names.
+    daemon.sm.has_unusable_torrents = true;
+    try daemon.sm.restoreTorrents();
+    try daemon.settle();
+    try testing.expectEqual(files_per_torrent, try removed.countFiles(world.tmp.dir, "data"));
+    try testing.expectEqual(1, try world.countDeletions());
+}
+
 test "cross-seed deletion leaves shared file names in place even if the other torrent is stopped" {
     var world = try World.init();
     defer world.deinit();

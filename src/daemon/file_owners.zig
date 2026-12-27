@@ -6,7 +6,22 @@ const File = @import("../storage/manifest.zig").Manifest.File;
 const ifc = @import("../io/io_interface.zig");
 const linux = std.os.linux;
 
-pub const Owner = usize;
+/// Who claims a file. A torrent is named by the address of its session, which
+/// is never one of the small values of the others.
+pub const Owner = enum(usize) {
+    /// Torrents of the last run that this run could not load, so that nobody
+    /// knows their files.
+    unusable_torrents = 1,
+    /// A deletion of the last run. Its torrent has no session any more.
+    restored_deletion = 2,
+    _,
+
+    pub fn of(session: *const anyopaque) Owner {
+        const owner: Owner = @fromBackingInt(@intFromPtr(session));
+        std.debug.assert(owner != .unusable_torrents and owner != .restored_deletion);
+        return owner;
+    }
+};
 
 /// Resolve parent directories through the same I/O backend that unlinks
 /// data. Keep the basename so separate hard links remain independent.
@@ -166,7 +181,7 @@ pub const Candidates = struct {
 pub const Claims = struct {
     const Claim = struct {
         count: usize = 0,
-        owners_xor: Owner = 0,
+        owners_xor: usize = 0,
         last_added: ?Owner = null,
         last_removed: ?Owner = null,
     };
@@ -199,7 +214,7 @@ pub const Claims = struct {
             if (item.value_ptr.last_added == owner) continue;
             item.value_ptr.last_added = owner;
             item.value_ptr.count += 1;
-            item.value_ptr.owners_xor ^= owner;
+            item.value_ptr.owners_xor ^= @backingInt(owner);
         }
     }
 
@@ -213,7 +228,7 @@ pub const Claims = struct {
             item.last_removed = owner;
             std.debug.assert(item.count > 0);
             item.count -= 1;
-            item.owners_xor ^= owner;
+            item.owners_xor ^= @backingInt(owner);
         }
     }
 
@@ -238,7 +253,7 @@ pub const Claims = struct {
         const path = try fs.path.resolve(scratch.allocator(), &.{ root, relative_path });
         const key = if (self.aliases) |aliases| try aliases.canonicalPath(scratch.allocator(), path) else path;
         if (self.files.get(key)) |item| {
-            if (item.count > 1 or (item.count == 1 and item.owners_xor != owner)) return true;
+            if (item.count > 1 or (item.count == 1 and item.owners_xor != @backingInt(owner))) return true;
         }
         for (self.unknown.items) |item| {
             if (item.owner == owner) continue;
@@ -259,13 +274,22 @@ test "file claims include normalized aliases and are withdrawn per owner" {
     const files = [_]File{.{ .length = 0, .relative_path = "t/shared", .full_path = "", .offset = 0 }};
     var claims = Claims.init(std.testing.allocator);
     defer claims.deinit();
-    try claims.addFiles(1, "/data", &files);
-    try claims.addFiles(2, "/data/./", &files);
-    try std.testing.expect(try claims.mayBelongToAnother(1, "/data", "t/shared"));
-    try std.testing.expect(!(try claims.mayBelongToAnother(1, "/data", "t/other")));
-    claims.removeFiles(2, "/data/./", &files);
-    try std.testing.expect(!(try claims.mayBelongToAnother(1, "/data", "t/shared")));
-    try claims.addUnknown(2, "/data/t");
-    try std.testing.expect(try claims.mayBelongToAnother(1, "/data", "t/other"));
-    try std.testing.expect(!(try claims.mayBelongToAnother(1, "/data", "t-other/other")));
+    const one: Owner = .of(&files);
+    const two: Owner = .of(&claims);
+    try claims.addFiles(one, "/data", &files);
+    try claims.addFiles(two, "/data/./", &files);
+    try std.testing.expect(try claims.mayBelongToAnother(one, "/data", "t/shared"));
+    try std.testing.expect(!(try claims.mayBelongToAnother(one, "/data", "t/other")));
+    claims.removeFiles(two, "/data/./", &files);
+    try std.testing.expect(!(try claims.mayBelongToAnother(one, "/data", "t/shared")));
+    try claims.addUnknown(two, "/data/t");
+    try std.testing.expect(try claims.mayBelongToAnother(one, "/data", "t/other"));
+    try std.testing.expect(!(try claims.mayBelongToAnother(one, "/data", "t-other/other")));
+}
+
+test "a deletion of the last run does not own what an unusable torrent may have" {
+    var claims = Claims.init(std.testing.allocator);
+    defer claims.deinit();
+    try claims.addUnknown(.unusable_torrents, "");
+    try std.testing.expect(try claims.mayBelongToAnother(.restored_deletion, "/data", "t/file"));
 }

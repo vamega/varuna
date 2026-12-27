@@ -14,6 +14,7 @@ pub const torrent_session = @import("torrent_session.zig");
 // into `mod_tests` via `_ = daemon;` in `src/root.zig`'s test block.
 test {
     _ = categories;
+    _ = @import("file_owners.zig");
     _ = main_loop;
     _ = queue_manager;
     _ = session_manager;

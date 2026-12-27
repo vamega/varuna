@@ -1489,7 +1489,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 local_claims = try self.collectFileClaimsLocked(&.{top}, true);
                 break :blk &local_claims.?;
             };
-            const owner = @intFromPtr(session);
+            const owner: file_owners.Owner = .of(session);
             const manifest_files = try self.allocator.alloc(DeleteJob.File, manifest_files_src.len);
             defer self.allocator.free(manifest_files);
             var file_count: usize = 0;
@@ -1563,12 +1563,12 @@ pub fn SessionManagerOf(comptime IO: type) type {
             var claims = file_owners.Claims.init(self.allocator);
             errdefer claims.deinit();
             claims.aliases = aliases;
-            if (self.has_unusable_torrents) try claims.addUnknown(0, "");
+            if (self.has_unusable_torrents) try claims.addUnknown(.unusable_torrents, "");
             var buffer: [4 * fs.max_path_bytes]u8 = undefined;
             var sessions = self.sessions.valueIterator();
             while (sessions.next()) |entry| {
                 const session = entry.*;
-                const owner = @intFromPtr(session);
+                const owner: file_owners.Owner = .of(session);
                 const roots = ownershipRoots(session);
                 for (roots[0..if (include_pending_downloads) 4 else 3]) |root| {
                     if (root.len == 0) continue;
@@ -1597,7 +1597,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
 
         fn noteRemovedOwnerLocked(self: *Self, session: *const TorrentSession) void {
             const claims = if (self.delete_ownership_walk) |*claims| claims else return;
-            const owner = @intFromPtr(session);
+            const owner: file_owners.Owner = .of(session);
             if (session.session) |*loaded| {
                 for (ownershipRoots(session)) |root| {
                     if (root.len > 0) claims.removeFiles(owner, root, loaded.manifest.files);
@@ -1661,7 +1661,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             var owners = try self.collectFileClaimsLocked(&.{top}, false);
             defer owners.deinit();
             for (files) |file| {
-                if (try owners.mayBelongToAnother(@intFromPtr(session), root, file.relative_path))
+                if (try owners.mayBelongToAnother(.of(session), root, file.relative_path))
                     return error.SharedDownloadPath;
             }
         }
@@ -1724,6 +1724,9 @@ pub fn SessionManagerOf(comptime IO: type) type {
         }
 
         fn checkRestoredDeletionAliases(self: *Self, deletion: *Deletion) !bool {
+            // Its files may be these, by any name. The deletion stays in the
+            // database for a run that knows every torrent.
+            if (self.has_unusable_torrents) return error.TorrentNotRestored;
             const el = self.shared_event_loop orelse return error.SharedEventLoopNotConfigured;
             if (deletion.alias_preflight == null)
                 deletion.alias_preflight = try self.scanDeleteJobAliases(deletion.job);
@@ -1748,13 +1751,13 @@ pub fn SessionManagerOf(comptime IO: type) type {
             const job = deletion.job;
             var changed = false;
             for (job.files) |*file| {
-                if (!try owners.mayBelongToAnother(0, job.root, file.relative_path)) continue;
+                if (!try owners.mayBelongToAnother(.restored_deletion, job.root, file.relative_path)) continue;
                 file.is_ours = false;
                 job.all_regular_files = false;
                 changed = true;
             }
             for (job.padding) |*file| {
-                if (!try owners.mayBelongToAnother(0, job.root, file.relative_path)) continue;
+                if (!try owners.mayBelongToAnother(.restored_deletion, job.root, file.relative_path)) continue;
                 file.authorized = false;
                 changed = true;
             }
@@ -2747,7 +2750,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             const to = try topOf(scratch.allocator(), destination, files[0].relative_path);
             var owners = try self.collectFileClaimsLocked(&.{ from, to }, false);
             defer owners.deinit();
-            const owner = @intFromPtr(session);
+            const owner: file_owners.Owner = .of(session);
             for (files) |file| {
                 if (try owners.mayBelongToAnother(owner, source, file.relative_path)) return error.SharedMoveSource;
                 if (try owners.mayBelongToAnother(owner, destination, file.relative_path)) return error.SharedMoveDestination;
@@ -2768,7 +2771,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             if (session.session) |*loaded| {
                 const roots = ownershipRoots(session);
                 for (roots[0..3]) |root| {
-                    if (root.len > 0) other.removeFiles(@intFromPtr(session), root, loaded.manifest.files);
+                    if (root.len > 0) other.removeFiles(.of(session), root, loaded.manifest.files);
                 }
             }
             return candidates.scan(self.allocator, &other);
@@ -3140,7 +3143,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             }
             var owners = try self.collectCanonicalClaimsLocked(&.{}, false, scan);
             defer owners.deinit();
-            const owner = @intFromPtr(session);
+            const owner: file_owners.Owner = .of(session);
             for (job.files) |file| {
                 if (try owners.mayBelongToAnother(owner, job.src_root, file.relative_path)) return error.SharedMoveSource;
                 if (try owners.mayBelongToAnother(owner, job.dst_root, file.relative_path)) return error.SharedMoveDestination;
