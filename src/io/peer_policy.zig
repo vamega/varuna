@@ -1076,8 +1076,8 @@ pub fn completePieceDownload(self: anytype, slot: u16) void {
         const check = Hasher.check(piece_buf, hash, options);
         if (check.is_contradiction) stopContradictoryTorrent(self, peer.torrent_id, piece_index);
         if (check.valid) {
-            // Takes ownership of the buffer.
-            disk_io.startPieceWrite(self, peer.torrent_id, piece_index, slot, piece_buf);
+            // The write may fail at once, and gives the piece up then. That does
+            // nothing while somebody seems to download the piece.
             if (dp) |d| {
                 const dp_key = DownloadingPieceKey{ .torrent_id = d.torrent_id, .piece_index = d.piece_index };
                 _ = self.downloading_pieces.remove(dp_key);
@@ -1086,6 +1086,8 @@ pub fn completePieceDownload(self: anytype, slot: u16) void {
             }
             peer.piece_buf = null;
             peer.downloading_piece = null;
+            // Takes ownership of the buffer.
+            disk_io.startPieceWrite(self, peer.torrent_id, piece_index, slot, piece_buf);
         } else {
             // Hash mismatch -- release piece and free buffer
             if (dp) |d| {
@@ -2853,6 +2855,35 @@ test "a hybrid piece needs both hashes, and nobody is blamed if they contradict 
         try std.testing.expect(!fx.pt.in_progress.has(0));
         try std.testing.expect(!fx.pt.isPieceComplete(0));
     };
+}
+
+test "a piece that cannot be stored is free again, also without hasher threads" {
+    const allocator = std.testing.allocator;
+    const zeros: [16379]u8 = @splat(0);
+    const hello = "hello".* ++ zeros;
+    const torrent = try hybridTorrent(allocator, &hello, "hello");
+    defer allocator.free(torrent);
+    var fx = try V2Fixture.init(allocator, torrent);
+    defer fx.deinit(allocator);
+
+    const peer = &fx.el.peers[0];
+    peer.state = .active_recv_header;
+    peer.address = net.Address.initIp4(.{ 10, 0, 0, 1 }, 7000);
+    fx.el.markActivePeer(0);
+    try std.testing.expect(fx.pt.claimSpecificPiece(0));
+    const dp = try getOrCreateDownloadingPiece(fx.el, 0, 0, hello.len, 1);
+    peer.current_piece = 0;
+    peer.downloading_piece = dp;
+    peer.piece_buf = dp.buf;
+    addPeerToPiece(fx.el, dp, peer);
+    try std.testing.expect(dp.markBlockReceived(0, 0, peer.address, 0, &hello));
+
+    completePieceDownload(fx.el, 0);
+    try std.testing.expectEqual(error.FileNotOpen, fx.el.getTorrentContext(0).?.disk.failure.?.err);
+    try std.testing.expectEqual(0, fx.el.downloading_pieces.count());
+    try std.testing.expectEqual(0, fx.el.download_budget.assembling);
+    try std.testing.expectEqual(null, peer.downloading_piece);
+    try std.testing.expect(fx.pt.claimSpecificPiece(0));
 }
 
 test "a piece with more blocks than a block index can tell is refused" {
