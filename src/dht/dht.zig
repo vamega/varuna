@@ -557,8 +557,12 @@ pub const DhtEngine = struct {
 
     /// Seed the routing table from previously persisted nodes.
     pub fn loadPersistedNodes(self: *DhtEngine, nodes: []const NodeInfo) void {
+        const now = self.clock.now();
         for (nodes) |node| {
-            _ = self.table.addNode(node, node.last_seen);
+            // The clock may have been wrong then. A time in the future would
+            // count as recent until it comes.
+            const seen_at = if (node.last_seen < 0 or node.last_seen > now) 0 else node.last_seen;
+            _ = self.table.addNode(node, seen_at);
         }
         // If we loaded enough nodes, skip the slow bootstrap process
         if (self.table.nodeCount() >= 8) {

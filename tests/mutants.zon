@@ -4773,4 +4773,28 @@
         .old = "if (taken <= self.cap_bytes - self.used_bytes) {",
         .new = "if (taken >= len) {",
     },
+    .{
+        .name = "dht-saved-port-unchecked",
+        .file = "src/dht/persistence.zig",
+        .old = "std.math.cast(u16, sqlite.sqlite3_column_int64(stmt, 2)) orelse continue;",
+        .new = "@as(u16, @intCast(sqlite.sqlite3_column_int(stmt, 2)));",
+    },
+    .{
+        .name = "dht-saved-port-zero",
+        .file = "src/dht/persistence.zig",
+        .old = "            if (port == 0) continue;\n",
+        .new = "",
+    },
+    .{
+        .name = "dht-saved-time-overflows",
+        .file = "src/dht/routing_table.zig",
+        .old = "now -| since",
+        .new = "now - since",
+    },
+    .{
+        .name = "dht-saved-future-time-counts",
+        .file = "src/dht/dht.zig",
+        .old = " or node.last_seen > now",
+        .new = " or now < 0",
+    },
 }

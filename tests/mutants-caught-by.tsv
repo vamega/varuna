@@ -159,7 +159,11 @@ dht-queries-wait-for-old-clock	src.root	dht.dht.test.queries still time out when
 dht-query-overwritten	src.root	dht.dht.test.no query takes the place of another when the IDs go once around
 dht-restart-forgets-the-turns	tests.all	restore_test.test.a restart goes on with the DHT searches where the last run ended
 dht-resumed-torrent-waits-its-turn	tests.all	restore_test.test.a restart goes on with the DHT searches where the last run ended
+dht-saved-future-time-counts	src.root	dht.persistence.test.damaged DHT nodes in the database do not stop the daemon
 dht-saved-nodes-not-waited-for	tests.all	dht_bootstrap_test.test.saved nodes get a minute before the bootstrap nodes are asked
+dht-saved-port-unchecked	src.root	dht.persistence.test.damaged DHT nodes in the database do not stop the daemon
+dht-saved-port-zero	src.root	dht.persistence.test.damaged DHT nodes in the database do not stop the daemon
+dht-saved-time-overflows	src.root	dht.routing_table.test.times at the ends of their range do not overflow
 dht-search-goes-on-while-others-wait	tests.all	dht_many_torrents_test.test.many downloads without peers do not keep the others from their turn
 dht-searches-of-magnets-not-saved	tests.all	restore_test.test.a restart goes on with the DHT searches where the last run ended
 dht-searches-saved-at-exit-only	tests.all	restore_test.test.a restart goes on with the DHT searches where the last run ended

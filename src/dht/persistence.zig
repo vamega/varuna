@@ -234,7 +234,9 @@ pub const DhtPersistence = struct {
 
             const ip_text = sqlite.sqlite3_column_text(stmt, 1);
             if (ip_text == null) continue;
-            const port: u16 = @intCast(sqlite.sqlite3_column_int(stmt, 2));
+            // A damaged database may have any number here.
+            const port = std.math.cast(u16, sqlite.sqlite3_column_int64(stmt, 2)) orelse continue;
+            if (port == 0) continue;
             const last_seen = sqlite.sqlite3_column_int64(stmt, 3);
 
             // Parse IP address
@@ -384,4 +386,53 @@ test "DHT persistence saves after loading existing state" {
     try std.testing.expectEqual(@as(usize, 1), reloaded_nodes.len);
     try std.testing.expectEqualSlices(u8, &second_id, &reloaded_nodes[0].id);
     try std.testing.expectEqual(@as(u16, 6882), reloaded_nodes[0].address.getPort());
+}
+
+test "damaged DHT nodes in the database do not stop the daemon" {
+    const DhtEngine = @import("dht.zig").DhtEngine;
+    const Random = @import("../runtime/random.zig").Random;
+    const allocator = std.testing.allocator;
+    var db: ?*sqlite.Db = null;
+    try std.testing.expectEqual(sqlite.SQLITE_OK, sqlite.sqlite3_open_v2(
+        ":memory:",
+        &db,
+        sqlite.SQLITE_OPEN_READWRITE | sqlite.SQLITE_OPEN_CREATE | sqlite.SQLITE_OPEN_FULLMUTEX,
+        null,
+    ));
+    defer _ = sqlite.sqlite3_close(db.?);
+    var persistence = try DhtPersistence.init(db.?);
+    defer persistence.deinit();
+    // The last port is 6881 in its low 32 bits.
+    try std.testing.expectEqual(sqlite.SQLITE_OK, sqlite.sqlite3_exec(db.?,
+        \\INSERT INTO dht_nodes VALUES
+        \\(x'0100000000000000000000000000000000000000', '10.0.0.1', 6881, 999900),
+        \\(x'0200000000000000000000000000000000000000', '10.0.0.2', 70000, 999000),
+        \\(x'0300000000000000000000000000000000000000', '10.0.0.3', -1, 999000),
+        \\(x'0400000000000000000000000000000000000000', '10.0.0.4', 0, 999000),
+        \\(x'0500000000000000000000000000000000000000', '10.0.0.5', 4294974177, 999000),
+        \\(x'0600000000000000000000000000000000000000', '10.0.0.6', 6881, -9223372036854775808),
+        \\(x'0700000000000000000000000000000000000000', '10.0.0.7', 6881, 9223372036854775807)
+    , null, null, null));
+
+    const nodes = try persistence.loadNodes(allocator);
+    defer allocator.free(nodes);
+    try std.testing.expectEqual(3, nodes.len);
+    for (nodes) |node| {
+        try std.testing.expect(std.mem.findScalar(u8, &.{ 1, 6, 7 }, node.id[0]) != null);
+        try std.testing.expectEqual(6881, node.address.getPort());
+    }
+
+    var random = Random.simRandom(0x34);
+    const engine = try DhtEngine.create(allocator, &random, @splat(0));
+    defer allocator.destroy(engine);
+    defer engine.deinit();
+    engine.clock = .simAtSecs(1_000_000);
+    engine.loadPersistedNodes(nodes);
+    try std.testing.expectEqual(3, engine.nodeCount());
+    // Only the first one was seen lately.
+    try std.testing.expectEqual(1, engine.table.goodNodeCount(engine.clock.now()));
+    for (0..3) |_| {
+        engine.tick(engine.clock.now());
+        engine.clock.advance(5);
+    }
 }

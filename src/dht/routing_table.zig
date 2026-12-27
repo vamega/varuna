@@ -30,8 +30,13 @@ pub const NodeStatus = enum {
 /// Classify a node's status per BEP 5 section 2.
 pub fn classifyNode(n: *const NodeInfo, now: i64) NodeStatus {
     if (n.isBad()) return .bad;
-    if (n.ever_responded and (now - n.last_seen) < good_timeout_secs) return .good;
+    if (n.ever_responded and elapsedSecs(n.last_seen, now) < good_timeout_secs) return .good;
     return .questionable;
+}
+
+/// Never negative. Saved times may have any value, and the clock may go back.
+fn elapsedSecs(since: i64, now: i64) i64 {
+    return @max(now -| since, 0);
 }
 
 pub const KBucket = struct {
@@ -140,13 +145,10 @@ pub const KBucket = struct {
 
 pub const RoutingTable = struct {
     own_id: NodeId,
-    buckets: [160]KBucket,
+    buckets: [160]KBucket = @splat(.{}),
 
     pub fn init(own_id: NodeId) RoutingTable {
-        return .{
-            .own_id = own_id,
-            .buckets = @as([160]KBucket, @splat(KBucket{})),
-        };
+        return .{ .own_id = own_id };
     }
 
     /// Add a node to the routing table.
@@ -197,7 +199,7 @@ pub const RoutingTable = struct {
     pub fn needsRefresh(self: *const RoutingTable, now: i64) ?u8 {
         for (0..160) |i| {
             const bucket = &self.buckets[i];
-            if (bucket.count > 0 and (now - bucket.last_changed) >= refresh_interval_secs) {
+            if (bucket.count > 0 and elapsedSecs(bucket.last_changed, now) >= refresh_interval_secs) {
                 return @intCast(i);
             }
         }
@@ -508,4 +510,20 @@ test "node classification" {
         .failed_queries = 2,
     };
     try std.testing.expect(classifyNode(&bad_node, now) == .bad);
+}
+
+test "times at the ends of their range do not overflow" {
+    const now: i64 = 1_000_000;
+    var node: NodeInfo = .{ .id = @splat(1), .address = net.Address.initIp4(.{ 10, 0, 0, 1 }, 6881), .ever_responded = true };
+    var table = RoutingTable.init(@splat(0));
+    for ([_]i64{ std.math.minInt(i64), -1, 0 }) |time| {
+        node.last_seen = time;
+        _ = table.addNode(node, time);
+        try std.testing.expectEqual(.questionable, classifyNode(&node, now));
+        try std.testing.expect(table.needsRefresh(now) != null);
+    }
+    node.last_seen = std.math.maxInt(i64);
+    _ = table.addNode(node, node.last_seen);
+    try std.testing.expectEqual(.good, classifyNode(&node, -now));
+    try std.testing.expectEqual(null, table.needsRefresh(-now));
 }
