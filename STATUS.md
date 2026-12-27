@@ -5,6 +5,8 @@ Update it whenever a milestone lands, the near-term backlog changes, or a new op
 
 ## Done
 
+- [Bound the DHT peer store](progress-reports/2026-12-27-dht-bounded-store.md). Announces from other nodes take a table of fixed size, one address cannot push out the peers of others, and damaged rows in the DHT database are skipped.
+
 - [Distribution builds](docs/distribution.md) package the daemon, terminal client, control CLI, and torrent tools together. Linux uses static musl builds and macOS uses Apple's system library. See the [build notes](progress-reports/2026-12-26-distribution-bundles.md).
 
 - [WebAPI slot lifetimes](progress-reports/2026-12-27-rpc-client-slab.md) keep a connection's memory until its last callback, and fix a failed wait for `listen`, a reply without memory and the cap of the request arena.

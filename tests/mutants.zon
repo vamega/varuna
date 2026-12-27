@@ -4774,6 +4774,48 @@
         .new = "if (taken >= len) {",
     },
     .{
+        .name = "dht-new-engine-has-garbage",
+        .file = "src/dht/dht.zig",
+        .old = "const self = try allocator.create(DhtEngine);\n        self.initInPlace(allocator, random, own_id);",
+        .new = "const self = try allocator.create(DhtEngine);\n        self.initInPlace(allocator, random, own_id);\n        self.proxied_bootstrap = undefined;",
+    },
+    .{
+        .name = "dht-source-takes-any-number-of-places",
+        .file = "src/dht/peer_store.zig",
+        .old = "if (of_source == max_peers_per_source) return oldest_of_source.index;",
+        .new = "",
+    },
+    .{
+        .name = "dht-full-store-drops-the-oldest",
+        .file = "src/dht/peer_store.zig",
+        .old = "2 * @as(u32, held) + @intFromBool(is_own)",
+        .new = "0 * held",
+    },
+    .{
+        .name = "dht-full-torrent-drops-other-sources",
+        .file = "src/dht/peer_store.zig",
+        .old = "oldest_in_hash.offer(@intFromBool(is_own), number, index);",
+        .new = "oldest_in_hash.offer(0, number, index);",
+    },
+    .{
+        .name = "dht-ipv6-host-has-many-sources",
+        .file = "src/dht/peer_store.zig",
+        .old = "peer.in6.sa.addr[0..8]",
+        .new = "peer.in6.sa.addr[8..16]",
+    },
+    .{
+        .name = "dht-sweep-leaves-expired-peers",
+        .file = "src/dht/peer_store.zig",
+        .old = "var index = self.entries.len;",
+        .new = "var index = @min(self.entries.len, 16);",
+    },
+    .{
+        .name = "dht-peers-wait-for-old-clock",
+        .file = "src/dht/peer_store.zig",
+        .old = " and self.next_expiry <= latest",
+        .new = "",
+    },
+    .{
         .name = "dht-saved-port-unchecked",
         .file = "src/dht/persistence.zig",
         .old = "std.math.cast(u16, sqlite.sqlite3_column_int64(stmt, 2)) orelse continue;",

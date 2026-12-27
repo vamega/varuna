@@ -3,6 +3,7 @@ pub const dht = @import("dht.zig");
 pub const krpc = @import("krpc.zig");
 pub const lookup = @import("lookup.zig");
 pub const node_id = @import("node_id.zig");
+pub const peer_store = @import("peer_store.zig");
 pub const persistence = @import("persistence.zig");
 pub const routing_table = @import("routing_table.zig");
 pub const token = @import("token.zig");
@@ -23,6 +24,7 @@ test {
     _ = krpc;
     _ = lookup;
     _ = node_id;
+    _ = peer_store;
     _ = persistence;
     _ = routing_table;
     _ = token;

@@ -218,6 +218,7 @@ When adding daemon I/O, use the ring or event loop and run `zig build test-sysca
 See [docs/io_uring_static_violation_analysis.md](docs/io_uring_static_violation_analysis.md) for the static analysis of current and historical violations.
 
 ## Key Docs
+- [Bounded DHT peer store](progress-reports/2026-12-27-dht-bounded-store.md) - fixed table, limits for each source, and damaged DHT rows
 - [WebAPI slot lifetimes](progress-reports/2026-12-27-rpc-client-slab.md)
 - [Async lifetime handoff completion](progress-reports/2026-12-26-async-lifetimes-completion.md)
 - [Async memory safety audit](progress-reports/2026-12-26-memory-safety-audit.md)

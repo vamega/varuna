@@ -15,6 +15,17 @@ Use [STATUS.md](STATUS.md) for the running list of completed work, next work, an
 
 ## Decision Entries
 
+### 2026-12-27 Keep the peers of the DHT in one table of fixed size
+
+Anybody can announce any info-hash to a DHT node, so the store must have
+a limit that does not depend on what others send. Use one table of 4,096
+peers, allocated at the first announce, and scan it instead of keeping an
+index: there is nothing to keep consistent, and no choice of hashes makes
+a scan longer. An IPv4 address or an IPv6 /64 has at most 128 places. A
+full table takes places from the source that has the most, so that a flood
+does not push out nodes with few announces. See the
+[report](progress-reports/2026-12-27-dht-bounded-store.md).
+
 ### 2026-12-26 Make shutdown_timeout cover the whole stop
 
 Start one deadline at the first stop request and keep its I/O timer armed

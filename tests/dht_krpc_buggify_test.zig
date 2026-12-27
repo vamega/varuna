@@ -41,6 +41,7 @@ const testing = std.testing;
 const varuna = @import("varuna");
 const Clock = varuna.runtime.Clock;
 const krpc = varuna.dht.krpc;
+const PeerStore = varuna.dht.peer_store.PeerStore;
 const node_id = varuna.dht.node_id;
 const routing_table = varuna.dht.routing_table;
 const NodeId = node_id.NodeId;
@@ -1515,7 +1516,7 @@ test "R3: peer_store sweep removes expired entries" {
 
     // Advance the engine clock past the BEP 5 30-min TTL and sweep.
     const future = Clock.realClock().now() + 60 * 60;
-    engine.peer_store.sweep(testing.allocator, future);
+    engine.peer_store.sweep(future);
     try testing.expectEqual(@as(usize, 0), engine.peer_store.peerCount(info_hash));
     // The empty hash entry should have been reaped from the map too.
     try testing.expectEqual(@as(usize, 0), engine.peer_store.hashCount());
@@ -1524,8 +1525,7 @@ test "R3: peer_store sweep removes expired entries" {
 test "R3: peer_store FIFO eviction at per-hash capacity" {
     // Construct a peer-store directly so we can drive it past the cap
     // without burning 100 token round-trips through the engine.
-    const PeerStore = @TypeOf(@as(dht.DhtEngine, undefined).peer_store);
-    var store = PeerStore.init(testing.allocator);
+    var store: PeerStore = .{};
     defer store.deinit(testing.allocator);
 
     var info_hash: [20]u8 = undefined;
@@ -1537,7 +1537,7 @@ test "R3: peer_store FIFO eviction at per-hash capacity" {
     // Fill to capacity with unique addresses.
     for (0..cap) |i| {
         const addr = net.Address.initIp4(.{ 10, 0, 0, 0 }, @intCast(10000 + i));
-        store.announce(testing.allocator, info_hash, addr, now);
+        try store.announce(testing.allocator, info_hash, addr, now);
     }
     try testing.expectEqual(cap, store.peerCount(info_hash));
 
@@ -1545,7 +1545,7 @@ test "R3: peer_store FIFO eviction at per-hash capacity" {
     // count stays at cap. Use a distinct port range to make the new
     // entry obviously distinguishable.
     const newcomer = net.Address.initIp4(.{ 10, 0, 0, 0 }, 60000);
-    store.announce(testing.allocator, info_hash, newcomer, now);
+    try store.announce(testing.allocator, info_hash, newcomer, now);
     try testing.expectEqual(cap, store.peerCount(info_hash));
 
     // Encode values: the oldest (port 10000) must be gone, the
@@ -1568,8 +1568,7 @@ test "R3: peer_store FIFO eviction at per-hash capacity" {
 }
 
 test "R3: re-announce by same peer refreshes expiry, does not duplicate" {
-    const PeerStore = @TypeOf(@as(dht.DhtEngine, undefined).peer_store);
-    var store = PeerStore.init(testing.allocator);
+    var store: PeerStore = .{};
     defer store.deinit(testing.allocator);
 
     var info_hash: [20]u8 = undefined;
@@ -1577,18 +1576,105 @@ test "R3: re-announce by same peer refreshes expiry, does not duplicate" {
 
     const addr = net.Address.initIp4(.{ 11, 22, 33, 44 }, 2020);
     const now: i64 = 100;
-    store.announce(testing.allocator, info_hash, addr, now);
-    store.announce(testing.allocator, info_hash, addr, now + 60);
+    try store.announce(testing.allocator, info_hash, addr, now);
+    try store.announce(testing.allocator, info_hash, addr, now + 60);
     try testing.expectEqual(@as(usize, 1), store.peerCount(info_hash));
 
     // After the original TTL would have expired but before the refresh
     // TTL, the entry must still be present.
     const after_orig_ttl = now + PeerStore.ttl_secs + 1;
-    store.sweep(testing.allocator, after_orig_ttl);
+    store.sweep(after_orig_ttl);
     try testing.expectEqual(@as(usize, 1), store.peerCount(info_hash));
 
     // After the refresh TTL, it should be gone.
     const after_refresh_ttl = now + 60 + PeerStore.ttl_secs + 1;
-    store.sweep(testing.allocator, after_refresh_ttl);
+    store.sweep(after_refresh_ttl);
     try testing.expectEqual(@as(usize, 0), store.peerCount(info_hash));
+}
+
+/// Announces with a new info-hash each.
+const Flood = struct {
+    engine: *dht.DhtEngine,
+    sent: u32 = 0,
+
+    fn announce(engine: *dht.DhtEngine, sender: net.Address, info_hash: [20]u8, token: []const u8) !void {
+        var buf: [512]u8 = undefined;
+        const len = try krpc.encodeAnnouncePeerQuery(&buf, 1, @splat(0x55), info_hash, 6881, token, true);
+        engine.handleIncoming(buf[0..len], sender);
+        drainAndFree(engine);
+    }
+
+    fn tokenOf(engine: *dht.DhtEngine, sender: net.Address) ![8]u8 {
+        const token = (try primeTokenFor(engine, sender, @splat(0)))[0..8].*;
+        drainAndFree(engine);
+        return token;
+    }
+
+    fn send(self: *Flood, sender: net.Address, count: u32) !void {
+        const token = try tokenOf(self.engine, sender);
+        for (0..count) |_| {
+            var info_hash: [20]u8 = @splat(0xF0);
+            std.mem.writeInt(u32, info_hash[0..4], self.sent, .big);
+            self.sent += 1;
+            try announce(self.engine, sender, info_hash, &token);
+        }
+    }
+};
+
+/// Each has its own address and torrent.
+const HonestPeers = struct {
+    const hashes = 20;
+
+    fn hashOf(i: usize) [20]u8 {
+        return @splat(@intCast(i + 1));
+    }
+
+    fn announce(engine: *dht.DhtEngine) !void {
+        for (0..hashes) |i| {
+            const sender = net.Address.initIp4(.{ 10, 1, 0, @intCast(i) }, 6881);
+            try Flood.announce(engine, sender, hashOf(i), &try Flood.tokenOf(engine, sender));
+        }
+    }
+
+    fn expectAll(engine: *dht.DhtEngine) !void {
+        for (0..hashes) |i| try testing.expectEqual(1, engine.peer_store.peerCount(hashOf(i)));
+    }
+};
+
+test "announces from one address do not fill the memory or drop the peers of others" {
+    var engine = dht.DhtEngine.init(testing.allocator, &test_rng, testNodeId());
+    defer engine.deinit();
+    engine.clock = .simAtSecs(1_000_000);
+    try HonestPeers.announce(&engine);
+
+    var flood: Flood = .{ .engine = &engine };
+    try flood.send(.initIp4(.{ 203, 0, 113, 1 }, 6881), 20_000);
+    try testing.expect(engine.peer_store.hashCount() < PeerStore.max_peers);
+    try HonestPeers.expectAll(&engine);
+}
+
+test "announces from many addresses do not fill the memory or drop the peers of others" {
+    var engine = dht.DhtEngine.init(testing.allocator, &test_rng, testNodeId());
+    defer engine.deinit();
+    engine.clock = .simAtSecs(1_000_000);
+    try HonestPeers.announce(&engine);
+
+    var flood: Flood = .{ .engine = &engine };
+    for (0..200) |i| try flood.send(.initIp4(.{ 203, 0, 113, @intCast(i) }, 6881), 100);
+    try testing.expect(engine.peer_store.hashCount() <= PeerStore.max_peers);
+    try HonestPeers.expectAll(&engine);
+}
+
+test "one tick forgets all announces that expired" {
+    var engine = dht.DhtEngine.init(testing.allocator, &test_rng, testNodeId());
+    defer engine.deinit();
+    engine.clock = .simAtSecs(1_000_000);
+    var flood: Flood = .{ .engine = &engine };
+    for (0..200) |i| try flood.send(.initIp4(.{ 203, 0, 113, @intCast(i) }, 6881), 100);
+    engine.clock.advance(30 * 60 - 1);
+    engine.tick(engine.clock.now());
+    try testing.expect(engine.peer_store.hashCount() > 0);
+    engine.clock.advance(1);
+    engine.tick(engine.clock.now());
+    try testing.expectEqual(0, engine.peer_store.hashCount());
 }

@@ -86,7 +86,8 @@ fn addressPort(addr: *const net.Address) ?u16 {
     };
 }
 
-fn ipv4Bytes(addr: *const net.Address) ?[4]u8 {
+/// Also for an IPv4-mapped IPv6 address.
+pub fn ipv4Bytes(addr: *const net.Address) ?[4]u8 {
     return switch (addr.any.family) {
         posix.AF.INET => @bitCast(addr.in.sa.addr),
         posix.AF.INET6 => ipv4MappedBytes(addr),

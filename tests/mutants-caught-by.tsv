@@ -140,19 +140,24 @@ dht-dead-nodes-asked-first	src.root	dht.routing_table.test.findClosest puts node
 dht-engine-used-after-exit	tests.all	event_loop_health_test.test.a DHT message that arrives during the exit does not reach the engine
 dht-few-searches-at-high-speed	tests.all	dht_many_torrents_test.test.many downloads without peers do not keep the others from their turn
 dht-few-torrents-send-more	tests.all	dht_many_torrents_test.test.more torrents than fit in one round take turns, and send no more packets
+dht-full-store-drops-the-oldest	src.root	dht.peer_store.test.a full store takes places from the source with the most
+dht-full-torrent-drops-other-sources	src.root	dht.peer_store.test.a source takes at most one place in a full torrent
 dht-future-search-counts	src.root	dht.dht.test.torrents of the last run go on in the order in which they waited
 dht-gone-search-still-waits	tests.all	dht_many_torrents_test.test.torrents may go while their searches wait to send
 dht-hybrid-saved-after-one-swarm	src.root	dht.dht.test.torrents of the last run go on in the order in which they waited
 dht-integration-makes-old-torrents-new	src.root	dht.dht.test.torrents of the last run go on in the order in which they waited
+dht-ipv6-host-has-many-sources	src.root	dht.peer_store.test.the addresses of one IPv6 network are one source
 dht-keeps-a-stopped-torrent	tests.all	magnet_test.test.the DHT knows the active public torrents, and which of them want peers
 dht-late-answer-for-another-torrent	tests.all	dht_many_torrents_test.test.a late answer to a search that ended gives no peers to the next one
 dht-lost-nodes-not-noticed	tests.all	dht_bootstrap_test.test.a daemon that lost all its nodes finds new ones
+dht-new-engine-has-garbage	src.root	dht.dht.test.a new engine on the heap waits for no answer through a proxy
 dht-new-node-id-stops-search	src.root	dht.dht.test.a search ends when a node answers with another ID
 dht-new-torrents-always-first	tests.all	dht_many_torrents_test.test.new torrents do not keep the others from their turn
 dht-no-packets-accepted	src.root	config.test.senseless DHT speeds are refused
 dht-packets-in-one-burst	tests.all	dht_many_torrents_test.test.the speed follows the number of torrents
 dht-peerless-torrents-always-first	tests.all	dht_many_torrents_test.test.many downloads without peers do not keep the others from their turn
 dht-peerless-torrents-wait-as-long	tests.all	dht_many_torrents_test.test.more torrents than fit in one round take turns, and send no more packets
+dht-peers-wait-for-old-clock	src.root	dht.peer_store.test.peers expire after a clock that is set back
 dht-queries-lost-when-more-wait	src.root	dht.dht.test.DHT lookup does not queue untracked packet when pending table is full
 dht-queries-take-more-and-more-room	src.root	dht.dht.test.queries are found while their number grows and the IDs start again
 dht-queries-wait-for-old-clock	src.root	dht.dht.test.queries still time out when the clock is set back
@@ -167,9 +172,11 @@ dht-saved-time-overflows	src.root	dht.routing_table.test.times at the ends of th
 dht-search-goes-on-while-others-wait	tests.all	dht_many_torrents_test.test.many downloads without peers do not keep the others from their turn
 dht-searches-of-magnets-not-saved	tests.all	restore_test.test.a restart goes on with the DHT searches where the last run ended
 dht-searches-saved-at-exit-only	tests.all	restore_test.test.a restart goes on with the DHT searches where the last run ended
+dht-source-takes-any-number-of-places	src.root	dht.peer_store.test.one source gives up its own oldest announce
 dht-speed-does-not-follow	src.root	dht.dht.test.DhtEngine announcePeer fans out to v1 and v2 hashes
 dht-speed-forgets-extra-turns	tests.all	dht_many_torrents_test.test.many downloads without peers do not keep the others from their turn
 dht-speed-without-maximum	tests.all	dht_many_torrents_test.test.the user limits the speed
+dht-sweep-leaves-expired-peers	src.root	dht.peer_store.test.one sweep removes all peers that expired and no others
 dht-token-in-a-copy	src.root	dht.lookup.test.the token of a node lies in the lookup
 dht-waiting-search-forgotten	tests.all	dht_many_torrents_test.test.every torrent is searched again and again, in turn
 dht-without-packet-limit	tests.all	dht_many_torrents_test.test.more torrents than fit in one round take turns, and send no more packets
