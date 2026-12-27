@@ -124,20 +124,24 @@ pub const BanList = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
 
-        const key = addrToKey(addr);
-        const gop = try self.banned_ips.getOrPut(key);
+        // The copy comes first: a failure after `getOrPut` would leave an
+        // entry without a value, or one whose old reason is already freed.
+        const owned_reason: ?[]const u8 = if (reason) |r| try self.allocator.dupe(u8, r) else null;
+        errdefer if (owned_reason) |r| self.allocator.free(r);
+
+        const gop = try self.banned_ips.getOrPut(addrToKey(addr));
         if (gop.found_existing) {
             // Update reason if provided
-            if (reason) |r| {
+            if (owned_reason) |r| {
                 if (gop.value_ptr.reason) |old_r| self.allocator.free(old_r);
-                gop.value_ptr.reason = try self.allocator.dupe(u8, r);
+                gop.value_ptr.reason = r;
             }
             return false;
         }
 
         gop.value_ptr.* = .{
             .source = source,
-            .reason = if (reason) |r| try self.allocator.dupe(u8, r) else null,
+            .reason = owned_reason,
             .created_at = Clock.realClock().now(),
         };
         self.generation += 1;
@@ -152,14 +156,15 @@ pub const BanList = struct {
         defer self.mutex.unlock();
 
         const key = addrToKey(addr);
-        const gop = try self.banned_ips.getOrPut(key);
-        if (gop.found_existing) return false;
+        if (self.banned_ips.contains(key)) return false;
 
-        gop.value_ptr.* = .{
+        const owned_reason: ?[]const u8 = if (reason) |r| try self.allocator.dupe(u8, r) else null;
+        errdefer if (owned_reason) |r| self.allocator.free(r);
+        try self.banned_ips.putNoClobber(key, .{
             .source = source,
-            .reason = if (reason) |r| try self.allocator.dupe(u8, r) else null,
+            .reason = owned_reason,
             .created_at = created_at orelse Clock.realClock().now(),
-        };
+        });
         self.generation += 1;
         return true;
     }
@@ -290,6 +295,7 @@ pub const BanList = struct {
                 allocator.dupe(u8, r) catch null
             else
                 null;
+            errdefer if (reason_copy) |r| allocator.free(r);
             try result.append(allocator, .{
                 .ip_str = ip_str,
                 .source = entry.value_ptr.source,
@@ -317,7 +323,11 @@ pub const BanList = struct {
         for (self.ipv4_ranges.items) |r| {
             const start_str = formatIpv4(allocator, r.start) catch continue;
             errdefer allocator.free(start_str);
-            const end_str = formatIpv4(allocator, r.end) catch continue;
+            const end_str = formatIpv4(allocator, r.end) catch {
+                allocator.free(start_str);
+                continue;
+            };
+            errdefer allocator.free(end_str);
             try result.append(allocator, .{
                 .start_str = start_str,
                 .end_str = end_str,
@@ -328,7 +338,11 @@ pub const BanList = struct {
         for (self.ipv6_ranges.items) |r| {
             const start_str = formatIpv6(allocator, r.start) catch continue;
             errdefer allocator.free(start_str);
-            const end_str = formatIpv6(allocator, r.end) catch continue;
+            const end_str = formatIpv6(allocator, r.end) catch {
+                allocator.free(start_str);
+                continue;
+            };
+            errdefer allocator.free(end_str);
             try result.append(allocator, .{
                 .start_str = start_str,
                 .end_str = end_str,
@@ -868,6 +882,97 @@ test "listBans returns snapshot" {
     try std.testing.expectEqual(@as(usize, 1), bans.len);
     try std.testing.expectEqualStrings("192.168.1.1", bans[0].ip_str);
     try std.testing.expectEqualStrings("test reason", bans[0].reason.?);
+}
+
+test "a ban that runs out of memory adds nothing" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var bl = BanList.init(failing.allocator());
+    defer bl.deinit();
+
+    // The table has room for more after this, so only a reason needs memory.
+    _ = try bl.banIp(BanList.parseIpStr("10.0.0.1").?, null, .manual);
+    const generation = bl.generation;
+
+    failing.fail_index = failing.alloc_index;
+    try std.testing.expectError(error.OutOfMemory, bl.banIp(BanList.parseIpStr("10.0.0.2").?, "reason", .manual));
+    try std.testing.expectError(error.OutOfMemory, bl.banIpStr("10.0.0.3", "reason", .manual, null));
+    failing.fail_index = std.math.maxInt(usize);
+
+    try std.testing.expect(!bl.isBanned(BanList.parseIpStr("10.0.0.2").?));
+    try std.testing.expect(!bl.isBanned(BanList.parseIpStr("10.0.0.3").?));
+    try std.testing.expectEqual(@as(usize, 1), bl.ruleCount());
+    try std.testing.expectEqual(generation, bl.generation);
+}
+
+test "a ban that runs out of memory keeps its old reason" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var bl = BanList.init(failing.allocator());
+    defer bl.deinit();
+
+    const addr = BanList.parseIpStr("10.0.0.1").?;
+    _ = try bl.banIp(addr, "old reason", .manual);
+
+    failing.fail_index = failing.alloc_index;
+    try std.testing.expectError(error.OutOfMemory, bl.banIp(addr, "new reason", .manual));
+    failing.fail_index = std.math.maxInt(usize);
+    try std.testing.expectEqualStrings("old reason", bl.banned_ips.get(BanList.addrToKey(addr)).?.reason.?);
+
+    try std.testing.expect(!try bl.banIp(addr, "new reason", .manual));
+    try std.testing.expectEqualStrings("new reason", bl.banned_ips.get(BanList.addrToKey(addr)).?.reason.?);
+    // A ban by text never replaces one.
+    try std.testing.expect(!try bl.banIpStr("10.0.0.1", "other reason", .ipfilter, 1));
+    try std.testing.expectEqualStrings("new reason", bl.banned_ips.get(BanList.addrToKey(addr)).?.reason.?);
+}
+
+fn banForTest(allocator: std.mem.Allocator) !void {
+    var bl = BanList.init(allocator);
+    defer bl.deinit();
+    const addr = BanList.parseIpStr("10.0.0.1").?;
+    _ = try bl.banIp(addr, "one", .manual);
+    _ = try bl.banIp(addr, "two", .manual);
+    _ = try bl.banIp(BanList.parseIpStr("2001:db8::1").?, "three", .ipfilter);
+    _ = try bl.banIpStr("10.0.0.2", "four", .manual, 1);
+    _ = try bl.banIpStr("10.0.0.2", "five", .manual, 2);
+    _ = try bl.banIpStr("10.0.0.3", null, .manual, 3);
+    try std.testing.expectEqualStrings("two", bl.banned_ips.get(BanList.addrToKey(addr)).?.reason.?);
+    try std.testing.expectEqual(@as(usize, 4), bl.ruleCount());
+}
+
+test "bans free what they own after any allocation failure" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, banForTest, .{});
+}
+
+test "a list of the bans leaks nothing after any allocation failure" {
+    var bl = BanList.init(std.testing.allocator);
+    defer bl.deinit();
+    _ = try bl.banIp(BanList.parseIpStr("10.0.0.1").?, "one", .manual);
+    _ = try bl.banIp(BanList.parseIpStr("2001:db8::1").?, "two", .manual);
+    try bl.banCidr("10.1.0.0/16", .manual);
+    try bl.banCidr("10.2.0.0/16", .ipfilter);
+    try bl.banCidr("2001:db8:1::/48", .manual);
+
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index, .resize_fail_index = 0 });
+        const allocator = failing.allocator();
+        if (bl.listBans(allocator)) |bans| {
+            for (bans) |info| {
+                allocator.free(info.ip_str);
+                if (info.reason) |r| allocator.free(r);
+            }
+            allocator.free(bans);
+        } else |_| {}
+        if (bl.listRanges(allocator)) |ranges| {
+            for (ranges) |info| {
+                allocator.free(info.start_str);
+                allocator.free(info.end_str);
+            }
+            allocator.free(ranges);
+        } else |_| {}
+        try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+        if (!failing.has_induced_failure) break;
+    }
+    try std.testing.expect(fail_index > 10);
 }
 
 test "setBannedIpsFromString replaces manual bans" {

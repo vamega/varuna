@@ -4599,4 +4599,46 @@
         .old = "if (piece_length > max_piece_length) return error.PieceLengthTooLarge;",
         .new = "",
     },
+    .{
+        .name = "ban-copies-reason-after-insert",
+        .file = "src/net/ban_list.zig",
+        .old = "        const owned_reason: ?[]const u8 = if (reason) |r| try self.allocator.dupe(u8, r) else null;\n        errdefer if (owned_reason) |r| self.allocator.free(r);\n",
+        .new = "",
+    },
+    .{
+        .name = "ban-copies-reason-after-insert",
+        .file = "src/net/ban_list.zig",
+        .old = "if (owned_reason) |r| {\n                if (gop.value_ptr.reason) |old_r| self.allocator.free(old_r);\n                gop.value_ptr.reason = r;",
+        .new = "if (reason) |r| {\n                if (gop.value_ptr.reason) |old_r| self.allocator.free(old_r);\n                gop.value_ptr.reason = try self.allocator.dupe(u8, r);",
+    },
+    .{
+        .name = "ban-copies-reason-after-insert",
+        .file = "src/net/ban_list.zig",
+        .old = ".reason = owned_reason,",
+        .new = ".reason = if (reason) |r| try self.allocator.dupe(u8, r) else null,",
+    },
+    .{
+        .name = "ban-reason-leaks-on-full-table",
+        .file = "src/net/ban_list.zig",
+        .old = "errdefer if (owned_reason) |r| self.allocator.free(r);",
+        .new = "",
+    },
+    .{
+        .name = "ban-list-leaks-reason-copy",
+        .file = "src/net/ban_list.zig",
+        .old = "errdefer if (reason_copy) |r| allocator.free(r);",
+        .new = "",
+    },
+    .{
+        .name = "ban-ranges-leak-start",
+        .file = "src/net/ban_list.zig",
+        .old = "catch {\n                allocator.free(start_str);\n                continue;\n            };",
+        .new = "catch continue;",
+    },
+    .{
+        .name = "ban-ranges-leak-end",
+        .file = "src/net/ban_list.zig",
+        .old = "errdefer allocator.free(end_str);",
+        .new = "",
+    },
 }

@@ -32,9 +32,14 @@ api-server-freed-in-flight	tests.all	rpc_server_sim_test.test.nothing uses the s
 api-unusable-interface-accepted	src.root	rpc.listen_places.test.settings that can never work are refused, and the reason says which
 api-wider-not-noticed	src.root	rpc.listen_places.test.the warnings are for the right settings
 bad-piece-blamed-on-empty-slot	tests.all	peer_rules_test.test.a peer that sent all of a bad piece may leave before its hash is known
+ban-copies-reason-after-insert	src.root	net.ban_list.test.a ban that runs out of memory adds nothing
+ban-list-leaks-reason-copy	src.root	net.ban_list.test.a list of the bans leaks nothing after any allocation failure
 ban-of-bad-peer-lost-at-the-end	tests.all	restore_test.test.a peer that sent bad data stays banned
 ban-of-bad-peer-not-saved	tests.all	restore_test.test.a peer that sent bad data stays banned
 ban-only-by-the-last-range	src.root	net.ban_list.test.a range that starts later does not hide a longer one
+ban-ranges-leak-end	src.root	net.ban_list.test.a list of the bans leaks nothing after any allocation failure
+ban-ranges-leak-start	src.root	net.ban_list.test.a list of the bans leaks nothing after any allocation failure
+ban-reason-leaks-on-full-table	src.root	net.ban_list.test.bans free what they own after any allocation failure
 banned-peer-kept-on-other-torrents	tests.all	peer_rules_test.test.a banned peer loses its other connections too
 bencode-dict-depth-off1	src.root	torrent.bencode.test.containers may nest to the limit and no deeper
 bencode-encoder-drops-empty-keys	tests.properties.all	bencode.test.encoded bencode parses to the same value
