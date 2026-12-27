@@ -48,6 +48,10 @@ test "EpollPosixIO cancel on registered recv before data delivers OperationCance
     try network.cancelRecv();
 }
 
+test "EpollPosixIO accepts a completion again after a submission without memory" {
+    try network.resubmitAfterNoMemory();
+}
+
 test "EpollPosixIO socket op produces a non-blocking fd" {
     try network.nonblockingSocket();
 }

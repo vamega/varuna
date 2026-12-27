@@ -356,6 +356,58 @@ pub fn Checks(comptime IO: type) type {
             try testing.expectEqual(@as(?anyerror, error.OperationCanceled), counter.last_recv_err);
         }
 
+        /// A submission that fails for lack of memory must leave its
+        /// completion free, so that the caller can submit it again.
+        pub fn resubmitAfterNoMemory() !void {
+            const Kind = enum { timeout, recv, poll };
+            const Fired = struct {
+                count: u32 = 0,
+                failed: bool = false,
+
+                fn done(ud: ?*anyopaque, _: *Completion, result: Result) CallbackAction {
+                    const self: *@This() = @ptrCast(@alignCast(ud.?));
+                    self.count += 1;
+                    switch (result) {
+                        .timeout => |r| r catch {
+                            self.failed = true;
+                        },
+                        .recv => |r| self.failed = (r catch 0) != 1,
+                        .poll => |r| _ = r catch {
+                            self.failed = true;
+                        },
+                        else => self.failed = true,
+                    }
+                    return .disarm;
+                }
+            };
+            inline for (comptime std.enums.values(Kind)) |kind| {
+                var failing: testing.FailingAllocator = .init(testing.allocator, .{});
+                // No room for timers, so that the first one allocates.
+                var io = try IO.init(failing.allocator(), .{ .max_completions = 0 });
+                defer io.deinit();
+                const fds = try makeSocketpairNonBlocking();
+                defer posix.close(fds[0]);
+                defer posix.close(fds[1]);
+
+                var fired: Fired = .{};
+                var buf: [1]u8 = undefined;
+                var c: Completion = .{};
+                for ([_]bool{ true, false }) |no_memory| {
+                    failing.fail_index = if (no_memory) failing.alloc_index else std.math.maxInt(usize);
+                    const submitted = switch (kind) {
+                        .timeout => io.timeout(.{ .ns = 1 }, &c, &fired, Fired.done),
+                        .recv => io.recv(.{ .fd = fds[1], .buf = &buf }, &c, &fired, Fired.done),
+                        .poll => io.poll(.{ .fd = fds[1], .events = posix.POLL.IN }, &c, &fired, Fired.done),
+                    };
+                    if (no_memory) try testing.expectError(error.OutOfMemory, submitted) else try submitted;
+                }
+                try testing.expectEqual(1, try posix.write(fds[0], "x"));
+                while (fired.count == 0) try io.tick(1);
+                try testing.expectEqual(1, fired.count);
+                try testing.expect(!fired.failed);
+            }
+        }
+
         pub fn nonblockingSocket() !void {
             var io = try IO.init(testing.allocator, .{});
             defer io.deinit();

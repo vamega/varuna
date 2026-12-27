@@ -47,6 +47,10 @@ test "EpollMmapIO cancel on registered recv before data delivers OperationCancel
     try network.cancelRecv();
 }
 
+test "EpollMmapIO accepts a completion again after a submission without memory" {
+    try network.resubmitAfterNoMemory();
+}
+
 test "EpollMmapIO socket op produces a non-blocking fd" {
     try network.nonblockingSocket();
 }

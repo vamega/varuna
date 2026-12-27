@@ -807,7 +807,10 @@ pub const EpollPosixIO = struct {
             std.math.maxInt(u64);
         epollState(c).deadline_ns = deadline;
 
-        try self.timers.push(c);
+        self.timers.push(c) catch |err| {
+            epollState(c).in_flight = false;
+            return err;
+        };
         self.active += 1;
     }
 
@@ -1015,7 +1018,10 @@ pub const EpollPosixIO = struct {
     fn registerFd(self: *EpollPosixIO, c: *Completion, fd: posix.fd_t, events: u32) !void {
         _ = events;
         const interest = fdInterestForCompletion(c);
-        const gop = try self.fd_registrations.getOrPut(fd);
+        const gop = self.fd_registrations.getOrPut(fd) catch |err| {
+            epollState(c).in_flight = false;
+            return err;
+        };
         if (!gop.found_existing) gop.value_ptr.* = .{};
         const reg = gop.value_ptr;
 
