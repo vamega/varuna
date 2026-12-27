@@ -10,20 +10,27 @@ announce-query-in-the-fragment	tests.properties.all	links.test.a tracker gets th
 announce-without-interval	src.root	daemon.torrent_session.test.periodic announce due time follows effective interval
 announce-wrong-left	tests.properties.all	links.test.a tracker gets the fields of an announce as they are
 any-spelling-of-all	tests.all	api_categories_test.test.only the exact word all selects every torrent
+api-answer-without-memory-leaks-body	tests.all	rpc_server_sim_test.test.a connection is closed when its answer finds no memory
+api-answer-without-memory-strands-client	tests.all	rpc_server_sim_test.test.a connection is closed when its answer finds no memory
 api-body-not-awaited	tests.all	rpc_server_sim_test.test.a request that comes during a large answer is answered next
 api-client-asks-all-addresses	src.root	config.test.the WebAPI settings take one string or a list
 api-client-asks-the-first-address	src.root	config.test.the WebAPI settings take one string or a list
+api-client-closed-twice	tests.all	rpc_server_sim_test.test.nothing uses the server after deinit
+api-client-freed-in-flight	src.root	rpc.server.test.api server handles request via io_uring
+api-closing-slot-reused	tests.all	rpc_server_sim_test.test.a closing connection keeps its slot until the kernel is done
 api-device-only-means-loopback-address	src.root	rpc.listen_places.test.the WebAPI listens where both settings allow it
 api-device-setting-of-one-string-lost	src.root	config.test.the WebAPI settings take one string or a list
 api-forgets-chunk-framing	tests.all	rpc_server_sim_test.test.a chunked request keeps its body and the next request separate
 api-later-listener-does-not-accept	tests.all	bound_socket_test.test.the WebAPI listens at its own places, each as soon as it exists
 api-leaves-nagle-enabled	tests.all	rpc_server_stress_test.test.ApiServer enables TCP_NODELAY before the first reply
 api-link-local-without-interface	src.root	rpc.listen_places.test.settings that can never work are refused, and the reason says which
+api-listen-wait-freed-in-flight	tests.all	rpc_server_sim_test.test.a listen survives a tick error until its completion
 api-listens-on-all-addresses	tests.all	bound_socket_test.test.the WebAPI listens at its own places, each as soon as it exists
 api-listens-on-all-interfaces	tests.all	bound_socket_test.test.the WebAPI listens at its own places, each as soon as it exists
 api-loopback-address-on-any-interface	src.root	rpc.listen_places.test.the WebAPI listens where both settings allow it
 api-loopback-counts-as-remote	src.root	rpc.listen_places.test.the warnings are for the right settings
 api-missing-place-stops-the-daemon	tests.all	bound_socket_test.test.the WebAPI listens at its own places, each as soon as it exists
+api-pause-outlives-client	tests.all	rpc_server_sim_test.test.a lost interface ends its connections once and only then frees their memory
 api-place-twice	src.root	rpc.listen_places.test.the WebAPI listens where both settings allow it
 api-places-never-retried	tests.all	bound_socket_test.test.the WebAPI listens at its own places, each as soon as it exists
 api-places-retried-only-with-bind-device	tests.all	bound_socket_test.test.without the VPN nothing leaves the daemon, and afterwards everything works again
@@ -513,6 +520,7 @@ rpc-failed-pause-drops-the-rest	tests.all	rpc_server_sim_test.test.all torrents 
 rpc-page-ignores-moving-filter	tests.all	api_categories_test.test.torrents info filters private stalled torrents before sorting a page
 rpc-page-ignores-offset	tests.all	api_categories_test.test.torrents info pages preserve hash order and offset boundaries
 rpc-page-scans-past-matches	tests.all	api_categories_test.test.torrents info stops after filling a filtered page and skips deleted rows during a stream
+rpc-retains-completed-response	src.root	rpc.server.test.finishing a response releases its spill before slot reuse
 rpc-sync-flush-small-fragments	tests.all	rpc_server_sim_test.test.maindata coalesces small deltas and streams large replies
 same-file-twice-in-the-layers	src.root	torrent.create.test.each file of a padded torrent starts at a piece
 saved-doubt-ignored	tests.all	restore_test.test.pieces in doubt are read again, and only those

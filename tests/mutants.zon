@@ -4714,6 +4714,48 @@
         .new = "",
     },
     .{
+        .name = "api-client-closed-twice",
+        .file = "src/rpc/server.zig",
+        .old = "            client.state = .closing;\n            const fd = client.fd;\n            client.fd = -1;\n            self.closeFd(fd);\n",
+        .new = "            self.closeFd(client.fd);\n            client.state = .closing;\n            client.fd = -1;\n",
+    },
+    .{
+        .name = "api-client-freed-in-flight",
+        .file = "src/rpc/server.zig",
+        .old = "if (op.in_flight) return;",
+        .new = "if (op.in_flight and self.clients.len == 0) return;",
+    },
+    .{
+        .name = "api-closing-slot-reused",
+        .file = "src/rpc/server.zig",
+        .old = "if (client.state == .free) {",
+        .new = "if (client.fd < 0) {",
+    },
+    .{
+        .name = "api-pause-outlives-client",
+        .file = "src/rpc/server.zig",
+        .old = "            self.cancelPause(slot);\n            self.releaseClient(slot);",
+        .new = "            self.releaseClient(slot);",
+    },
+    .{
+        .name = "api-listen-wait-freed-in-flight",
+        .file = "src/rpc/server.zig",
+        .old = "wait.abandoned = true;",
+        .new = "self.allocator.destroy(wait);",
+    },
+    .{
+        .name = "api-answer-without-memory-strands-client",
+        .file = "src/rpc/server.zig",
+        .old = "self.startResponse(slot, response) catch self.closeClient(slot);",
+        .new = "self.startResponse(slot, response) catch {};",
+    },
+    .{
+        .name = "api-answer-without-memory-leaks-body",
+        .file = "src/rpc/server.zig",
+        .old = "            errdefer if (owned_body) |owned| {\n                if (!owned",
+        .new = "            errdefer if (owned_body) |owned| {\n                if (owned.len == 0 and !owned",
+    },
+    .{
         .name = "request-arena-shrink-refunds-slab",
         .file = "src/rpc/scratch.zig",
         .old = "self.used_bytes = spilled + self.fba.end_index;",

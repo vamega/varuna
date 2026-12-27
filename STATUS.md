@@ -7,6 +7,8 @@ Update it whenever a milestone lands, the near-term backlog changes, or a new op
 
 - [Distribution builds](docs/distribution.md) package the daemon, terminal client, control CLI, and torrent tools together. Linux uses static musl builds and macOS uses Apple's system library. See the [build notes](progress-reports/2026-12-26-distribution-bundles.md).
 
+- [WebAPI slot lifetimes](progress-reports/2026-12-27-rpc-client-slab.md) keep a connection's memory until its last callback, and fix a failed wait for `listen`, a reply without memory and the cap of the request arena.
+
 - [Async lifetime handoff completion](progress-reports/2026-12-26-async-lifetimes-completion.md) fixes peer teardown, cache release, failed waits, simulation coverage, persistence status and shutdown buffer ownership.
 
 - [Async memory safety audit](progress-reports/2026-12-26-memory-safety-audit.md) identified peer removal and cache release failures under allocation pressure.

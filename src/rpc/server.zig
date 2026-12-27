@@ -52,6 +52,8 @@ const ClientOp = struct {
     server: *anyopaque = undefined,
     slot: u8 = 0,
     gen: u32 = 0,
+    /// From the submit until the callback, the slot must stay as it is.
+    in_flight: bool = false,
 };
 
 /// HTTP API server running on the shared io_interface backend.
@@ -152,19 +154,35 @@ pub fn ApiServerOf(comptime IO: type) type {
             errdefer self.io.closeSocket(fd);
 
             const Wait = struct {
+                allocator: std.mem.Allocator,
+                completion: io_interface.Completion = .{},
                 result: ?anyerror!void = null,
+                /// Nobody waits any more, so the callback frees it.
+                abandoned: bool = false,
 
                 fn cb(userdata: ?*anyopaque, _: *io_interface.Completion, result: io_interface.Result) io_interface.CallbackAction {
                     const wait: *@This() = @ptrCast(@alignCast(userdata.?));
                     wait.result = result.listen;
+                    if (wait.abandoned) wait.allocator.destroy(wait);
                     return .disarm;
                 }
             };
-            var wait: Wait = .{};
-            var completion: io_interface.Completion = .{};
-            try self.io.listen(.{ .fd = fd, .backlog = 128 }, &completion, &wait, Wait.cb);
-            while (wait.result == null) try self.io.tick(1);
-            try wait.result.?;
+            const wait = try self.allocator.create(Wait);
+            wait.* = .{ .allocator = self.allocator };
+            self.io.listen(.{ .fd = fd, .backlog = 128 }, &wait.completion, wait, Wait.cb) catch |err| {
+                self.allocator.destroy(wait);
+                return err;
+            };
+            while (wait.result == null) self.io.tick(1) catch |err| {
+                if (wait.result == null) {
+                    // Closing the socket ends the listen, maybe at once.
+                    wait.abandoned = true;
+                    return err;
+                }
+            };
+            const result = wait.result.?;
+            self.allocator.destroy(wait);
+            try result;
             listener.fd = fd;
         }
 
@@ -198,7 +216,7 @@ pub fn ApiServerOf(comptime IO: type) type {
             if (fd >= 0) self.closeFd(fd);
             // Their interface is gone too, so they would wait for ever.
             for (&self.clients, 0..) |*client, slot| {
-                if (client.fd >= 0 and client.listener == @as(*const anyopaque, listener)) self.closeClient(@intCast(slot));
+                if (client.listener == @as(*const anyopaque, listener)) self.closeClient(@intCast(slot));
             }
         }
 
@@ -227,15 +245,12 @@ pub fn ApiServerOf(comptime IO: type) type {
         /// Close all connections, and tick the backend until it no longer uses
         /// the memory of the server.
         pub fn deinit(self: *Self) void {
-            for (&self.clients) |*client| {
-                // Forgotten first, because callbacks may run in `closeFd`.
-                const fd = client.fd;
-                client.fd = -1;
-                if (fd >= 0) self.closeFd(fd);
-            }
+            for (0..self.clients.len) |slot| self.closeClient(@intCast(slot));
             for (self.listeners) |*listener| self.closeListener(listener);
 
             while (self.ops_in_flight > 0) {
+                // Again, because the backend may have had no room for a cancel.
+                for (0..self.clients.len) |slot| self.cancelPause(@intCast(slot));
                 self.io.tick(1) catch |err| {
                     // A leak is better than memory that the kernel writes to.
                     log.err("retained memory for outstanding WebAPI operations", .{ .operations = self.ops_in_flight, .reason = err });
@@ -347,6 +362,7 @@ pub fn ApiServerOf(comptime IO: type) type {
             };
 
             const client = &self.clients[slot];
+            client.state = .open;
             client.fd = accepted_fd;
             client.listener = listener;
             client.recv_offset = 0;
@@ -357,17 +373,14 @@ pub fn ApiServerOf(comptime IO: type) type {
             // Reuse the receive completion before the first read. The option
             // value has static storage for the lifetime of the operation.
             const op = &client.recv_op;
-            op.server = self;
-            op.slot = slot;
-            op.gen = self.client_generations[slot];
-            self.ops_in_flight += 1;
+            self.beginOp(op, slot);
             self.io.setsockopt(.{
                 .fd = accepted_fd,
                 .level = posix.IPPROTO.TCP,
                 .optname = std.os.linux.TCP.NODELAY,
                 .optval = std.mem.asBytes(&no_delay),
             }, &op.completion, op, apiNoDelayComplete) catch {
-                self.ops_in_flight -= 1;
+                self.endOp(op);
                 self.submitRecv(slot) catch self.closeClient(slot);
             };
             return .rearm;
@@ -378,8 +391,7 @@ pub fn ApiServerOf(comptime IO: type) type {
         fn apiNoDelayComplete(userdata: ?*anyopaque, _: *io_interface.Completion, result: io_interface.Result) io_interface.CallbackAction {
             const op: *ClientOp = @ptrCast(@alignCast(userdata.?));
             const self: *Self = @ptrCast(@alignCast(op.server));
-            self.ops_in_flight -= 1;
-            if (!self.isLiveClient(op.slot, op.gen)) return .disarm;
+            if (!self.opCompleted(op)) return .disarm;
             // Socket tuning is optional on backends that do not support it.
             result.setsockopt catch |err| log.debug("WebAPI TCP_NODELAY unavailable", .{ .reason = err });
             self.submitRecv(op.slot) catch self.closeClient(op.slot);
@@ -392,14 +404,9 @@ pub fn ApiServerOf(comptime IO: type) type {
             const client = &self.clients[slot];
             if (client.fd < 0) return error.InvalidClientSlot;
             const op = &client.recv_op;
-            // The completion stays as it is. The backend refuses it if the last
-            // recv has not ended.
-            op.server = self;
-            op.slot = slot;
-            op.gen = self.client_generations[slot];
             const storage = recvStorage(client);
-            self.ops_in_flight += 1;
-            errdefer self.ops_in_flight -= 1;
+            self.beginOp(op, slot);
+            errdefer self.endOp(op);
             try self.io.recv(
                 .{ .fd = client.fd, .buf = storage[client.recv_offset..] },
                 &op.completion,
@@ -416,10 +423,7 @@ pub fn ApiServerOf(comptime IO: type) type {
             const op: *ClientOp = @ptrCast(@alignCast(userdata.?));
             const self: *Self = @ptrCast(@alignCast(op.server));
             const slot = op.slot;
-            const gen = op.gen;
-            self.ops_in_flight -= 1;
-
-            if (!self.isLiveClient(slot, gen)) return .disarm;
+            if (!self.opCompleted(op)) return .disarm;
 
             const n = switch (result) {
                 .recv => |r| r catch {
@@ -471,11 +475,8 @@ pub fn ApiServerOf(comptime IO: type) type {
                 .flags = 0,
             };
             const op = &client.send_op;
-            op.server = self;
-            op.slot = slot;
-            op.gen = self.client_generations[slot];
-            self.ops_in_flight += 1;
-            errdefer self.ops_in_flight -= 1;
+            self.beginOp(op, slot);
+            errdefer self.endOp(op);
             try self.io.sendmsg(
                 .{ .fd = client.fd, .msg = &client.send_msg },
                 &op.completion,
@@ -492,10 +493,7 @@ pub fn ApiServerOf(comptime IO: type) type {
             const op: *ClientOp = @ptrCast(@alignCast(userdata.?));
             const self: *Self = @ptrCast(@alignCast(op.server));
             const slot = op.slot;
-            const gen = op.gen;
-            self.ops_in_flight -= 1;
-
-            if (!self.isLiveClient(slot, gen)) return .disarm;
+            if (!self.opCompleted(op)) return .disarm;
             const sent = switch (result) {
                 .sendmsg => |r| r catch {
                     self.closeClient(slot);
@@ -609,13 +607,9 @@ pub fn ApiServerOf(comptime IO: type) type {
         }
 
         fn submitPause(self: *Self, slot: u8, delay_ns: u64) !void {
-            const client = &self.clients[slot];
-            const op = &client.pause_op;
-            op.server = self;
-            op.slot = slot;
-            op.gen = self.client_generations[slot];
-            self.ops_in_flight += 1;
-            errdefer self.ops_in_flight -= 1;
+            const op = &self.clients[slot].pause_op;
+            self.beginOp(op, slot);
+            errdefer self.endOp(op);
             try self.io.timeout(.{ .ns = delay_ns }, &op.completion, op, apiPauseComplete);
         }
 
@@ -626,10 +620,26 @@ pub fn ApiServerOf(comptime IO: type) type {
         ) io_interface.CallbackAction {
             const op: *ClientOp = @ptrCast(@alignCast(userdata.?));
             const self: *Self = @ptrCast(@alignCast(op.server));
-            self.ops_in_flight -= 1;
-            if (self.isLiveClient(op.slot, op.gen)) {
+            if (self.opCompleted(op)) {
                 if (self.clients[op.slot].stream != null) self.stepStream(op.slot, false) else self.processBufferedRequest(op.slot, true);
             }
+            return .disarm;
+        }
+
+        /// End the pause of a closing client early. If the backend has no room
+        /// for the cancel, the slot is free after the pause.
+        fn cancelPause(self: *Self, slot: u8) void {
+            const client = &self.clients[slot];
+            if (client.state != .closing or !client.pause_op.in_flight or client.cancel_op.in_flight) return;
+            const op = &client.cancel_op;
+            self.beginOp(op, slot);
+            self.io.cancel(.{ .target = &client.pause_op.completion }, &op.completion, op, apiCancelComplete) catch self.endOp(op);
+        }
+
+        fn apiCancelComplete(userdata: ?*anyopaque, _: *io_interface.Completion, _: io_interface.Result) io_interface.CallbackAction {
+            const op: *ClientOp = @ptrCast(@alignCast(userdata.?));
+            const self: *Self = @ptrCast(@alignCast(op.server));
+            _ = self.opCompleted(op);
             return .disarm;
         }
 
@@ -643,28 +653,30 @@ pub fn ApiServerOf(comptime IO: type) type {
                 self.stepStream(slot, true);
                 return;
             }
+            // An error reply would most likely fail the same way.
+            self.startResponse(slot, response) catch self.closeClient(slot);
+        }
+
+        fn startResponse(self: *Self, slot: u8, response: Response) !void {
+            const client = &self.clients[slot];
             var owned_body = response.owned_body;
             errdefer if (owned_body) |owned| {
                 if (!ownedBodyManagedByArena(client, owned)) self.allocator.free(owned);
             };
-            // A failed submission can close and reset the slot before this
-            // function returns. Determine ownership while the spills are live.
-            const extra = if (response.owned_extra_headers) |owned|
-                if (ownedBodyManagedByArena(client, owned)) null else owned
-            else
-                null;
-            defer if (extra) |owned| self.allocator.free(owned);
+            defer if (response.owned_extra_headers) |owned| {
+                if (!ownedBodyManagedByArena(client, owned)) self.allocator.free(owned);
+            };
 
             releaseClientResponse(self, client);
 
             const header_len = responseHeaderLength(response, client.keep_alive);
             if (header_len <= client.header_inline.len) {
-                client.header_buf = writeResponseHeader(client.header_inline[0..header_len], response, client.keep_alive) catch return;
+                client.header_buf = try writeResponseHeader(client.header_inline[0..header_len], response, client.keep_alive);
                 client.header_is_heap = false;
             } else {
-                const header_buf = self.allocator.alloc(u8, header_len) catch return;
+                const header_buf = try self.allocator.alloc(u8, header_len);
                 errdefer self.allocator.free(header_buf);
-                const written = writeResponseHeader(header_buf, response, client.keep_alive) catch return;
+                const written = try writeResponseHeader(header_buf, response, client.keep_alive);
                 client.header_buf = written;
                 client.header_is_heap = true;
             }
@@ -675,17 +687,14 @@ pub fn ApiServerOf(comptime IO: type) type {
             client.owned_body = owned_body;
             owned_body = null;
 
-            self.submitSend(slot) catch {
-                self.closeClient(slot);
-                return;
-            };
+            try self.submitSend(slot);
         }
 
         /// Run handlers that must wait for ring work and continue streams that
         /// yielded with a small chunk. Each stream gets one step per pass.
         pub fn dispatchDeferredRequests(self: *Self) void {
             for (&self.clients, 0..) |*client, slot| {
-                if (client.fd < 0 or !client.outside_io) continue;
+                if (client.state != .open or !client.outside_io) continue;
                 client.outside_io = false;
                 if (client.stream != null) self.stepStream(@intCast(slot), false) else self.processBufferedRequest(@intCast(slot), false);
             }
@@ -754,20 +763,32 @@ pub fn ApiServerOf(comptime IO: type) type {
             });
         }
 
+        /// The slot and its buffers stay lent to the backend until the last
+        /// callback, which then calls `releaseClient`.
         fn closeClient(self: *Self, slot: u8) void {
             const client = &self.clients[slot];
-            var retained_recv_buf: ?[]u8 = null;
-            if (client.fd >= 0) {
-                self.closeFd(client.fd);
-                client.fd = -1;
+            if (client.state != .open) return;
+            // First, because callbacks may run in `closeFd` and `cancelPause`.
+            client.state = .closing;
+            const fd = client.fd;
+            client.fd = -1;
+            self.closeFd(fd);
+            self.cancelPause(slot);
+            self.releaseClient(slot);
+        }
+
+        /// Free a closing slot unless something still uses it.
+        fn releaseClient(self: *Self, slot: u8) void {
+            const client = &self.clients[slot];
+            if (client.state != .closing) return;
+            for ([_]*const ClientOp{ &client.recv_op, &client.send_op, &client.pause_op, &client.cancel_op }) |op| {
+                if (op.in_flight) return;
             }
-            if (client.recv_buf) |buf| {
-                if (buf.len <= retained_recv_buf_limit) {
-                    retained_recv_buf = buf;
-                } else {
-                    self.allocator.free(buf);
-                }
-            }
+            var retained_recv_buf = client.recv_buf;
+            if (client.recv_buf) |buf| if (buf.len > retained_recv_buf_limit) {
+                self.allocator.free(buf);
+                retained_recv_buf = null;
+            };
             finishClientResponse(self, client);
             const retained_arena = client.request_arena;
             client.* = .{};
@@ -777,7 +798,7 @@ pub fn ApiServerOf(comptime IO: type) type {
 
         fn allocClientSlot(self: *Self) ?u8 {
             for (&self.clients, 0..) |*client, i| {
-                if (client.fd < 0) {
+                if (client.state == .free) {
                     self.client_generations[i] +%= 1;
                     if (self.client_generations[i] == 0) self.client_generations[i] = 1;
                     return @intCast(i);
@@ -786,8 +807,31 @@ pub fn ApiServerOf(comptime IO: type) type {
             return null;
         }
 
+        fn beginOp(self: *Self, op: *ClientOp, slot: u8) void {
+            std.debug.assert(!op.in_flight);
+            op.server = self;
+            op.slot = slot;
+            op.gen = self.client_generations[slot];
+            op.in_flight = true;
+            self.ops_in_flight += 1;
+        }
+
+        fn endOp(self: *Self, op: *ClientOp) void {
+            op.in_flight = false;
+            self.ops_in_flight -= 1;
+        }
+
+        /// Returns whether the client is still there. If not, the slot may be
+        /// free now, and the callback must not touch it any more.
+        fn opCompleted(self: *Self, op: *ClientOp) bool {
+            self.endOp(op);
+            if (self.isLiveClient(op.slot, op.gen)) return true;
+            self.releaseClient(op.slot);
+            return false;
+        }
+
         fn isLiveClient(self: *const Self, slot: u8, generation: u32) bool {
-            return self.client_generations[slot] == generation and self.clients[slot].fd >= 0;
+            return self.client_generations[slot] == generation and self.clients[slot].state == .open;
         }
 
         fn closeFd(self: *Self, fd: posix.fd_t) void {
@@ -804,6 +848,7 @@ pub fn ApiServerOf(comptime IO: type) type {
                 .io = &io,
                 .allocator = allocator,
             };
+            server.clients[0].state = .open;
             server.clients[0].fd = fds[0];
 
             server.closeClient(0);
@@ -848,6 +893,8 @@ pub const Response = struct {
 };
 
 pub const ApiClient = struct {
+    state: State = .free,
+    /// Only while `open`.
     fd: posix.fd_t = -1,
     /// Run the handler or continue its stream after the current I/O dispatch.
     outside_io: bool = false,
@@ -893,6 +940,12 @@ pub const ApiClient = struct {
     send_op: ClientOp = .{},
     /// For the wait until the next pass of the event loop, never during a send.
     pause_op: ClientOp = .{},
+    /// Ends `pause_op` when the client is closed.
+    cancel_op: ClientOp = .{},
+
+    /// A `closing` slot has no socket any more, but the backend still uses its
+    /// operations and buffers, so it takes no new client.
+    const State = enum { free, open, closing };
 };
 
 const ParsedRequest = struct {

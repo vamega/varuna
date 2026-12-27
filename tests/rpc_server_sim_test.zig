@@ -83,7 +83,11 @@ const Socket = struct {
     }
 };
 
-const Stage = enum { listening, receiving, answering };
+fn putOff(_: std.mem.Allocator, _: rpc.Request) rpc.Response {
+    return .{ .again = true };
+}
+
+const Stage = enum { listening, receiving, answering, pausing };
 
 /// Ends the server in the given stage. Nothing may use its memory afterwards,
 /// not even the event loop, which ticks on while the daemon shuts down.
@@ -98,7 +102,7 @@ fn endServer(stage: Stage, seed: u64) !void {
         a.destroy(server);
         return err;
     };
-    server.setHandler(bigAnswer);
+    server.setHandler(if (stage == .pausing) putOff else bigAnswer);
     const port = io.localAddress(server.listenFd()).?.getPort();
     try server.submitAccept();
 
@@ -114,7 +118,10 @@ fn endServer(stage: Stage, seed: u64) !void {
         for (0..40) |_| try io.tick(1);
     }
 
+    // The kernel may have no room for a cancel at first.
+    io.config.hostility.submit_failure = 0.5;
     server.deinit();
+    io.config.hostility.submit_failure = 0;
     a.destroy(server);
     io.closeSocket(client.fd);
     for (0..40) |_| try io.tick(0);
@@ -129,6 +136,169 @@ test "nothing uses the server after deinit" {
             };
         }
     }
+}
+
+const Loss = enum { idle, sending, uploading, pausing };
+
+/// The interface of a connection goes away while the kernel still uses the
+/// memory of its slot.
+fn loseInterface(loss: Loss, hostility: varuna.io.sim_io.Hostility) !void {
+    var loans: kernel_loans.LoanCheckingAllocator = .{ .child = testing.allocator };
+    const a = loans.allocator();
+    var io = try SimIO.init(testing.allocator, .{ .hostility = hostility });
+    defer io.deinit();
+
+    const server = try a.create(Server);
+    defer a.destroy(server);
+    server.* = try Server.initAt(a, &io, &.{.{ .address = .initIp4(@splat(0), 8080), .device = "wg0" }});
+    server.setHandler(if (loss == .pausing) putOff else bigAnswer);
+    try server.submitAccept();
+    var client: Client = .{ .fd = try Socket.open(&io) };
+    try client.connect(&io, 8080);
+    while (server.clients[0].fd < 0) try io.tick(1);
+    const fd = server.clients[0].fd;
+    for (0..8) |_| try io.tick(0);
+    switch (loss) {
+        .idle => {},
+        .sending, .pausing => try io.pushSocketRecvBytes(fd, "GET / HTTP/1.1\r\nHost: x\r\n\r\n"),
+        .uploading => {
+            try io.pushSocketRecvBytes(fd, "POST / HTTP/1.1\r\nContent-Length: 1000000\r\n\r\n");
+            const part: [30_000]u8 = @splat('x');
+            for (0..10) |_| {
+                try io.pushSocketRecvBytes(fd, &part);
+                for (0..20) |_| try io.tick(0);
+            }
+            try testing.expect(server.clients[0].recv_buf.?.len > 256 * 1024);
+        },
+    }
+    for (0..20) |_| try io.tick(0);
+    // The accept, and what this connection waits for.
+    try testing.expectEqual(2, server.ops_in_flight);
+
+    io.setVpnDown(true);
+    server.checkListeners();
+    for (0..40) |_| try io.tick(0);
+    try testing.expectEqual(0, server.ops_in_flight);
+    try testing.expectEqual(-1, server.clients[0].fd);
+    try testing.expect(server.clients[0].owned_body == null);
+    if (loss == .uploading) try testing.expect(server.clients[0].recv_buf == null);
+
+    server.deinit();
+    io.closeSocket(client.fd);
+    try io.tick(0);
+    try testing.expectEqual(0, io.open_fds.count());
+}
+
+test "a lost interface ends its connections once and only then frees their memory" {
+    for ([_]varuna.io.sim_io.Hostility{ .none, .{ .inline_callback = 1 } }) |hostility| {
+        for (std.enums.values(Loss)) |loss| {
+            errdefer printReport("{t}, inline {d}\n", .{ loss, hostility.inline_callback });
+            try loseInterface(loss, hostility);
+        }
+    }
+}
+
+test "a closing connection keeps its slot until the kernel is done" {
+    var io = try SimIO.init(testing.allocator, .{
+        .hostility = .none,
+        .faults = .{ .delayed_close_cqe_min_ticks = 16, .delayed_close_cqe_max_ticks = 16 },
+    });
+    defer io.deinit();
+    var server = try Server.initAt(testing.allocator, &io, &.{
+        .{ .address = .initIp4(@splat(0), 8080), .device = "wg0" },
+        .{ .address = .initIp4(.{ 127, 0, 0, 1 }, 8081) },
+    });
+    defer server.deinit();
+    try server.submitAccept();
+    var clients: [2]Client = undefined;
+    for (&clients) |*client| client.* = .{ .fd = try Socket.open(&io) };
+    defer for (&clients) |*client| io.closeSocket(client.fd);
+
+    try clients[0].connect(&io, 8080);
+    while (server.clients[0].fd < 0) try io.tick(1);
+    for (0..4) |_| try io.tick(0);
+    io.setVpnDown(true);
+    server.checkListeners();
+    try clients[1].connect(&io, 8081);
+    for (0..4) |_| try io.tick(0);
+    try testing.expectEqual(-1, server.clients[0].fd);
+    try testing.expect(server.clients[1].fd >= 0);
+
+    // Afterwards it is free again.
+    for (0..40) |_| try io.tick(0);
+    var third: Client = .{ .fd = try Socket.open(&io) };
+    defer io.closeSocket(third.fd);
+    try third.connect(&io, 8081);
+    for (0..4) |_| try io.tick(0);
+    try testing.expect(server.clients[0].fd >= 0);
+}
+
+/// Makes the tick after the bind fail, which is the one that waits for `listen`.
+fn failListenTick(io: *SimIO, _: ?*anyopaque) void {
+    for (io.loans.items) |*loan| if (loan.op == .bind) {
+        io.fail_next_tick = true;
+    };
+}
+
+test "a listen survives a tick error until its completion" {
+    for ([_]varuna.io.sim_io.Hostility{ .none, .{ .inline_callback = 1 } }) |hostility| {
+        var io = try SimIO.init(testing.allocator, .{ .hostility = hostility, .max_ops_per_tick = 1 });
+        defer io.deinit();
+        const place: varuna.rpc.listen_places.Place = .{ .address = .initIp4(@splat(0), 8080), .device = "wg0" };
+
+        io.pre_tick_hook = failListenTick;
+        try testing.expectError(error.InjectedTickFailure, Server.initAt(testing.allocator, &io, &.{place}));
+        for (0..4) |_| try io.tick(0);
+        try testing.expectEqual(0, io.loans.items.len);
+        try testing.expectEqual(0, io.open_fds.count());
+
+        io.setVpnDown(true);
+        var server = try Server.initAt(testing.allocator, &io, &.{place});
+        defer server.deinit();
+        try server.submitAccept();
+        io.setVpnDown(false);
+        server.checkListeners();
+        try testing.expectEqual(-1, server.listenFd());
+        try testing.expectEqual(error.InjectedTickFailure, server.listeners[0].failure.?);
+        for (0..4) |_| try io.tick(0);
+        try testing.expectEqual(0, io.loans.items.len);
+        try testing.expectEqual(0, io.open_fds.count());
+
+        io.pre_tick_hook = null;
+        server.checkListeners();
+        try testing.expect(server.listenFd() >= 0);
+    }
+}
+
+/// An answer on the heap whose header finds no memory.
+const NoRoomForHeader = struct {
+    var failing: std.testing.FailingAllocator = undefined;
+
+    fn respond(_: std.mem.Allocator, _: rpc.Request) rpc.Response {
+        const a = failing.allocator();
+        const body = a.dupe(u8, "answer") catch unreachable;
+        const headers = a.dupe(u8, "X-Long: " ++ @as([600]u8, @splat('x')) ++ "\r\n") catch unreachable;
+        failing.fail_index = failing.alloc_index;
+        return .{ .body = body, .owned_body = body, .extra_headers = headers, .owned_extra_headers = headers };
+    }
+};
+
+test "a connection is closed when its answer finds no memory" {
+    NoRoomForHeader.failing = .init(testing.allocator, .{});
+    var io = try SimIO.init(testing.allocator, .{});
+    defer io.deinit();
+    var server = try Server.init(NoRoomForHeader.failing.allocator(), &io, "127.0.0.1", 0);
+    defer server.deinit();
+    server.setHandler(NoRoomForHeader.respond);
+    try server.submitAccept();
+    var client: Client = .{ .fd = try Socket.open(&io) };
+    defer io.closeSocket(client.fd);
+    try client.connect(&io, io.localAddress(server.listenFd()).?.getPort());
+    while (server.clients[0].fd < 0) try io.tick(1);
+    try io.pushSocketRecvBytes(server.clients[0].fd, "GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+    for (0..40) |_| try io.tick(0);
+    try testing.expect(NoRoomForHeader.failing.has_induced_failure);
+    try testing.expectEqual(-1, server.clients[0].fd);
 }
 
 /// The answer is made of the bytes of the request.
