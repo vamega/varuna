@@ -226,6 +226,8 @@ file-pool-cancels-wrong-operation	src.io.kqueue_mmap_io	posix_file_pool.test.Blo
 file-pool-queue-bounded	src.io.kqueue_mmap_io	posix_file_pool.test.BlockingOpPool: takes more operations than it had room for, in order
 file-request-lost-on-pin-failure	src.root	io.data_files.test.data file callback can reuse its request and a failed pin gives it back
 file-request-misses-reuse	src.root	io.data_files.test.data file callback can reuse its request and a failed pin gives it back
+file-tree-frees-unsplit-paths	src.root	torrent.create.test.a file tree frees only the paths that it split after any allocation failure
+file-tree-leaks-path	src.root	torrent.file_tree.test.a file tree frees its paths after any allocation failure
 files-created-before-skip-is-forgotten	tests.all	restore_test.test.no file is created until the database knows that skip_checking is dropped
 files-sorted-by-whole-path	src.root	torrent.create.test.each file of a padded torrent starts at a piece
 flush-enters-for-nothing	tests.all	io_backend_parity_test.test.RealIO does not enter the kernel to flush nothing
@@ -240,6 +242,7 @@ goodbye-without-announce	tests.all	magnet_test.test.a tracker does not hear of a
 half-open-counted-off-twice	tests.all	peer_rules_test.test.a failed connect is no longer half-open, but the others still are
 hash-always-valid	src.root	io.hasher.test.hasher pool verifies pieces correctly
 hash-answers-without-limit	src.root	io.hash_messages.test.a peer that reads no answers does not get any number of them
+hash-buffers-freed-only-after-success	src.root	torrent.create.test.hash workers free their buffers after any failure to start
 hash-does-not-wake-loop	tests.all	io_backend_parity_test.test.a finished hash wakes a loop that waits for something else
 hash-queue-repeats-head	src.root	io.hasher.test.job queue wraps without moving waiting jobs
 hash-request-beyond-the-root	src.root	net.hash_exchange.test.a request must fit the tree of the file
@@ -321,6 +324,8 @@ main-log-repeats-last-known-event	tests.all	api_endpoints_test.test.main log aut
 manifest-overlong-parent	src.root	storage.manifest.test.manifest rejects an overlong parent before it can block deletion of other torrents
 manifest-unterminated-path	src.root	storage.manifest.test.manifest reserves the terminator in the full storage path
 many-torrents-added-in-one-pass	tests.all	api_endpoints_test.test.many torrents in one request are added a few at a time
+merkle-cache-leaks-trees	src.root	torrent.merkle_cache.test.a cache frees its tables after any allocation failure
+merkle-layer-outside-list	src.root	torrent.merkle.test.a tree frees its layers after any allocation failure
 metadata-asked-in-plaintext	tests.all	magnet_test.test.metadata is asked for with the encryption that is set
 metadata-asks-a-banned-peer	tests.all	metadata_utp_test.test.a banned peer is not asked for metadata
 metadata-blames-the-peer-for-our-network	tests.all	metadata_utp_test.test.a magnet link waits while the VPN is down, and then asks the same peers

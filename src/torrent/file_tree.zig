@@ -91,6 +91,7 @@ fn walkFileTree(
 
             // Build the path from the stack (excluding the empty-string key)
             const path = try allocator.alloc([]const u8, path_stack.items.len);
+            errdefer allocator.free(path);
             @memcpy(path, path_stack.items);
 
             try files.append(allocator, .{
@@ -240,4 +241,18 @@ test "a file tree whose names cannot be files is refused" {
         defer bencode.freeValue(std.testing.allocator, parsed);
         try std.testing.expectError(case[1], parseFileTree(std.testing.allocator, parsed.dict));
     }
+}
+
+fn parseForTest(allocator: std.mem.Allocator, dict: []const bencode.Value.Entry) !void {
+    const files = try parseFileTree(allocator, dict);
+    defer freeV2Files(allocator, files);
+    try std.testing.expectEqual(@as(usize, 3), files.len);
+}
+
+test "a file tree frees its paths after any allocation failure" {
+    const root = "11:pieces root32:" ++ @as([32]u8, @splat('r'));
+    const file = "d0:d6:lengthi1e" ++ root ++ "ee";
+    const parsed = try bencode.parse(std.testing.allocator, "d1:ad1:b" ++ file ++ "1:c" ++ file ++ "e1:d" ++ file ++ "e");
+    defer bencode.freeValue(std.testing.allocator, parsed);
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, parseForTest, .{parsed.dict});
 }

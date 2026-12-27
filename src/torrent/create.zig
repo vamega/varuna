@@ -499,27 +499,34 @@ fn hashPiecesParallel(
     const threads = try allocator.alloc(std.Thread, actual_threads);
     defer allocator.free(threads);
 
-    // Each worker needs its own read buffer
+    // Each worker needs its own read buffer. All of them exist before the
+    // first worker starts, and are freed after the last one has ended: a
+    // worker that cannot start then leaves no buffer without an owner.
     const buffers = try allocator.alloc([]u8, actual_threads);
-    defer allocator.free(buffers);
+    var allocated: u32 = 0;
+    defer {
+        for (buffers[0..allocated]) |buf| allocator.free(buf);
+        allocator.free(buffers);
+    }
+    for (buffers) |*buf| {
+        buf.* = try allocator.alloc(u8, piece_length);
+        allocated += 1;
+    }
 
     var spawned: u32 = 0;
     errdefer {
         // Signal remaining workers to stop, then join what we spawned
         ctx.error_flag.store(true, .release);
         for (threads[0..spawned]) |t| t.join();
-        for (buffers[0..spawned]) |buf| allocator.free(buf);
     }
 
-    for (0..actual_threads) |i| {
-        buffers[i] = try allocator.alloc(u8, piece_length);
-        threads[i] = try std.Thread.spawn(.{}, hashWorkerFn, .{ &ctx, buffers[i] });
+    for (threads, buffers) |*thread, buf| {
+        thread.* = try std.Thread.spawn(.{}, hashWorkerFn, .{ &ctx, buf });
         spawned += 1;
     }
 
     // Join all workers
     for (threads[0..spawned]) |t| t.join();
-    for (buffers[0..spawned]) |buf| allocator.free(buf);
 
     if (ctx.error_flag.load(.acquire)) return error.HashWorkerFailed;
 }
@@ -846,19 +853,22 @@ fn emitFileTreeMulti(
         components: [][]const u8,
     };
     const all_components = try allocator.alloc(PathComponents, files.len);
+    // The entries after `split` are not set when a path cannot be split.
+    var split: usize = 0;
     defer {
-        for (all_components) |pc| allocator.free(pc.components);
+        for (all_components[0..split]) |pc| allocator.free(pc.components);
         allocator.free(all_components);
     }
 
-    for (files, 0..) |entry, i| {
+    for (files) |entry| {
         var parts = std.ArrayList([]const u8).empty;
         defer parts.deinit(allocator);
         var iter = std.mem.splitScalar(u8, entry.relative_path, fs.path.sep);
         while (iter.next()) |component| {
             try parts.append(allocator, component);
         }
-        all_components[i] = .{ .components = try parts.toOwnedSlice(allocator) };
+        all_components[split] = .{ .components = try parts.toOwnedSlice(allocator) };
+        split += 1;
     }
 
     try bencodeString(allocator, output, "file tree");
@@ -1168,6 +1178,50 @@ test "parallel hashing produces same result as sequential" {
 
     try std.testing.expectEqual(info_seq.totalSize(), info_par.totalSize());
     try std.testing.expectEqual(try info_seq.pieceCount(), try info_par.pieceCount());
+}
+
+fn emitTreeForTest(allocator: std.mem.Allocator) !void {
+    const sep = fs.path.sep_str;
+    const files = [_]FileEntry{
+        .{ .relative_path = "a" ++ sep ++ "b" ++ sep ++ "one", .full_path = "", .size = 1 },
+        .{ .relative_path = "a" ++ sep ++ "two", .full_path = "", .size = 1 },
+        .{ .relative_path = "three", .full_path = "", .size = 0 },
+    };
+    const root: [32]u8 = @splat('r');
+    const infos = [_]V2FileInfo{ .{ .pieces_root = root, .file_size = 1 }, .{ .pieces_root = root, .file_size = 1 }, .{ .pieces_root = root, .file_size = 0 } };
+    var output = std.ArrayList(u8).empty;
+    defer output.deinit(allocator);
+    try emitFileTreeMulti(allocator, &output, &files, &infos);
+    const leaf = "d0:d6:lengthi1e11:pieces root32:" ++ root ++ "ee";
+    try std.testing.expectEqualStrings("9:file treed1:ad1:bd3:one" ++ leaf ++ "e3:two" ++ leaf ++ "e5:threed0:d6:lengthi0eeee", output.items);
+}
+
+test "a file tree frees only the paths that it split after any allocation failure" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, emitTreeForTest, .{});
+}
+
+fn hashInParallelForTest(allocator: std.mem.Allocator, file: fs.File) !void {
+    var hashes: [16 * 20]u8 = undefined;
+    try hashPiecesParallel(allocator, file, 1024, 64, 16, 4, &hashes);
+}
+
+test "hash workers free their buffers after any failure to start" {
+    var tmp = fs.tmpDir(.{});
+    defer tmp.cleanup();
+    const data: [1024]u8 = @splat('d');
+    try tmp.dir.writeFile(.{ .sub_path = "data", .data = &data });
+    const file = try tmp.dir.openFile("data", .{});
+    defer file.close();
+
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, hashInParallelForTest, .{file});
+
+    // A user who may have no more threads cannot start a worker. Root may.
+    if (@import("builtin").os.tag != .linux) return;
+    const limit = try std.posix.getrlimit(.NPROC);
+    try std.posix.setrlimit(.NPROC, .{ .cur = 0, .max = limit.max });
+    const result = hashInParallelForTest(std.testing.allocator, file);
+    try std.posix.setrlimit(.NPROC, limit);
+    if (result) |_| return error.SkipZigTest else |err| try std.testing.expect(err != error.HashWorkerFailed);
 }
 
 test "auto piece length selection" {

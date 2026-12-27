@@ -4665,4 +4665,52 @@
         .old = "if (dropped.items.len >= max_received_per_message) break;",
         .new = "",
     },
+    .{
+        .name = "file-tree-frees-unsplit-paths",
+        .file = "src/torrent/create.zig",
+        .old = "for (all_components[0..split]) |pc| allocator.free(pc.components);",
+        .new = "for (all_components) |pc| allocator.free(pc.components);",
+    },
+    .{
+        .name = "hash-buffers-freed-only-after-success",
+        .file = "src/torrent/create.zig",
+        .old = "    defer {\n        for (buffers[0..allocated]) |buf| allocator.free(buf);\n        allocator.free(buffers);\n    }\n",
+        .new = "    defer allocator.free(buffers);\n",
+    },
+    .{
+        .name = "hash-buffers-freed-only-after-success",
+        .file = "src/torrent/create.zig",
+        .old = "    // Join all workers\n    for (threads[0..spawned]) |t| t.join();\n",
+        .new = "    // Join all workers\n    for (threads[0..spawned]) |t| t.join();\n    for (buffers[0..allocated]) |buf| allocator.free(buf);\n",
+    },
+    .{
+        .name = "file-tree-leaks-path",
+        .file = "src/torrent/file_tree.zig",
+        .old = "errdefer allocator.free(path);",
+        .new = "",
+    },
+    .{
+        .name = "merkle-layer-outside-list",
+        .file = "src/torrent/merkle.zig",
+        .old = "        try layer_list.ensureTotalCapacityPrecise(allocator, @as(usize, std.math.log2_int(usize, padded_count)) + 1);\n",
+        .new = "",
+    },
+    .{
+        .name = "merkle-layer-outside-list",
+        .file = "src/torrent/merkle.zig",
+        .old = "layer_list.appendAssumeCapacity(leaves);",
+        .new = "try layer_list.append(allocator, leaves);",
+    },
+    .{
+        .name = "merkle-layer-outside-list",
+        .file = "src/torrent/merkle.zig",
+        .old = "layer_list.appendAssumeCapacity(parents);",
+        .new = "try layer_list.append(allocator, parents);",
+    },
+    .{
+        .name = "merkle-cache-leaks-trees",
+        .file = "src/torrent/merkle_cache.zig",
+        .old = "errdefer allocator.free(trees);",
+        .new = "",
+    },
 }

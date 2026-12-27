@@ -36,21 +36,25 @@ pub const MerkleTree = struct {
             layer_list.deinit(allocator);
         }
 
+        // The list has room for every layer before the first one exists, so
+        // that each layer belongs to the list as soon as it is allocated.
+        try layer_list.ensureTotalCapacityPrecise(allocator, @as(usize, std.math.log2_int(usize, padded_count)) + 1);
+
         // Build leaf layer (layer 0)
         const leaves = try allocator.alloc([32]u8, padded_count);
+        layer_list.appendAssumeCapacity(leaves);
         @memcpy(leaves[0..piece_hashes.len], piece_hashes);
         @memset(leaves[piece_hashes.len..], padding);
-        try layer_list.append(allocator, leaves);
 
         // Build parent layers until we reach the root
         var current = leaves;
         while (current.len > 1) {
             const parent_count = current.len / 2;
             const parents = try allocator.alloc([32]u8, parent_count);
+            layer_list.appendAssumeCapacity(parents);
             for (0..parent_count) |i| {
                 parents[i] = hashPair(current[i * 2], current[i * 2 + 1]);
             }
-            try layer_list.append(allocator, parents);
             current = parents;
         }
 
@@ -318,6 +322,17 @@ test "Merkle proof fails with wrong root" {
     var wrong_root: [32]u8 = @as([32]u8, @splat(0xff));
     _ = &wrong_root;
     try std.testing.expect(!MerkleTree.verifyProof(wrong_root, 0, h0, proof));
+}
+
+fn buildForTest(allocator: std.mem.Allocator, piece_hashes: []const [32]u8) !void {
+    var tree = try MerkleTree.fromPieceHashes(allocator, piece_hashes);
+    defer tree.deinit();
+    try std.testing.expectEqual(@as(usize, 4), tree.layers.len);
+}
+
+test "a tree frees its layers after any allocation failure" {
+    const hashes: [5][32]u8 = @splat(hashLeaf("piece"));
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, buildForTest, .{@as([]const [32]u8, &hashes)});
 }
 
 test "empty piece hashes rejected" {

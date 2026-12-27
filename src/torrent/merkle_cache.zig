@@ -76,6 +76,7 @@ pub const MerkleCache = struct {
     ) !MerkleCache {
         const file_count = v2_files.len;
         const trees = try allocator.alloc(?merkle.MerkleTree, file_count);
+        errdefer allocator.free(trees);
         @memset(trees, null);
         const access_order = try allocator.alloc(u64, file_count);
         @memset(access_order, 0);
@@ -685,4 +686,15 @@ test "a peer cannot let any number of requests wait" {
     for (0..MerkleCache.max_pending_per_peer) |i| _ = try cache.addPendingRequest(5, request, .{ .file_index = @intCast(i) });
     try std.testing.expectError(error.TooManyRequests, cache.addPendingRequest(5, request, .{ .file_index = 0 }));
     _ = try cache.addPendingRequest(6, request, .{ .file_index = 0 });
+}
+
+fn initForTest(allocator: std.mem.Allocator, lo: *const layout.Layout, v2_files: []const metainfo.V2File) !void {
+    var cache = try MerkleCache.init(allocator, lo, v2_files, 0);
+    cache.deinit();
+}
+
+test "a cache frees its tables after any allocation failure" {
+    const lo: layout.Layout = .{ .piece_length = 16384, .piece_count = 0, .total_size = 0, .files = &.{}, .version = .v2 };
+    const v2_files: [2]metainfo.V2File = @splat(.{ .path = &.{}, .length = 1, .pieces_root = @splat(1) });
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, initForTest, .{ &lo, @as([]const metainfo.V2File, &v2_files) });
 }
