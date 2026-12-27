@@ -93,6 +93,12 @@
         .new = "",
     },
     .{
+        .name = "udp-option-on-the-stack",
+        .file = "src/io/event_loop.zig",
+        .old = "            self.setsockoptForStartup(.{\n                .fd = fd,\n                .level = posix.SOL.SOCKET,\n                .optname = posix.SO.RCVBUF,\n                .optval = &udp_recv_buffer_size,",
+        .new = "            const on_stack = udp_recv_buffer_size;\n            self.setsockoptForStartup(.{\n                .fd = fd,\n                .level = posix.SOL.SOCKET,\n                .optname = posix.SO.RCVBUF,\n                .optval = &on_stack,",
+    },
+    .{
         .name = "remove-torrent-index-only",
         .file = "src/io/event_loop.zig",
         .old = "            for (self.peers, 0..) |*peer, i| {",

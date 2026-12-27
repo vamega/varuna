@@ -2199,18 +2199,20 @@ pub fn EventLoopOf(comptime IO: type) type {
             try self.useUtpListener(fd, mgr);
         }
 
+        /// An abandoned request still has these bytes.
+        const udp_recv_buffer_size = std.mem.toBytes(@as(c_int, 8 * 1024 * 1024));
+
         fn openUtpListener(self: *Self, source: *bound_socket.Source, port: u16) !posix.fd_t {
             const fd = try bound_socket.openAndWait(&self.io, source, .{ .listen_udp = if (self.proxy != null) 0 else port });
             // uTP and DHT share this UDP socket. The Linux default receive
             // buffer (~208 KiB on many systems) drops packets under public
             // swarm fan-in well before the daemon saturates the link. Ask for
             // a larger buffer; the kernel may cap it at net.core.rmem_max.
-            const recv_buf_bytes = std.mem.toBytes(@as(c_int, 8 * 1024 * 1024));
             self.setsockoptForStartup(.{
                 .fd = fd,
                 .level = posix.SOL.SOCKET,
                 .optname = posix.SO.RCVBUF,
-                .optval = &recv_buf_bytes,
+                .optval = &udp_recv_buffer_size,
             }) catch |err| {
                 log.warn("UDP socket SO_RCVBUF failed", .{ .reason = err });
             };
@@ -4904,4 +4906,38 @@ test "dialing over uTP leaves the UDP socket to the next pass" {
     try std.testing.expect(el.udp_fd >= 0);
     try std.testing.expectEqual(2, el.peer_count);
     for (api.torrents) |id| try std.testing.expectEqual(1, el.peerCountForTorrent(id));
+}
+
+/// Overwrites what functions that have returned left on the stack.
+noinline fn overwriteStack() void {
+    var junk: [64 * 1024]u8 = undefined;
+    @memset(&junk, 0x77);
+    std.mem.doNotOptimizeAway(&junk);
+}
+
+test "the option of the UDP socket outlives a tick error" {
+    const SimIO = @import("sim_io.zig").SimIO;
+    const Fault = struct {
+        /// The bind is the last step of the opening. The tick after it is for
+        /// the size of the receive buffer.
+        fn afterBind(io: *SimIO, _: ?*anyopaque) void {
+            for (io.loans.items) |*loan| if (loan.op == .bind) {
+                io.fail_next_tick = true;
+            };
+        }
+    };
+    var el = try EventLoopOf(SimIO).initBareWithIO(std.testing.allocator, try SimIO.init(std.testing.allocator, .{ .hostility = .none, .max_ops_per_tick = 1 }), 0);
+    defer el.deinit();
+    el.io.pre_tick_hook = Fault.afterBind;
+    try el.startUtpListener();
+    el.io.pre_tick_hook = null;
+    overwriteStack();
+
+    const option = for (el.io.loans.items) |*loan| {
+        if (loan.op == .setsockopt) break loan.op.setsockopt;
+    } else return error.NoOptionInFlight;
+    try std.testing.expectEqual(posix.SO.RCVBUF, option.optname);
+    try std.testing.expectEqualSlices(u8, &std.mem.toBytes(@as(c_int, 8 * 1024 * 1024)), option.optval);
+    // This checks the lent bytes once more.
+    try el.io.tick(0);
 }
