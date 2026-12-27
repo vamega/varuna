@@ -566,11 +566,16 @@ const EncryptedRemote = struct {
     read: usize,
 
     fn connect(s: *Swarm) !EncryptedRemote {
+        const info_hash = s.session.metainfo.info_hash;
+        return connectWithHashes(s, info_hash, info_hash);
+    }
+
+    /// The torrent that the encryption is for, and the one in the handshake.
+    fn connectWithHashes(s: *Swarm, key_hash: [20]u8, info_hash: [20]u8) !EncryptedRemote {
         const r = try s.open(.they_dialed);
         var rng = varuna.runtime.Random.simRandom(1);
-        const info_hash = s.session.metainfo.info_hash;
         // Unlike libtorrent, some clients leave the initial payload empty.
-        var remote = varuna.crypto.mse.MseInitiatorHandshake.init(&rng, info_hash, .forced);
+        var remote = varuna.crypto.mse.MseInitiatorHandshake.init(&rng, key_hash, .forced);
         var read: usize = 0;
         var action = remote.start();
         while (true) switch (action) {
@@ -613,6 +618,54 @@ test "a handshake that follows the encryption handshake is answered" {
     const remote = try EncryptedRemote.connect(s);
     try testing.expect(s.isConnected(remote.r));
     try testing.expectEqual(.active_recv_header, s.el.peers[remote.r.slot].state);
+}
+
+test "a peer that encrypts for one torrent cannot join another" {
+    const s = try Swarm.create(.{ .pieces = 1, .private = true });
+    defer s.destroy();
+    s.el.encryption_mode = .enabled;
+    const own = s.session.metainfo.info_hash;
+    const v1: [20]u8 = @splat(0xb1);
+    const v2: [20]u8 = @splat(0xb2);
+    const hybrid = try s.el.addTorrentContext(.{ .shared_fds = &.{}, .info_hash = v1, .info_hash_v2 = v2, .peer_id = @splat('v') });
+    const honest = try s.connectWithHash(.they_dialed, v1);
+
+    for ([_]struct { key: [20]u8, named: [20]u8, joins: bool }{
+        .{ .key = own, .named = v1, .joins = false },
+        .{ .key = own, .named = v2, .joins = false },
+        .{ .key = v1, .named = own, .joins = false },
+        .{ .key = own, .named = own, .joins = true },
+        .{ .key = v1, .named = v2, .joins = true },
+        .{ .key = v2, .named = v1, .joins = true },
+    }) |case| {
+        const remote = try EncryptedRemote.connectWithHashes(s, case.key, case.named);
+        const has_joined = s.isConnected(remote.r);
+        try s.hangUp(remote.r);
+        // It leaves no trace in one torrent, and takes no peer of the other.
+        try testing.expectEqualSlices(u16, &.{}, s.el.getTorrentContext(s.tid).?.peer_slots.items);
+        try testing.expectEqualSlices(u16, &.{honest.slot}, s.el.getTorrentContext(hybrid).?.peer_slots.items);
+        try testing.expectEqual(case.joins, has_joined);
+    }
+    try s.hangUp(honest);
+    try testing.expectEqualSlices(u16, &.{}, s.el.getTorrentContext(hybrid).?.peer_slots.items);
+    s.el.dropPrivateTrackerPeers(s.tid);
+}
+
+test "a peer that dialed us and gives up the encryption handshake is not dialed back" {
+    const s = try Swarm.create(.{ .pieces = 1 });
+    defer s.destroy();
+    s.el.encryption_mode = .preferred;
+    const r = try s.open(.they_dialed);
+    try s.el.io.pushSocketRecvBytes(r.local, &@as([20]u8, @splat(0x55)));
+    try s.run();
+    try testing.expectEqual(.mse_resp_recv, s.el.peers[r.slot].state);
+    // A new connection would still be under way at the end.
+    s.el.io.config.faults.connect_latency_ns = std.time.ns_per_s;
+    try s.hangUp(r);
+    var sockets = s.el.io.open_fds.iterator();
+    while (sockets.next()) |entry| try testing.expect(entry.value_ptr.made_by != .socket);
+    try testing.expectEqual(.free, s.el.peers[r.slot].state);
+    try testing.expectEqual(0, s.el.peer_count);
 }
 
 test "an encrypted stream stays intact when a message cannot be sent at once" {

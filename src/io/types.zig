@@ -222,6 +222,9 @@ pub const Peer = struct {
     mse_initiator: ?*mse.MseInitiatorHandshake = null,
     mse_responder: ?*mse.MseResponderHandshake = null,
     mse_known_hashes: ?[]const [20]u8 = null,
+    /// The torrent of the key in the MSE handshake of an inbound peer. Its BitTorrent
+    /// handshake must name the same one. Zero is a torrent, too.
+    mse_torrent_id: ?TorrentId = null,
     // Track whether this peer previously rejected MSE (don't retry on reconnect)
     mse_rejected: bool = false,
     // Track whether we're in MSE fallback (reconnecting without MSE)

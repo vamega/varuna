@@ -506,7 +506,7 @@ test "private tracker failover drops old peers and keeps one tracker active" {
     try testing.expectEqual(1, el.peerCandidateCount(tid));
     const tcp = try el.io.createSocketpair();
     defer el.io.closeSocket(tcp[1]);
-    _ = try el.addInboundPeer(tid, tcp[0], net.Address.initIp4(.{ 127, 0, 0, 2 }, 9001));
+    _ = try el.addConnectedPeerWithAddress(tcp[0], tid, net.Address.initIp4(.{ 127, 0, 0, 2 }, 9001));
     try testing.expectEqual(1, el.peerCountForTorrent(tid));
 
     try testing.expect(session.maybeScrape());

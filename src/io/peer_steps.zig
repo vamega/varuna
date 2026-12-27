@@ -142,6 +142,21 @@ fn continueOutboundHandshake(self: anytype, slot: u16) void {
     sendOutboundBitfieldThenInterested(self, slot);
 }
 
+/// The MSE handshake of an inbound peer is complete. Removes the peer and returns
+/// false if the torrent of its key is gone by now.
+pub fn rememberMseTorrent(self: anytype, slot: u16) bool {
+    const peer = &self.peers[slot];
+    std.debug.assert(peer.mode == .inbound);
+    std.debug.assert(peer.torrent_peer_index == null);
+    // No handshake completes without one.
+    const hash = peer.mse_responder.?.matchedInfoHash().?;
+    peer.mse_torrent_id = self.findTorrentIdByInfoHash(&hash) orelse {
+        self.removePeer(slot);
+        return false;
+    };
+    return true;
+}
+
 /// Answers the BitTorrent handshake of an inbound peer once all of it is in
 /// `handshake_buf`, decrypted.
 pub fn continueInboundHandshake(self: anytype, slot: u16) void {
@@ -161,6 +176,12 @@ pub fn continueInboundHandshake(self: anytype, slot: u16) void {
         self.removePeer(slot);
         return;
     }
+    // Compare the torrents and not the hashes, because a hybrid torrent has two.
+    if (peer.mse_torrent_id) |expected| if (torrent_id != expected) {
+        log.debug("handshake is for another torrent than the encryption", .{ .slot = slot });
+        self.removePeer(slot);
+        return;
+    };
     peer.torrent_id = torrent_id;
     self.attachPeerToTorrent(torrent_id, slot);
     rememberHandshake(peer);

@@ -747,8 +747,9 @@ fn handleRecvResult(self: anytype, slot: u16, recv_res: i32) void {
             return;
         }
         // MSE fallback: if MSE handshake recv failed and mode is "preferred",
-        // reconnect without MSE
-        if (peer.state == .mse_handshake_recv or peer.state == .mse_resp_recv) {
+        // reconnect without MSE. Never dial a peer that dialed us: its port is
+        // not the one it listens on, and we do not know its torrent yet.
+        if (peer.mode == .outbound and peer.state == .mse_handshake_recv) {
             if (self.encryption_mode == .preferred and !peer.mse_fallback) {
                 log.debug("MSE receive failed, attempting plaintext fallback", .{ .slot = slot, .state = @tagName(peer.state), .result = recv_res });
                 attemptMseFallback(self, slot);
@@ -825,13 +826,7 @@ fn executeMseAction(self: anytype, slot: u16, action: mse.MseAction, is_initiato
             } else {
                 if (peer.mse_responder) |mr| {
                     peer.crypto = mr.result();
-                    // Set the torrent_id based on matched info-hash
-                    if (mr.matchedInfoHash()) |hash| {
-                        if (self.findTorrentIdByInfoHash(&hash)) |tid| {
-                            peer.torrent_id = tid;
-                            self.attachPeerToTorrent(tid, slot);
-                        }
-                    }
+                    if (!peer_steps.rememberMseTorrent(self, slot)) return;
                     // The peer may have put its BT handshake inside the MSE handshake.
                     const payload = mr.initialPayload();
                     @memcpy(peer.handshake_buf[0..payload.len], payload);
@@ -908,6 +903,9 @@ fn attemptMseFallback(self: anytype, slot: u16) void {
 /// Replaces the connection of an outbound peer during its MSE handshake.
 pub fn redial(self: anytype, slot: u16) void {
     const peer = &self.peers[slot];
+    std.debug.assert(peer.mode == .outbound);
+    std.debug.assert(peer.transport == .tcp);
+    if (self.draining) return self.removePeer(slot);
     const address = peer.address;
     const torrent_id = peer.torrent_id;
 
@@ -925,15 +923,12 @@ pub fn redial(self: anytype, slot: u16) void {
     // fired, and the MSE state machine never has more than
     // one op in flight at a time (it alternates send / recv per
     // phase). So the kernel is no longer holding a pointer into
-    // the about-to-be-freed `mi` / `mr` buffers.
+    // the about-to-be-freed `mi` buffer.
     if (peer.mse_initiator) |mi| {
         self.allocator.destroy(mi);
         peer.mse_initiator = null;
     }
-    if (peer.mse_responder) |mr| {
-        self.allocator.destroy(mr);
-        peer.mse_responder = null;
-    }
+    std.debug.assert(peer.mse_responder == null);
 
     if (peer.proxy_tls) |tunnel| {
         peer.proxy_tls = null;
@@ -1079,6 +1074,51 @@ test "an inbound handshake is told apart from a key however it is cut" {
             try std.testing.expectEqual(null, peer.mse_responder);
         }
     };
+}
+
+test "a peer whose torrent is removed during its encryption handshake is dropped" {
+    const SimIO = @import("sim_io.zig").SimIO;
+    const EL = @import("event_loop.zig").EventLoopOf(SimIO);
+    var el = try EL.initBareWithIO(std.testing.allocator, try SimIO.init(std.testing.allocator, .{ .socket_capacity = 2 }), 0);
+    defer el.deinit();
+    const removed: [20]u8 = @splat(0xAA);
+    const id = try el.addTorrentContext(.{ .shared_fds = &.{}, .info_hash = @splat(0xBB), .peer_id = @splat(0xCC) });
+    const fds = try el.io.createSocketpair();
+    const slot = try el.addInboundPeer(id, fds[0], .initIp4(.{ 10, 0, 0, 1 }, 6881));
+    const responder = try std.testing.allocator.create(mse.MseResponderHandshake);
+    responder.* = .initWithLookup(&el.random, &el.mse_req2_to_hash, .enabled);
+    responder.matched_hash = removed;
+    el.peers[slot].mse_responder = responder;
+    try std.testing.expect(!peer_steps.rememberMseTorrent(&el, slot));
+    try std.testing.expectEqual(0, el.peer_count);
+    for (0..4) |_| try el.tick();
+    try std.testing.expectEqual(.free, el.peers[slot].state);
+}
+
+test "a peer without encryption is dialed again without, except during shutdown" {
+    const SimIO = @import("sim_io.zig").SimIO;
+    const EL = @import("event_loop.zig").EventLoopOf(SimIO);
+    for ([_]bool{ false, true }) |is_draining| {
+        var el = try EL.initBareWithIO(std.testing.allocator, try SimIO.init(std.testing.allocator, .{ .socket_capacity = 2, .faults = .{ .connect_latency_ns = std.time.ns_per_s } }), 0);
+        defer el.deinit();
+        el.encryption_mode = .preferred;
+        const id = try el.addTorrentContext(.{ .shared_fds = &.{}, .info_hash = @splat(0xAA), .peer_id = @splat(0xCC) });
+        const fds = try el.io.createSocketpair();
+        const peer = &el.peers[0];
+        peer.* = .{ .fd = fds[0], .state = .connecting, .torrent_id = id, .address = .initIp4(.{ 10, 0, 0, 1 }, 6881) };
+        el.peer_count = 1;
+        el.markActivePeer(0);
+        el.attachPeerToTorrent(id, 0);
+        handleConnectResult(&el, 0, 0);
+        for (0..4) |_| try el.tick();
+        try std.testing.expectEqual(.mse_handshake_recv, peer.state);
+
+        el.draining = is_draining;
+        el.io.closeSocket(fds[1]);
+        for (0..4) |_| try el.tick();
+        try std.testing.expectEqual(!is_draining, peer.mse_fallback);
+        try std.testing.expectEqual(@intFromBool(!is_draining), el.peer_count);
+    }
 }
 
 test "body completion does not re-arm a slot removed by message processing" {

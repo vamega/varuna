@@ -1440,7 +1440,11 @@ pub fn EventLoopOf(comptime IO: type) type {
         pub fn attachPeerToTorrent(self: *Self, torrent_id: TorrentId, slot: u16) void {
             const tc = self.getTorrentContext(torrent_id) orelse return;
             const peer = &self.peers[slot];
-            if (peer.torrent_peer_index != null) return;
+            if (peer.torrent_peer_index) |idx| {
+                std.debug.assert(peer.torrent_id == torrent_id);
+                std.debug.assert(tc.peer_slots.items[idx] == slot);
+                return;
+            }
 
             peer.torrent_peer_index = @intCast(tc.peer_slots.items.len);
             tc.peer_slots.append(self.allocator, slot) catch {
@@ -1464,15 +1468,10 @@ pub fn EventLoopOf(comptime IO: type) type {
             const tc = self.getTorrentContext(torrent_id) orelse return;
             const peer = &self.peers[slot];
             const idx = peer.torrent_peer_index orelse return;
-            if (idx < tc.peer_slots.items.len) {
-                if (idx + 1 < tc.peer_slots.items.len) {
-                    const moved_slot = tc.peer_slots.items[tc.peer_slots.items.len - 1];
-                    _ = tc.peer_slots.swapRemove(idx);
-                    self.peers[moved_slot].torrent_peer_index = idx;
-                } else {
-                    _ = tc.peer_slots.swapRemove(idx);
-                }
-            }
+            // Otherwise this would remove another peer and leave this one.
+            std.debug.assert(tc.peer_slots.items[idx] == slot);
+            _ = tc.peer_slots.swapRemove(idx);
+            if (idx < tc.peer_slots.items.len) self.peers[tc.peer_slots.items[idx]].torrent_peer_index = idx;
             peer.torrent_peer_index = null;
 
             if (tc.peer_slots.items.len == 0) {
@@ -1880,7 +1879,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             return slot;
         }
 
-        /// Register a pre-connected inbound fd for `torrent_id`. Test/sim-only
+        /// Register a pre-connected inbound fd. Test/sim-only
         /// shortcut around the production accept path: the caller
         /// (typically a `Simulator` driver) has already set up a socketpair
         /// and assigned one end to a SimPeer; this routes the other end into
@@ -1889,8 +1888,8 @@ pub fn EventLoopOf(comptime IO: type) type {
         ///
         /// Mirrors `peer_handler.handleAccepted` but skips ban-list / drain /
         /// disposition / connection-limit checks (the caller is the sim, not
-        /// the network). The torrent_id is known up front so we can attach
-        /// immediately rather than wait for the handshake's info_hash match.
+        /// the network). As there, the handshake alone tells which torrent the
+        /// peer joins. `torrent_id` only has to exist.
         pub fn addInboundPeer(
             self: *Self,
             torrent_id: TorrentId,
@@ -1906,7 +1905,6 @@ pub fn EventLoopOf(comptime IO: type) type {
                 .fd = fd,
                 .state = .inbound_handshake_recv,
                 .mode = .inbound,
-                .torrent_id = torrent_id,
                 .address = peer_addr,
             };
             peer.handshake_offset = 0;
@@ -1914,7 +1912,6 @@ pub fn EventLoopOf(comptime IO: type) type {
 
             self.peer_count += 1;
             self.markActivePeer(slot);
-            self.attachPeerToTorrent(torrent_id, slot);
 
             // Start receiving the peer's handshake. On submission failure,
             // unwind the slot so the caller doesn't see a half-formed peer.

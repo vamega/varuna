@@ -566,6 +566,7 @@ fn executeUtpMseAction(self: anytype, peer_slot: u16, action: mse.MseAction, is_
             } else {
                 const mr = peer.mse_responder.?;
                 peer.crypto = mr.result();
+                if (!peer_steps.rememberMseTorrent(self, peer_slot)) return;
                 // The peer may have put its BT handshake inside the MSE handshake.
                 const payload = mr.initialPayload();
                 @memcpy(peer.handshake_buf[0..payload.len], payload);
@@ -612,7 +613,7 @@ fn peerClosedUtp(self: anytype, peer_slot: u16) void {
     if (peer.state == .connecting) return self.connectFailed(peer_slot);
     const has_no_mse = peer.mode == .outbound and peer.state == .mse_handshake_recv and
         self.encryption_mode == .preferred and !peer.mse_fallback;
-    if (!has_no_mse or self.draining) return self.removePeer(peer_slot);
+    if (!has_no_mse) return self.removePeer(peer_slot);
     peer.mse_rejected = true;
     peer.mse_fallback = true;
     redial(self, peer_slot);
@@ -735,6 +736,9 @@ fn receiveMseData(self: anytype, peer_slot: u16, data: []const u8) usize {
 /// Replaces the connection of an outbound peer during its MSE handshake.
 pub fn redial(self: anytype, peer_slot: u16) void {
     const peer = &self.peers[peer_slot];
+    std.debug.assert(peer.mode == .outbound);
+    std.debug.assert(peer.transport == .utp);
+    if (self.draining) return self.removePeer(peer_slot);
     self.allocator.destroy(peer.mse_initiator.?);
     peer.mse_initiator = null;
     peer.mse_recv_remaining = &.{};
@@ -1140,6 +1144,51 @@ test "a uTP peer that starts with an MSE handshake gets an encrypted answer" {
         crypto.decryptBuf(&hello);
         try std.testing.expectEqualSlices(u8, &pw.serializeHandshake(info_hash, @splat('p')), &hello);
         try std.testing.expectEqual(1, seeder.el.peerCountForTorrent(seeder.torrent_id));
+    }
+}
+
+test "a uTP peer that encrypts for one torrent cannot join another" {
+    const Random = @import("../runtime/random.zig").Random;
+    const v1: [20]u8 = @splat(0xb1);
+    const v2: [20]u8 = @splat(0xb2);
+    for ([_]struct { key: ?[20]u8, named: ?[20]u8, joins: bool }{
+        .{ .key = null, .named = v1, .joins = false },
+        .{ .key = v2, .named = null, .joins = false },
+        .{ .key = v1, .named = v2, .joins = true },
+        .{ .key = v2, .named = v1, .joins = true },
+    }) |case| {
+        errdefer printReport("case: {any}\n", .{case});
+        const seeder = try TestSeeder.create();
+        defer seeder.destroy();
+        const el = &seeder.el;
+        el.encryption_mode = .forced;
+        const own = seeder.session.metainfo.info_hash;
+        const hybrid = try el.addTorrentContext(.{ .shared_fds = &.{}, .info_hash = v1, .info_hash_v2 = v2, .peer_id = @splat('p') });
+        var client: TestClient = .{ .el = el };
+        receiveTestPacket(el, TestClient.remote, .st_syn, 100, 1, 0, "");
+
+        var random: Random = .simRandom(1);
+        var handshake: mse.MseInitiatorHandshake = .init(&random, case.key orelse own, .forced);
+        var crypto = next: switch (handshake.start()) {
+            .send => |bytes| {
+                client.send(bytes);
+                continue :next handshake.feedSend();
+            },
+            .recv => |buf| {
+                try client.receive(buf);
+                continue :next handshake.feedRecv(buf.len);
+            },
+            .complete => handshake.result(),
+            .failed => return error.MseFailed,
+        };
+        var hello = pw.serializeHandshake(case.named orelse own, @splat('q'));
+        crypto.encryptBuf(&hello);
+        client.send(&hello);
+        try std.testing.expectEqual(@intFromBool(case.joins), el.peer_count);
+        try std.testing.expectEqual(@intFromBool(case.joins), el.peerCountForTorrent(hybrid));
+        try std.testing.expectEqual(0, el.peerCountForTorrent(seeder.torrent_id));
+        if (case.joins) el.removePeer(0);
+        try std.testing.expectEqual(0, el.peerCountForTorrent(hybrid));
     }
 }
 

@@ -142,7 +142,7 @@ test "a banned peer cannot connect over uTP" {
 
 test "a uTP peer without encryption is tried again without, unless encryption is a must" {
     for ([_]varuna.crypto.mse.EncryptionMode{ .preferred, .forced }) |mode| {
-        for ([_]varuna.net.utp.PacketType{ .st_fin, .st_reset }) |goodbye| {
+        for ([_]varuna.net.utp.PacketType{ .st_fin, .st_reset }) |goodbye| for ([_]bool{ false, true }) |is_draining| {
             var h: Harness = undefined;
             try h.init();
             defer h.deinit();
@@ -152,8 +152,9 @@ test "a uTP peer without encryption is tried again without, unless encryption is
             const encrypted = try h.accept();
             try testing.expect(encrypted.payload_len != 68);
             const id = encrypted.header.connection_id -% 1;
+            h.el.draining = is_draining;
             h.receive(packetOf(goodbye, id, 1, encrypted.header.seq_nr));
-            if (mode == .forced) {
+            if (mode == .forced or is_draining) {
                 try testing.expectEqual(0, h.el.peer_count);
                 continue;
             }
@@ -167,7 +168,7 @@ test "a uTP peer without encryption is tried again without, unless encryption is
             // It does not go on for ever.
             h.receive(packetOf(goodbye, plain.header.connection_id -% 1, 1, plain.header.seq_nr));
             try testing.expectEqual(0, h.el.peer_count);
-        }
+        };
     }
 }
 
