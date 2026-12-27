@@ -78,7 +78,7 @@
         .name = "utp-batch-sent-again",
         .file = "src/io/seed_handler.zig",
         .old = "catch return sent;",
-        .new = "catch return 0;",
+        .new = "catch return sent * 0;",
     },
     .{
         .name = "dial-opens-udp-socket-itself",
@@ -96,7 +96,7 @@
         .name = "udp-option-on-the-stack",
         .file = "src/io/event_loop.zig",
         .old = "            self.setsockoptForStartup(.{\n                .fd = fd,\n                .level = posix.SOL.SOCKET,\n                .optname = posix.SO.RCVBUF,\n                .optval = &udp_recv_buffer_size,",
-        .new = "            const on_stack = udp_recv_buffer_size;\n            self.setsockoptForStartup(.{\n                .fd = fd,\n                .level = posix.SOL.SOCKET,\n                .optname = posix.SO.RCVBUF,\n                .optval = &on_stack,",
+        .new = "            var on_stack = udp_recv_buffer_size;\n            std.mem.doNotOptimizeAway(&on_stack);\n            self.setsockoptForStartup(.{\n                .fd = fd,\n                .level = posix.SOL.SOCKET,\n                .optname = posix.SO.RCVBUF,\n                .optval = &on_stack,",
     },
     .{
         .name = "late-socket-connects-during-shutdown",
@@ -108,13 +108,13 @@
         .name = "failed-event-loop-keeps-send-pool",
         .file = "src/io/event_loop.zig",
         .old = "            errdefer pending_send_pool.deinit(allocator);\n",
-        .new = "",
+        .new = "            errdefer if (false) pending_send_pool.deinit(allocator);\n",
     },
     .{
         .name = "failed-event-loop-keeps-io",
         .file = "src/io/event_loop.zig",
         .old = "            errdefer owned_io.deinit();\n",
-        .new = "",
+        .new = "            errdefer if (false) owned_io.deinit();\n",
     },
     .{
         .name = "failed-first-torrent-keeps-event-loop",

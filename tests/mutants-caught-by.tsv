@@ -109,6 +109,7 @@ busy-walk-begins-again	src.root	daemon.session_manager.test.torrents that wait f
 canceled-delete-leaves-directories-open	src.root	storage.delete_job.test.DeleteJob: a canceled job closes the directories that it reads
 canceled-resize-leaks-mapping	tests.all	io_backend_parity_test.test.closeSocket unmaps a file whose resize still waits
 canceled-resize-unmaps-under-older-sync	tests.all	io_backend_parity_test.test.closeSocket leaves the mapping of a canceled resize to a sync that still reads it
+cancelled-response-keeps-buffer	src.root	io.protocol.test.cancel removes matching queued response
 cancelled-start-waits-for-others	src.root	io.worker_pool.test.a job that has not begun is taken back without a wait for the others
 carrier-network-is-public	src.root	net.address.test.local addresses are known in every form
 checked-piece-checked-again	src.root	io.seed_handler.test.a v2 piece that nobody checked is sent only if its hash is right
@@ -185,6 +186,7 @@ dht-token-in-a-copy	src.root	dht.lookup.test.the token of a node lies in the loo
 dht-waiting-search-forgotten	tests.all	dht_many_torrents_test.test.every torrent is searched again and again, in turn
 dht-without-packet-limit	tests.all	dht_many_torrents_test.test.more torrents than fit in one round take turns, and send no more packets
 diagnostics-without-metadata-connections	tests.all	magnet_test.test.the diagnostics of a magnet link count the connections that do not exist yet
+dial-opens-udp-socket-itself	src.root	io.event_loop.test.dialing over uTP leaves the UDP socket to the next pass
 dialed-in-peer-owes-for-ever	src.root	io.peer_policy.test.checkPeerTimeouts removes a peer that dialed us and owes us blocks
 directory-mode-stops-move	src.root	storage.move_job.test.MoveJob: the owner and mode of a directory do not stop a move
 disabled-web-seed-comes-back	src.root	net.web_seed.test.disable web seed permanently
@@ -239,6 +241,9 @@ existing-files-not-checked	tests.all	restore_test.test.a torrent added again at 
 exit-asks-for-more-pieces	tests.all	disk_failure_test.test.an exit finishes the pieces that are on their way, and asks for no others
 exit-drops-late-pieces	tests.all	disk_failure_test.test.an exit finishes the pieces that are on their way, and asks for no others
 exit-waits-for-dead-checks	src.root	io.seed_handler.test.the end of the event loop does not wait for a check that ended with the hasher
+failed-event-loop-keeps-io	src.root	io.event_loop.test.an event loop that cannot be made leaves nothing behind
+failed-event-loop-keeps-send-pool	src.root	io.event_loop.test.an event loop whose first torrent fails leaves nothing behind
+failed-first-torrent-keeps-event-loop	src.root	io.event_loop.test.an event loop whose first torrent fails leaves nothing behind
 failed-move-forgets-moved-files	tests.all	restore_test.test.a move that stops halfway can be finished or undone
 failed-piece-not-released	tests.all	peer_rules_test.test.a piece that fails its hash is downloaded again
 failed-rearm-lost	tests.all	io_backend_parity_test.test.an operation whose rearm fails ends with the error
@@ -256,8 +261,10 @@ file-tree-leaks-path	src.root	torrent.file_tree.test.a file tree frees its paths
 files-created-before-skip-is-forgotten	tests.all	restore_test.test.no file is created until the database knows that skip_checking is dropped
 files-sorted-by-whole-path	src.root	torrent.create.test.each file of a padded torrent starts at a piece
 flush-enters-for-nothing	tests.all	io_backend_parity_test.test.RealIO does not enter the kernel to flush nothing
+flushed-response-keeps-buffer	src.root	io.seed_handler.test.the last block of a v2 file is served with its padding
 followers-of-read-forgotten	tests.all	peer_rules_test.test.a piece is read once for all requests that wait for it
 form-plus-not-encoded	src.root	net.http_text.test.percent-encoding round-trips and uses only safe bytes
+freed-packet-handle-stays-valid	src.root	net.utp_packet_pool.test.a packet handle does not fit its slot after it was freed
 full-disk-not-noticed	tests.all	restore_test.test.files are deleted although the full disk cannot take the removal
 full-pipeline-for-one-token	tests.all	peer_rules_test.test.the download limit holds requests back
 full-ring-stops-tick	tests.all	io_backend_parity_test.test.RealIO ticks with a full submission queue
@@ -290,6 +297,8 @@ http-body-start-in-last-piece	tests.properties.all	fragments.test.an HTTP answer
 http-consumes-next-message	tests.properties.all	fragments.test.HTTP chunked messages end exactly after the trailers in any pieces
 http-pools-surplus	tests.all	executor_lifetime_test.test.response bodies are decoded, bounded and checked
 http-trailers-without-limit	src.root	io.http_parser.test.HTTP chunk extensions and trailers are bounded across reads
+huge-page-cache-forgets-holes	src.root	storage.huge_page_cache.test.huge page cache alloc and reset
+huge-page-cache-size-overflows	src.root	storage.huge_page_cache.test.huge page cache of more bytes than there are addresses is empty
 hybrid-added-twice	tests.all	restore_test.test.a link with only a v2 hash becomes a torrent that keeps this hash
 hybrid-download-checks-v1-only	src.root	io.peer_policy.test.a hybrid piece needs both hashes, and nobody is blamed if they contradict each other
 hybrid-end-padding-not-checked	src.root	torrent.metainfo.test.both parts of a hybrid torrent must have the same files
@@ -317,6 +326,7 @@ last-of-equal-keys	tests.properties.all	torrents.test.the info-hash is of the di
 last-recheck-overtakes	tests.all	recheck_test.test.the rechecks of many torrents share a limit of pieces for each pass
 last-sync-ignores-earlier-error	tests.all	torrent_sync_test.test.the last sync of a removed torrent reports its pieces only if no sync failed
 late-mapping-installed	tests.all	io_backend_parity_test.test.closeSocket ends a read whose mapping is not installed yet
+late-socket-connects-during-shutdown	src.root	io.event_loop.test.a socket that opens during shutdown does not connect
 layout-piece-offset-0	tests.properties.all	torrents.test.every byte of every file is in one piece, at one place
 ledbat-zero-delay	src.root	net.ledbat.test.ledbat takes no base delay from a peer that has not measured one
 lifted-ban-saved	tests.all	restore_test.test.a peer that sent bad data stays banned
@@ -426,7 +436,7 @@ next-header-forgotten	tests.all	disk_failure_test.test.a download that ends duri
 next-request-over-this-one	tests.all	rpc_server_sim_test.test.a request stays whole when the next one has already come
 no-completed-after-recheck	tests.all	disk_failure_test.test.a download that ends during a recheck is announced as completed
 no-padding-at-the-end	src.root	torrent.create.test.a torrent has padding only when it was asked for and has several files
-no-room-for-next-header	tests.properties.all	fragments.test.what a peer says means the same in any pieces
+no-room-for-next-header	tests.properties.all	fragments.test.what a peer says means the same in any pieces, over TCP and uTP
 no-sync-at-exit	tests.all	restore_test.test.pieces that finished just before a pause or an exit are saved as finished
 no-sync-at-pause	tests.all	restore_test.test.pieces that finished just before a pause or an exit are saved as finished
 old-padding-stays	tests.all	restore_test.test.a removal with files deletes old padding files, if nothing can be lost
@@ -499,6 +509,7 @@ private-magnet-keeps-other-peers	tests.all	magnet_test.test.a private magnet lin
 private-scrapes-all-trackers	tests.all	sim_executors_test.test.private tracker failover drops old peers and keeps one tracker active
 private-stop-cancels-start	tests.all	sim_executors_test.test.private tracker failover drops old peers and keeps one tracker active
 queue-off-keeps-waiting	tests.all	api_endpoints_test.test.turning the queue off lets go of what waits in it
+queued-response-borrows-buffer	src.root	io.seed_handler.test.the last block of a v2 file is served with its padding
 queued-seed-counts-as-download	src.root	daemon.queue_manager.test.a torrent that is checked or fetches its metadata holds its slot
 queued-unmap-does-not-wait	tests.all	io_backend_parity_test.test.a larger mapping of a file leaves the first one to a sync that still reads it
 quick-start-loses-dht-turn	tests.all	restore_test.test.a restart goes on with the DHT searches where the last run ended
@@ -534,6 +545,7 @@ remove-without-goodbye	tests.all	magnet_test.test.removing a torrent whose track
 removed-added-tracker-without-goodbye	tests.all	magnet_test.test.a tracker that is removed hears that the torrent leaves, and the others hear nothing
 removed-metainfo-tracker-without-goodbye	tests.all	magnet_test.test.a tracker from the metainfo that is removed hears that the torrent leaves
 removed-torrent-blocks-joined	src.root	io.event_loop.test.event loop supports high torrent counts with hashed lookup and slot reuse
+removed-torrent-keeps-cached-buffer	src.root	dht.krpc.test.parse rejects non-dict input
 removed-tracker-leaves-its-round-open	tests.all	magnet_test.test.when the last tracker to answer is removed, the others are asked again soon
 rename-in-doubt-forgotten	src.root	storage.move_job.test.MoveJob: whatever fails, no file is lost, and the move can be repeated or undone
 repeated-copy-needs-every-source	src.root	storage.move_job.test.MoveJob: whatever fails, no file is lost, and the move can be repeated or undone
@@ -574,12 +586,14 @@ scrape-word-in-the-query	src.root	tracker.scrape.test.a slash in the query does 
 second-copy-of-piece-is-used	src.root	torrent.piece_tracker.test.a claimed piece is not claimed again
 seed-announces-completed	tests.all	restore_test.test.a seed that comes back tells its tracker that it started, not that it completed
 seeding-time-includes-stops	tests.all	restore_test.test.seeding time excludes pauses, checks and downtime when enforcing a limit
+send-has-too-many-parts	src.root	io.seed_handler.test.one send has no more parts than the kernel takes
 sequential-skips-for-good	src.root	torrent.piece_tracker.test.sequential mode comes back to pieces that the last peer did not have
 serve-incomplete-piece	tests.all	peer_rules_test.test.a piece we have not verified is never served
 serve-past-piece-end	src.root	io.seed_handler.test.the last block of a v2 file is served with its padding
 short-bitfield-accepted	src.root	io.utp_handler.test.uTP body delivery does not re-arm a slot removed by message processing
 short-handshake-send-not-finished	tests.all	peer_rules_test.test.the upload limit delays answers, and peers take turns
 short-unchecked-file-is-disk-error	tests.all	restore_test.test.a wrong piece of a torrent added with skip_checking is never sent and leads to a check
+shortened-buffer-changes-class	src.root	io.buffer_pools.test.a shortened message buffer goes back to its own class
 shutdown-deadline-expires-late	src.root	io.event_loop.test.shutdown deadline covers final I/O drain and cannot be extended
 shutdown-drain-ignores-pending-io	src.root	io.event_loop.test.shutdown refuses to release buffers while an I/O backend cannot drain
 silent-tracker-asked-for-each-torrent	tests.all	sim_executors_test.test.a silent tracker holds up nobody but itself
@@ -613,11 +627,13 @@ span-callback-loses-reuse	src.root	io.disk_io.test.a span is available for reuse
 speed-limit-forgets-debt	src.root	io.rate_limiter.test.what was spent beyond the tokens is paid back first
 spoiled-padding-stops-hybrid	src.root	io.peer_policy.test.a hybrid piece needs both hashes, and nobody is blamed if they contradict each other
 sqlite-replace-no-delete	src.root	storage.state_db.test.resume db replaceCompletePieces drops stale entries (recheck pruning)
+stale-response-keeps-buffer	src.root	io.seed_handler.test.displaced cached pieces live until their answers are sent, also if the torrent goes
 stalled-send-forgotten	tests.all	peer_rules_test.test.an encrypted stream stays intact when a message cannot be sent at once
 stalled-send-overtaken	tests.all	peer_rules_test.test.an encrypted stream stays intact when a message cannot be sent at once
 start-walk-in-one-pass	src.root	daemon.session_manager.test.the walk that starts waiting torrents takes a part of the queue in each pass
 start-walk-misses-moved	src.root	daemon.session_manager.test.the walk that starts waiting torrents takes a part of the queue in each pass
 startup-wait-forgets-abandonment	src.root	io.event_loop.test.a startup cancellation keeps its completion through a tick error
+stateless-reset-has-a-slot	src.root	net.utp_manager.test.manager resets unknown connection_id
 status-log-loses-oldest-on-wrap	src.root	runtime.status_log.test.status log keeps the newest messages in order across wraparound
 stop-before-the-goodbye	tests.all	magnet_test.test.an idle daemon that stops says goodbye to its tracker, but not for long
 stop-waits-for-a-deletion	tests.all	restore_test.test.a torrent that waits for a deletion can be stopped, removed and added again
@@ -683,6 +699,7 @@ tracker-shutdown-skips-udp	tests.all	sim_executors_test.test.tracker shutdown dr
 transfer-caps-downloaded-at-verified	src.root	daemon.torrent_session.test.transfer counters preserve verified, restored and current bytes through stop
 trust-penalty-1	src.root	io.peer_policy.test.penalizePeerTrust decrements trust_points by 2 and increments hashfails
 two-sends-per-peer	tests.all	disk_failure_test.test.a download that ends during a recheck is announced as completed
+udp-option-on-the-stack	src.root	io.event_loop.test.the option of the UDP socket outlives a tick error
 udp-silence-means-tracker-down	tests.all	sim_executors_test.test.a request without an answer does not cost other torrents theirs
 unchecked-piece-sent-at-once	src.root	io.seed_handler.test.a v2 piece that nobody checked is sent only if its hash is right
 unchecked-pieces-not-restored	tests.all	restore_test.test.a torrent added with skip_checking seeds at once and checks each piece before the first upload
@@ -707,6 +724,7 @@ utp-64-timeouts	tests.all	utp_link_test.test.each of many silent peers loses its
 utp-ack-of-unsent	src.root	net.utp.test.an ACK for what we have not sent is ignored
 utp-backoff-stays	src.root	net.utp.test.an ACK ends the backoff
 utp-banned-peer-accepted	tests.all	utp_peer_test.test.a banned peer cannot connect over uTP
+utp-batch-sent-again	src.root	io.utp_handler.test.a uTP block that is in the stream is not sent again when the next one fails
 utp-bytes-for-the-next-connection	src.root	io.utp_handler.test.bytes of a uTP connection that has ended do not reach the next one in its slot
 utp-cancel-loses-packet	src.root	io.utp_handler.test.uTP retains a detached listener until its last packet completion
 utp-data-is-duplicate-ack	src.root	net.utp.test.DATA from the peer is no duplicate ACK
@@ -787,6 +805,7 @@ waiting-candidate-forgotten	src.root	io.event_loop.test.peer candidates persist 
 waiting-peers-not-woken	tests.all	peer_rules_test.test.blocks whose request could not be sent are requested again
 waiting-recheck-never-reads	tests.all	recheck_test.test.the rechecks of many torrents share a limit of pieces for each pass
 wanted-bytes-rounds-final-piece-up	src.root	torrent.piece_tracker.test.wanted bytes account for empty and single-piece torrents
+wanted-udp-socket-never-opens	src.root	io.event_loop.test.dialing over uTP leaves the UDP socket to the next pass
 web-seed-asks-through-each-redirect	tests.all	web_seed_files_test.test.files that a web seed has on a mirror are asked for there
 web-seed-bytes-count-as-right	src.root	net.web_seed.test.requests that fail side by side are one failure
 web-seed-failures-side-by-side-add-up	src.root	net.web_seed.test.requests that fail side by side are one failure
