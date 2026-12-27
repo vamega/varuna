@@ -343,6 +343,7 @@ pub fn handleUtMetadata(self: anytype, slot: u16, ext_payload: []const u8) void 
 
     switch (msg.msg_type) {
         .request => {
+            if (hasTooMuchUnsent(self, slot)) return self.removePeer(slot);
             // Peer is requesting a metadata piece from us.
             // We can only serve if we have the torrent's info dictionary.
             const tc = self.getTorrentContext(peer.torrent_id) orelse return;
@@ -431,6 +432,28 @@ fn sendUtMetadataReject(self: anytype, slot: u16, peer: *Peer, piece: u32) void 
 }
 
 // ── SQE helpers ───────────────────────────────────────
+
+/// What may wait to be sent to a peer that asks for more hashes or metadata. One
+/// that does not read the answers must not fill the memory.
+const max_unsent_bytes = 16 * 1024 * 1024;
+pub const max_unsent_messages = 1024;
+
+pub fn hasTooMuchUnsent(self: anytype, slot: u16) bool {
+    const peer = &self.peers[slot];
+    if (peer.transport == .utp) {
+        const manager = self.utp_manager orelse return false;
+        const socket = manager.getSocket(peer.utp_slot orelse return false) orelse return false;
+        return socket.pendingSendSlice().len > max_unsent_bytes;
+    }
+    var messages: usize = 0;
+    var bytes: usize = 0;
+    for (self.pending_sends.items) |send| {
+        if (send.slot != slot or send.abandoned) continue;
+        messages += 1;
+        if (send.storage == .owned) bytes += send.storage.owned.buf.len;
+    }
+    return messages > max_unsent_messages or bytes > max_unsent_bytes;
+}
 
 pub fn submitMessage(self: anytype, slot: u16, id: u8, payload: []const u8) !void {
     const peer = &self.peers[slot];

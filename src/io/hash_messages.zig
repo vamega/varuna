@@ -29,10 +29,6 @@ const answer_timeout_seconds = 20;
 const pause_seconds = 60;
 /// Of trees over the pieces of a file, for each torrent.
 const max_cached_trees = 32;
-/// What may wait to be sent to a peer that asks for more hashes. One that does
-/// not read the answers must not fill the memory.
-const max_unsent_bytes = 16 * 1024 * 1024;
-const max_unsent_messages = 1024;
 
 pub fn addTorrent(self: anytype, tc: *TorrentContext) !void {
     const session = tc.session orelse return;
@@ -131,25 +127,8 @@ pub fn handleReject(self: anytype, slot: u16, payload: []const u8) void {
 // ── Answering ────────────────────────────────────────────
 
 pub fn handleRequest(self: anytype, slot: u16, payload: []const u8) void {
-    if (hasTooMuchUnsent(self, slot)) return self.removePeer(slot);
+    if (protocol.hasTooMuchUnsent(self, slot)) return self.removePeer(slot);
     giveAnswer(self, slot, .decode(payload[0..Request.size]));
-}
-
-fn hasTooMuchUnsent(self: anytype, slot: u16) bool {
-    const peer = &self.peers[slot];
-    if (peer.transport == .utp) {
-        const manager = self.utp_manager orelse return false;
-        const socket = manager.getSocket(peer.utp_slot orelse return false) orelse return false;
-        return socket.pendingSendSlice().len > max_unsent_bytes;
-    }
-    var messages: usize = 0;
-    var bytes: usize = 0;
-    for (self.pending_sends.items) |send| {
-        if (send.slot != slot or send.abandoned) continue;
-        messages += 1;
-        if (send.storage == .owned) bytes += send.storage.owned.buf.len;
-    }
-    return messages > max_unsent_messages or bytes > max_unsent_bytes;
 }
 
 /// Every request gets the hashes or a reject, at once or when the hasher has
@@ -714,7 +693,7 @@ test "a peer that reads no answers does not get any number of them" {
     var fixture: Fixture = undefined;
     try fixture.init(torrent_with_layer, .everything);
     defer fixture.deinit();
-    for (0..max_unsent_messages) |_| try fixture.receive(0, 21, hashes_all[0..48]);
+    for (0..protocol.max_unsent_messages) |_| try fixture.receive(0, 21, hashes_all[0..48]);
     try testing.expect(fixture.isConnected(0));
     for (0..2) |_| if (fixture.isConnected(0)) try fixture.receive(0, 21, hashes_all[0..48]);
     try testing.expect(!fixture.isConnected(0));

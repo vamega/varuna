@@ -2790,7 +2790,7 @@
     .{
         .name = "hash-answers-without-limit",
         .file = "src/io/hash_messages.zig",
-        .old = "if (hasTooMuchUnsent(self, slot)) return self.removePeer(slot);",
+        .old = "if (protocol.hasTooMuchUnsent(self, slot)) return self.removePeer(slot);",
         .new = "",
     },
     .{

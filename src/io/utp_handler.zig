@@ -1143,6 +1143,30 @@ test "a uTP peer that starts with an MSE handshake gets an encrypted answer" {
     }
 }
 
+test "a uTP peer that asks for metadata and reads no answer is dropped" {
+    const seeder = try TestSeeder.create();
+    defer seeder.destroy();
+    const el = &seeder.el;
+    var client: TestClient = .{ .el = el };
+    receiveTestPacket(el, TestClient.remote, .st_syn, 100, 1, 0, "");
+    client.send(&pw.serializeHandshake(seeder.session.metainfo.info_hash, @splat('q')));
+    el.peers[0].extension_ids = .{ .ut_metadata = 3 };
+    const socket = el.utp_manager.?.getSocket(el.peers[0].utp_slot.?).?;
+    const ask = "\x00\x00\x00\x1b\x14\x01d8:msg_typei0e5:piecei0ee";
+
+    // The window of the peer takes only a small part of these.
+    const unread = try std.testing.allocator.alloc(u8, 10 * 1024 * 1024);
+    defer std.testing.allocator.free(unread);
+    @memset(unread, 0);
+    for ([_]bool{ true, false }) |is_answered| {
+        _ = try socket.queueSendBytes(unread);
+        client.send(ask);
+        try std.testing.expectEqual(@intFromBool(is_answered), el.peer_count);
+        // The end of the info dictionary.
+        if (is_answered) try std.testing.expect(std.mem.endsWith(u8, socket.pendingSendSlice(), "hhhe"));
+    }
+}
+
 test "a uTP peer that would hang up because of the key is dialed again, once" {
     const seeder = try TestSeeder.create();
     defer seeder.destroy();

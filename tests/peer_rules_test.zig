@@ -38,13 +38,15 @@ const Remote = struct {
     inbox: std.ArrayList(u8) = .empty,
     /// Number of requests that `Swarm.answerOne` has answered.
     answered: usize = 0,
+    /// It reads no more.
+    is_deaf: bool = false,
 
     fn onRecv(ud: ?*anyopaque, _: *ifc.Completion, result: ifc.Result) ifc.CallbackAction {
         const self: *Remote = @ptrCast(@alignCast(ud.?));
         const n = result.recv catch return .disarm;
         if (n == 0) return .disarm;
         self.inbox.appendSlice(testing.allocator, self.buf[0..n]) catch @panic("OOM");
-        return .rearm;
+        return if (self.is_deaf) .disarm else .rearm;
     }
 
     /// The `n`th message with this id that the event loop sent, without its id.
@@ -504,6 +506,28 @@ test "a private torrent neither offers PEX nor learns peers from it" {
         const learned = s.el.peer_count > 1 or s.el.getTorrentContext(s.tid).?.peer_candidates.count() > 0;
         try testing.expectEqual(!private, learned);
     }
+}
+
+test "a peer that asks for metadata and reads no answer is dropped" {
+    // The hashes of its pieces take more than one part of the metadata.
+    const s = try Swarm.create(.{ .pieces = 1000, .have = &.{0} });
+    defer s.destroy();
+    const r = try s.connect(.they_dialed);
+    try s.say(r, .extended, &.{"\x00d1:md11:ut_metadatai3eee"});
+    const ask = "\x01d8:msg_typei0e5:piecei0ee";
+    try s.say(r, .extended, &.{ask});
+    try testing.expect(r.heard(.extended, 1).?.len > block_size);
+
+    r.is_deaf = true;
+    const limit = 16 * 1024 * 1024;
+    for (0..2 * limit / block_size) |_| {
+        if (!s.isConnected(r)) break;
+        try s.say(r, .extended, &.{ask});
+        var waiting: usize = 0;
+        for (s.el.pending_sends.items) |send| waiting += send.storage.owned.buf.len;
+        try testing.expect(waiting <= limit + 2 * block_size);
+    }
+    try testing.expect(!s.isConnected(r));
 }
 
 // ── Handshake ────────────────────────────────────────────────
