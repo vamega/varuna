@@ -77,6 +77,8 @@ test "addPeersToEventLoop honors uTP-only transport for tracker peers" {
     try std.testing.expectEqual(@as(u64, 1), session.conn_attempts);
     try std.testing.expectEqual(@as(u64, 0), session.conn_failures);
     try std.testing.expect(session.pending_peers == null);
+    // The first dial over uTP waits for the UDP socket.
+    try el.tick();
     try std.testing.expectEqual(@as(u32, 1), el.peer_count);
 
     var found_utp_peer = false;

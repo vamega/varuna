@@ -81,6 +81,18 @@
         .new = "catch return 0;",
     },
     .{
+        .name = "dial-opens-udp-socket-itself",
+        .file = "src/io/event_loop.zig",
+        .old = "                            self.utp_listener_wanted = true;\n                            return true;",
+        .new = "                            self.startUtpListener() catch {};",
+    },
+    .{
+        .name = "wanted-udp-socket-never-opens",
+        .file = "src/io/event_loop.zig",
+        .old = "            self.startWantedUtpListener();\n",
+        .new = "",
+    },
+    .{
         .name = "remove-torrent-index-only",
         .file = "src/io/event_loop.zig",
         .old = "            for (self.peers, 0..) |*peer, i| {",
@@ -3810,8 +3822,8 @@
     .{
         .name = "known-utp-peer-ignores-the-settings",
         .file = "src/io/event_loop.zig",
-        .old = "if (disp.outgoing_tcp and disp.outgoing_utp) candidate.transport else",
-        .new = "if (true or disp.outgoing_tcp and disp.outgoing_utp) candidate.transport else",
+        .old = "const has_choice = disp.outgoing_tcp and disp.outgoing_utp;",
+        .new = "const has_choice = true or disp.outgoing_tcp and disp.outgoing_utp;",
     },
     .{
         .name = "diagnostics-without-metadata-connections",

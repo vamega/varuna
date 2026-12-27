@@ -294,6 +294,8 @@ pub fn EventLoopOf(comptime IO: type) type {
         /// at these in each pass, and at all torrents once a second.
         dialing_torrents: std.AutoArrayHashMapUnmanaged(TorrentId, void) = .empty,
         candidates_checked_at: ?i64 = null,
+        /// A candidate waits for the UDP socket. The next pass opens it.
+        utp_listener_wanted: bool = false,
         web_seed_torrents: std.AutoArrayHashMapUnmanaged(TorrentId, void) = .empty,
         torrent_speeds_at: ?i64 = null,
         /// Some torrent has `new_pieces` that a peer may not know about.
@@ -1615,6 +1617,9 @@ pub fn EventLoopOf(comptime IO: type) type {
             return false;
         }
 
+        /// The UDP socket is only noted as wanted here. Opening it runs the
+        /// callbacks of other operations, and those can remove torrents or
+        /// need a lock that the caller holds.
         pub fn processPeerCandidates(self: *Self) void {
             // They would all fail, and then wait longer than the VPN is down.
             if (self.source.trouble != null) return;
@@ -1638,11 +1643,27 @@ pub fn EventLoopOf(comptime IO: type) type {
             }
         }
 
-        /// Returns whether a limit leaves a candidate waiting.
+        /// Open the UDP socket that a candidate waits for, and dial.
+        fn startWantedUtpListener(self: *Self) void {
+            if (!self.utp_listener_wanted) return;
+            self.utp_listener_wanted = false;
+            if (self.draining or self.source.trouble != null) return;
+            self.startUtpListener() catch |err| log.warn("no uTP without a UDP socket", .{ .reason = err });
+            self.processPeerCandidates();
+        }
+
+        /// After a failure `checkSource` tries again, and nobody waits for it.
+        fn mustWaitForUtpListener(self: *const Self) bool {
+            return self.udp_fd < 0 and !self.udp_listener_failed and !self.draining and self.udp_supported();
+        }
+
+        /// Returns whether a limit or the UDP socket leaves a candidate waiting.
         fn processPeerCandidatesForTorrent(self: *Self, torrent_id: TorrentId) bool {
             while (self.hasRoomForConnection() and self.hasRoomForHalfOpen()) {
                 if (self.establishedPeerCountForTorrent(torrent_id) >= self.max_peers_per_torrent) return true;
                 const now = self.clock.now();
+                const disp = self.transport_disposition;
+                const has_choice = disp.outgoing_tcp and disp.outgoing_utp;
                 const candidate = blk: {
                     const tc = self.getTorrentContext(torrent_id) orelse return false;
                     var idx_opt = tc.peer_candidates.nextConnectableIndex(now);
@@ -1656,14 +1677,18 @@ pub fn EventLoopOf(comptime IO: type) type {
                             idx_opt = tc.peer_candidates.nextConnectableIndex(now);
                             continue;
                         }
+                        const transport = if (has_choice) entry.transport else self.selectTransport();
+                        if (transport == .utp and self.mustWaitForUtpListener()) {
+                            self.utp_listener_wanted = true;
+                            return true;
+                        }
                         tc.peer_candidates.markAttempt(idx, now);
                         break :blk entry;
                     }
                     return false;
                 };
 
-                const disp = self.transport_disposition;
-                const transport = if (disp.outgoing_tcp and disp.outgoing_utp) candidate.transport else self.selectTransport();
+                const transport = if (has_choice) candidate.transport else self.selectTransport();
                 _ = self.addPeerAutoTransportWithSwarmHash(
                     candidate.address,
                     torrent_id,
@@ -2003,7 +2028,7 @@ pub fn EventLoopOf(comptime IO: type) type {
 
         /// Initiate an outbound uTP connection to a peer. Creates the uTP
         /// socket via the UtpManager, sends the SYN packet, and allocates a
-        /// peer slot in the event loop.
+        /// peer slot in the event loop. The UDP socket must be open.
         pub fn addUtpPeer(self: *Self, address: net.Address, torrent_id: TorrentId) !u16 {
             const swarm_hash = try self.defaultOutboundSwarmHash(torrent_id);
             return self.addUtpPeerWithSwarmHash(address, torrent_id, swarm_hash);
@@ -2027,10 +2052,8 @@ pub fn EventLoopOf(comptime IO: type) type {
                 }
             }
 
-            // Ensure the UDP socket and manager are ready.
-            if (self.udp_fd < 0 or self.utp_manager == null) {
-                try self.startUtpListener();
-            }
+            if (!self.udp_supported()) return error.ProxyUdpUnsupported;
+            if (self.udp_fd < 0) return error.NoUtpListener;
             if (self.proxy != null and self.proxy_udp.relay == null) return error.ProxyUdpNotReady;
 
             const mgr = self.utp_manager orelse return error.NoUtpManager;
@@ -2734,6 +2757,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             dht_handler.dhtTick(self);
             self.checkSource();
             self.processPeerCandidates();
+            self.startWantedUtpListener();
             if (self.http_executor) |he| he.tick();
             if (self.udp_tracker_executor) |ute| ute.tick();
             self.tickMetadataFetches();
@@ -4841,4 +4865,43 @@ test "selectTransport falls back to tcp when no outgoing enabled" {
     for (0..10) |_| {
         try std.testing.expectEqual(Transport.tcp, el.selectTransport());
     }
+}
+
+test "dialing over uTP leaves the UDP socket to the next pass" {
+    const SimIO = @import("sim_io.zig").SimIO;
+    const EL = EventLoopOf(SimIO);
+    const Api = struct {
+        el: *EL,
+        torrents: [2]TorrentId,
+        ticks: u32 = 0,
+
+        /// As a request of the WebAPI that arrives in a nested tick.
+        fn removeTorrents(_: *SimIO, context: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.ticks += 1;
+            for (self.torrents) |id| self.el.removeTorrent(id);
+        }
+    };
+    var el = try EL.initBareWithIO(std.testing.allocator, try SimIO.init(std.testing.allocator, .{ .hostility = .none }), 0);
+    defer el.deinit();
+    el.clock = Clock.simAtSecs(1000);
+    el.transport_disposition = .utp_only;
+    var api: Api = .{ .el = &el, .torrents = undefined };
+    for (&api.torrents, 1..) |*id, i| {
+        id.* = try el.addTorrentContext(.{ .shared_fds = &.{}, .info_hash = @splat(@intCast(i)), .peer_id = @splat(9) });
+        try std.testing.expect(try el.enqueuePeerCandidate(.initIp4(.{ 10, 0, 0, @intCast(i) }, 6881), id.*, .tracker));
+    }
+
+    el.io.pre_tick_ctx = &api;
+    el.io.pre_tick_hook = Api.removeTorrents;
+    el.processPeerCandidates();
+    try std.testing.expectEqual(0, api.ticks);
+    try std.testing.expectEqual(2, el.dialing_torrents.count());
+    try std.testing.expectEqual(0, el.peer_count);
+
+    el.io.pre_tick_hook = null;
+    try el.tick();
+    try std.testing.expect(el.udp_fd >= 0);
+    try std.testing.expectEqual(2, el.peer_count);
+    for (api.torrents) |id| try std.testing.expectEqual(1, el.peerCountForTorrent(id));
 }
