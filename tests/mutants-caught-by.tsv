@@ -108,6 +108,7 @@ bulk-queue-reverses-priorities	tests.all	api_endpoints_test.test.bulk queue prio
 busy-walk-begins-again	src.root	daemon.session_manager.test.torrents that wait for a check get their steps a part in each pass
 canceled-delete-leaves-directories-open	src.root	storage.delete_job.test.DeleteJob: a canceled job closes the directories that it reads
 canceled-resize-leaks-mapping	tests.all	io_backend_parity_test.test.closeSocket unmaps a file whose resize still waits
+canceled-resize-unmaps-under-older-sync	tests.all	io_backend_parity_test.test.closeSocket leaves the mapping of a canceled resize to a sync that still reads it
 cancelled-start-waits-for-others	src.root	io.worker_pool.test.a job that has not begun is taken back without a wait for the others
 carrier-network-is-public	src.root	net.address.test.local addresses are known in every form
 checked-piece-checked-again	src.root	io.seed_handler.test.a v2 piece that nobody checked is sent only if its hash is right
@@ -198,6 +199,7 @@ dns-config-ignores-address	src.root	config.test.network DNS mode selects the res
 dns-direct-probes-varlink	src.root	io.dns_cares_async_test.test.c-ares forced direct skips a listening Varlink service
 dns-forced-varlink-leaks	tests.properties.all	dns.test.DNS fallback requires auto mode and a disconnect before the first reply byte
 dns-hosts-case-sensitive	src.root	io.dns_files.test.c-ares hosts aliases honor the bound family and preserve first entries
+dns-job-keeps-worker-reference	src.root	io.dns_threadpool.test.a lookup that the pool refuses frees its job
 dns-miss-same-size-rewrite	src.root	io.dns_files.test.c-ares file snapshots follow replaced symlinks, rewrites and deletion on io_uring
 dns-misses-virtual-deadline	tests.all	sim_executors_test.test.c-ares SimIO delivers NXDOMAIN and expires a silent lookup on virtual time
 dns-missing-timer	src.root	io.dns_cares_async_test.test.c-ares SimIO leaves no pending lookup when the timer cannot be submitted
@@ -230,6 +232,8 @@ endgame-before-free-blocks	tests.all	peer_rules_test.test.a quick peer gets the 
 endgame-block-lost-with-its-first-peer	src.root	io.downloading_piece.test.a block is asked of two peers at most, and stays requested until both are gone
 endgame-block-not-cancelled	tests.all	peer_rules_test.test.in the endgame a block is asked of two peers at most, and once of each
 epoll-mmap-latest-timer-first	tests.all	epoll_mmap_io_test.test.EpollMmapIO multiple timers fire in deadline order
+epoll-registration-without-memory-stays-in-flight	tests.all	epoll_mmap_io_test.test.EpollMmapIO accepts a completion again after a submission without memory
+epoll-timer-without-memory-stays-in-flight	tests.all	epoll_mmap_io_test.test.EpollMmapIO accepts a completion again after a submission without memory
 error-page-stored-as-the-file	tests.all	redirects_test.test.a large page around a redirect or an error is not read
 existing-files-check-forgotten	tests.all	restore_test.test.a kill during an add leaves the torrent there completely or not at all
 existing-files-not-checked	tests.all	restore_test.test.a torrent added again at another path has only the pieces that are there
@@ -307,6 +311,7 @@ kernel-loans-forgets-late-iovecs	src.root	io.kernel_loans.test.a simulated send 
 known-utp-peer-ignores-the-settings	tests.all	utp_peer_test.test.a peer that is known to answer over uTP is dialed there first, unless the settings forbid it
 kqueue-posix-wrong-cancel-tag	src.io.kqueue_posix_io	kqueue_posix_io.test.KqueuePosixIO: makeCancelledResult preserves every op tag
 krpc-text-past-the-end	tests.properties.all	parsers.test.any DHT message is survived
+larger-mapping-unmaps-under-older-sync	tests.all	io_backend_parity_test.test.a larger mapping of a file leaves the first one to a sync that still reads it
 largest-peer-frame-refused	tests.all	peer_rules_test.test.a peer may announce a frame of at most one MiB
 largest-request-refused	tests.all	peer_rules_test.test.a REQUEST over 128 KiB spends no upload allowance and starts no read
 last-of-equal-keys	tests.properties.all	torrents.test.the info-hash is of the dictionary that was parsed
@@ -496,9 +501,13 @@ private-scrapes-all-trackers	tests.all	sim_executors_test.test.private tracker f
 private-stop-cancels-start	tests.all	sim_executors_test.test.private tracker failover drops old peers and keeps one tracker active
 queue-off-keeps-waiting	tests.all	api_endpoints_test.test.turning the queue off lets go of what waits in it
 queued-seed-counts-as-download	src.root	daemon.queue_manager.test.a torrent that is checked or fetches its metadata holds its slot
+queued-unmap-does-not-wait	tests.all	io_backend_parity_test.test.a larger mapping of a file leaves the first one to a sync that still reads it
 quick-start-loses-dht-turn	tests.all	restore_test.test.a restart goes on with the DHT searches where the last run ended
 ratelimit-drops-fraction	src.root	io.rate_limiter.test.frequent refills give the configured rate
 ratelimit-uncapped	src.root	io.rate_limiter.test.an idle bucket holds no more than one second of credit
+real-io-tick-ends-on-signal	src.root	io.real_io.test.RealIO keeps waiting when a signal interrupts the wait
+real-io-tick-inside-callback-unchecked	src.root	io.real_io.test.RealIO panics when a callback calls tick
+real-io-wakeup-ends-batch-without-memory	src.root	io.real_io.test.RealIO dispatches a whole batch when it has no memory for pool results
 recheck-buffers-without-limit	tests.all	recheck_test.test.a limit of bytes holds for the rechecks of many torrents, but any piece can be checked
 recheck-cancel-after-hasher	tests.all	recheck_test.test.shutdown cancels recheck reads before the hasher leaves
 recheck-double-free-4e0df65	tests.all	recheck_test.test.the event loop can stop while the hasher holds a recheck piece
@@ -535,7 +544,10 @@ request-arena-shrink-refunds-slab	src.root	rpc.scratch.test.request arena shrink
 request-length-truncated	tests.properties.all	parsers.test.HAVE, REQUEST and PIECE preserve the piece, offset and block length on the wire
 request-timeout-dead	src.root	io.peer_policy.test.checkPeerTimeouts removes download peers with stalled requests
 requests-do-not-count	tests.all	peer_rules_test.test.the download limit holds requests back
+resize-unmaps-under-older-sync	tests.all	io_backend_parity_test.test.a resize leaves the mapping to a sync that still reads it
 restarted-listener-deaf	tests.all	peer_rules_test.test.a listener that was restarted at once accepts connections
+restored-deletion-ignores-unusable-torrents	tests.all	restore_test.test.a deletion of the last run waits while a torrent of that run is unusable
+restored-deletion-skips-unknown-claims	src.root	daemon.file_owners.test.a deletion of the last run does not own what an unusable torrent may have
 restored-magnet-name-lost	tests.all	restore_test.test.magnet links come back, and as torrents once they had their metadata
 restored-magnet-without-dht	tests.all	magnet_test.test.a magnet link without trackers waits for peers from the user or the DHT
 restored-torrent-queued-twice	src.root	daemon.queue_manager.test.a torrent that is restored after a restart has one place in the queue
@@ -612,12 +624,20 @@ stop-before-the-goodbye	tests.all	magnet_test.test.an idle daemon that stops say
 stop-waits-for-a-deletion	tests.all	restore_test.test.a torrent that waits for a deletion can be stopped, removed and added again
 stop-without-waiting-for-the-goodbye	tests.all	magnet_test.test.an idle daemon that stops says goodbye to its tracker, but not for long
 stopped-seed-counts-as-download	tests.all	disk_failure_test.test.a finished torrent counts as finished while it is loaded again
+storage-abandoned-sizing-leaks	tests.all	storage_writer_test.test.PieceStoreOf(SimIO): init leaves its operations alone when the backend fails
+storage-abandoned-sync-leaks	tests.all	storage_writer_test.test.PieceStoreOf(SimIO): sync leaves its operations alone when the backend fails
 storage-allocates-empty-files	src.root	storage.writer.test.a torrent with an empty file can be stored
 storage-allocates-skipped-files	src.root	storage.writer.test.a torrent that does not fit is refused before it takes space
 storage-failed-start-deletes-old-files	src.root	storage.writer.test.a torrent that does not fit is refused before it takes space
 storage-failed-start-keeps-files	src.root	storage.writer.test.a torrent that does not fit is refused before it takes space
 storage-free-space-unchecked	src.root	storage.writer.test.a torrent that does not fit is refused before it takes space
+storage-frees-sizing-in-flight	tests.all	storage_writer_test.test.PieceStoreOf(SimIO): init leaves its operations alone when the backend fails
+storage-frees-sync-in-flight	tests.all	storage_writer_test.test.PieceStoreOf(SimIO): sync leaves its operations alone when the backend fails
 storage-skipped-file-shrinks	src.root	storage.writer.test.a skipped file has its length, takes no space, and keeps what it has
+storage-start-closes-files-in-flight	tests.all	storage_writer_test.test.PieceStoreOf(SimIO): init leaves its operations alone when the backend fails
+storage-store-closes-files-in-flight	tests.all	storage_writer_test.test.PieceStoreOf(SimIO): sync leaves its operations alone when the backend fails
+storage-wait-ends-on-signal	src.root	storage.writer.test.signals during the wait for the files do not end it
+storage-wait-gives-up-at-once	tests.all	storage_writer_test.test.PieceStoreOf(SimIO): init leaves its operations alone when the backend fails
 store-rejection-history-oom-reports-saved	src.root	storage.torrent_store_writer.test.a rejected store ticket cannot appear saved after allocation failure
 store-stats-lost-when-added-again	tests.all	torrent_store_test.test.a database from before torrents were kept opens with its data
 super-seed-dialed-peer-sees-all	tests.all	peer_rules_test.test.super-seeding shows two pieces at a time, whoever opened the connection

@@ -1173,7 +1173,7 @@ test "closeSocket leaves the mapping of a canceled resize to a sync that still r
 test "a larger mapping of a file leaves the first one to a sync that still reads it" {
     if (!is_linux) return error.SkipZigTest;
     const name = "varuna-mapped-grown";
-    var io = try EpollMmapIO.init(testing.allocator, .{ .file_pool_workers = 1 });
+    var io = try EpollMmapIO.init(testing.allocator, .{ .file_pool_workers = 2 });
     defer io.deinit();
     defer release(io.pool);
     var f = try MappedFile.init(name);
@@ -1212,6 +1212,9 @@ test "a larger mapping of a file leaves the first one to a sync that still reads
 
     hold(io.pool, .msync);
     while (scene.fires < 2) try io.tick(1);
+    // The other worker is free to unmap the first mapping.
+    while (io.pool.in_flight.load(.acquire) < 2 and try MappedFile.countMappings(name) == 2) thread.sleep(std.time.ns_per_ms);
+    thread.sleep(20 * std.time.ns_per_ms);
     try testing.expectEqual(2, try MappedFile.countMappings(name));
 
     release(io.pool);
