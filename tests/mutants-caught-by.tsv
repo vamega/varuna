@@ -494,6 +494,9 @@ removed-torrent-blocks-joined	src.root	io.event_loop.test.event loop supports hi
 removed-tracker-leaves-its-round-open	tests.all	magnet_test.test.when the last tracker to answer is removed, the others are asked again soon
 rename-in-doubt-forgotten	src.root	storage.move_job.test.MoveJob: whatever fails, no file is lost, and the move can be repeated or undone
 repeated-copy-needs-every-source	src.root	storage.move_job.test.MoveJob: whatever fails, no file is lost, and the move can be repeated or undone
+request-arena-forgets-padding	src.root	rpc.scratch.test.request arena counts the space lost to alignment
+request-arena-padding-passes-cap	src.root	rpc.scratch.test.request arena counts the space lost to alignment
+request-arena-shrink-refunds-slab	src.root	rpc.scratch.test.request arena shrink of an inner allocation cannot pass the cap
 request-length-truncated	tests.properties.all	parsers.test.HAVE, REQUEST and PIECE preserve the piece, offset and block length on the wire
 request-timeout-dead	src.root	io.peer_policy.test.checkPeerTimeouts removes download peers with stalled requests
 requests-do-not-count	tests.all	peer_rules_test.test.the download limit holds requests back

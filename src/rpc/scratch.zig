@@ -86,7 +86,8 @@ pub const TieredArena = struct {
     parent: Allocator,
     backing: []u8,
     fba: std.heap.FixedBufferAllocator,
-    /// Cumulative bytes used across slab and spill (since the last reset).
+    /// Cumulative bytes used across slab and spill (since the last reset),
+    /// with the padding in the slab. Always `fba.end_index` plus the spill.
     /// Hard-capped at `cap_bytes`.
     used_bytes: usize = 0,
     cap_bytes: usize,
@@ -237,9 +238,15 @@ pub const TieredArena = struct {
 
         // Try the slab first via the FBA's allocator.
         const fba_alloc = self.fba.allocator();
+        const end_before = self.fba.end_index;
         if (fba_alloc.vtable.alloc(fba_alloc.ptr, len, alignment, ret_addr)) |p| {
-            self.used_bytes += len;
-            return p;
+            const taken = self.fba.end_index - end_before;
+            if (taken <= self.cap_bytes - self.used_bytes) {
+                self.used_bytes += taken;
+                return p;
+            }
+            // The padding does not fit into the cap. A spill needs none.
+            self.fba.end_index = end_before;
         }
 
         // Spill to parent. Stash a SpillNode header before the user buffer
@@ -272,14 +279,11 @@ pub const TieredArena = struct {
         // Slab path: forward to FBA's resize semantics.
         if (self.slabContains(buf)) {
             const fba_alloc = self.fba.allocator();
+            // The slab gets memory back only from its last allocation, although
+            // it lets any of them shrink.
+            const spilled = self.used_bytes - self.fba.end_index;
             const ok = fba_alloc.vtable.resize(fba_alloc.ptr, buf, alignment, new_len, ret_addr);
-            if (ok) {
-                if (new_len > buf.len) {
-                    self.used_bytes += new_len - buf.len;
-                } else {
-                    self.used_bytes -= buf.len - new_len;
-                }
-            }
+            self.used_bytes = spilled + self.fba.end_index;
             return ok;
         }
         // Spilled allocations: do not support in-place resize.
@@ -487,4 +491,33 @@ test "client arenas share spill space and release headers on reset" {
     _ = try second.allocator().alloc(u8, 64);
     second.reset();
     try std.testing.expectEqual(160, available);
+}
+
+test "request arena shrink of an inner allocation cannot pass the cap" {
+    var arena = try TieredArena.init(std.testing.allocator, 64, 64);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const first = try a.alloc(u8, 48);
+    _ = try a.alloc(u8, 16);
+    // The slab gives this memory back only at the reset.
+    try std.testing.expect(a.rawResize(first, .of(u8), 0, @returnAddress()));
+    try std.testing.expectEqual(64, arena.used());
+    try std.testing.expectError(error.OutOfMemory, a.alloc(u8, 32));
+}
+
+test "request arena counts the space lost to alignment" {
+    var arena = try TieredArena.init(std.testing.allocator, 64, 80);
+    defer arena.deinit();
+    const a = arena.allocator();
+    _ = try a.alloc(u8, 1);
+    _ = try a.create(u64);
+    try std.testing.expectEqual(16, arena.used());
+    _ = try a.alloc(u8, 60);
+    try std.testing.expectEqual(60, arena.spillUsed());
+    _ = try a.alloc(u8, 1);
+    // Three bytes are left, but the slab would need seven more to align them.
+    _ = try a.alignedAlloc(u8, .@"8", 2);
+    try std.testing.expectEqual(17, arena.slabUsed());
+    try std.testing.expectEqual(79, arena.used());
+    try std.testing.expectError(error.OutOfMemory, a.alloc(u8, 2));
 }

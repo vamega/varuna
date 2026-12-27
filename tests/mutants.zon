@@ -4713,4 +4713,22 @@
         .old = "errdefer allocator.free(trees);",
         .new = "",
     },
+    .{
+        .name = "request-arena-shrink-refunds-slab",
+        .file = "src/rpc/scratch.zig",
+        .old = "self.used_bytes = spilled + self.fba.end_index;",
+        .new = "self.used_bytes = if (ok and new_len < buf.len) self.used_bytes - (buf.len - new_len) else spilled + self.fba.end_index;",
+    },
+    .{
+        .name = "request-arena-forgets-padding",
+        .file = "src/rpc/scratch.zig",
+        .old = "self.used_bytes += taken;",
+        .new = "self.used_bytes += len;",
+    },
+    .{
+        .name = "request-arena-padding-passes-cap",
+        .file = "src/rpc/scratch.zig",
+        .old = "if (taken <= self.cap_bytes - self.used_bytes) {",
+        .new = "if (taken >= len) {",
+    },
 }
