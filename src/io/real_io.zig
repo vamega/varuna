@@ -149,6 +149,9 @@ pub const RealIO = struct {
     wakeup: *Wakeup,
     /// The ring reads the eventfd of `wakeup`.
     wakeup_armed: bool = false,
+    /// `tick` dispatches from a batch on its stack, so a callback must not
+    /// call it again.
+    in_tick: bool = false,
     failed_rearms: FailedRearms(RealState) = .{},
 
     pub fn init(config: Config) !RealIO {
@@ -247,6 +250,9 @@ pub const RealIO = struct {
     /// `wait_at_least` blocks for at least that many completions before
     /// returning (use 0 for non-blocking, 1 for "advance the loop").
     pub fn tick(self: *RealIO, wait_at_least: u32) !void {
+        assert(!self.in_tick);
+        self.in_tick = true;
+        defer self.in_tick = false;
         while (true) {
             var fired: u32 = 0;
             fired += self.drainFailedRearms();
@@ -256,14 +262,23 @@ pub const RealIO = struct {
             if (wait_at_least != 0 and fired > 0) return;
 
             try self.armWakeup();
-            _ = try self.ring.submit_and_wait(if (wait_at_least == 0) 0 else 1);
+            // The kernel reports a signal only if it has taken no submission,
+            // so nothing is submitted twice.
+            while (true) {
+                _ = self.ring.submit_and_wait(if (wait_at_least == 0) 0 else 1) catch |err| switch (err) {
+                    error.SignalInterrupt => continue,
+                    else => return err,
+                };
+                break;
+            }
 
             var cqes: [32]linux.io_uring_cqe = undefined;
             while (true) {
                 const count = try self.ring.copy_cqes(&cqes, 0);
                 if (count == 0) break;
+                // The ring has forgotten these, so each one is dispatched.
                 for (cqes[0..count]) |cqe| {
-                    fired += try self.dispatchCqe(cqe);
+                    fired += self.dispatchCqe(cqe);
                 }
                 if (count < cqes.len) break;
             }
@@ -285,13 +300,14 @@ pub const RealIO = struct {
         return self.wakeup.waker();
     }
 
-    fn dispatchCqe(self: *RealIO, cqe: linux.io_uring_cqe) !u32 {
+    fn dispatchCqe(self: *RealIO, cqe: linux.io_uring_cqe) u32 {
         if (cqe.user_data == detached_close_sentinel) return 0;
         if (cqe.user_data == detached_cancel_sentinel) return 0;
         if (cqe.user_data == wakeup_sentinel) {
+            // `tick` takes the results of the pool after the batch, and
+            // listens again before it waits.
             self.wakeup_armed = false;
-            // `tick` listens again before it waits.
-            return self.drainPoolCount();
+            return 0;
         }
 
         if (cqe.user_data & deadline_tag != 0) {
@@ -308,15 +324,15 @@ pub const RealIO = struct {
 
         switch (c.op) {
             .open_copy_file_session => {
-                try self.dispatchOpenCopyFileSession(c, cqe);
+                self.dispatchOpenCopyFileSession(c, cqe);
                 return 1;
             },
             .copy_file_chunk => {
-                try self.dispatchCopyFileChunk(c, cqe);
+                self.dispatchCopyFileChunk(c, cqe);
                 return 1;
             },
             .close_copy_file_session => {
-                try self.dispatchCloseCopyFileSession(c, cqe);
+                self.dispatchCloseCopyFileSession(c, cqe);
                 return 1;
             },
             else => {},
@@ -785,7 +801,7 @@ pub const RealIO = struct {
         try self.submitBlockingOp(.{ .fchmod = op }, c);
     }
 
-    fn dispatchOpenCopyFileSession(self: *RealIO, c: *Completion, cqe: linux.io_uring_cqe) !void {
+    fn dispatchOpenCopyFileSession(self: *RealIO, c: *Completion, cqe: linux.io_uring_cqe) void {
         const op = c.op.open_copy_file_session;
         const st = op.session.backendStateAs(RealCopyFileSessionState);
         if (cqe.res < 0) {
@@ -797,7 +813,7 @@ pub const RealIO = struct {
         return self.completeCopyOperation(c, .{ .open_copy_file_session = {} });
     }
 
-    fn dispatchCopyFileChunk(self: *RealIO, c: *Completion, cqe: linux.io_uring_cqe) !void {
+    fn dispatchCopyFileChunk(self: *RealIO, c: *Completion, cqe: linux.io_uring_cqe) void {
         const op = c.op.copy_file_chunk;
         const st = op.session.backendStateAs(RealCopyFileSessionState);
         switch (st.state) {
@@ -850,7 +866,7 @@ pub const RealIO = struct {
         }
     }
 
-    fn dispatchCloseCopyFileSession(self: *RealIO, c: *Completion, cqe: linux.io_uring_cqe) !void {
+    fn dispatchCloseCopyFileSession(self: *RealIO, c: *Completion, cqe: linux.io_uring_cqe) void {
         const op = c.op.close_copy_file_session;
         const st = op.session.backendStateAs(RealCopyFileSessionState);
         if (cqe.res < 0 and st.close_error == null) st.close_error = errnoToError(cqe.err());
@@ -894,7 +910,7 @@ pub const RealIO = struct {
         sqe.rw_flags = splice_f_nonblock;
     }
 
-    fn completeCopyOperation(self: *RealIO, c: *Completion, result: Result) !void {
+    fn completeCopyOperation(self: *RealIO, c: *Completion, result: Result) void {
         realState(c).in_flight = false;
         const cb = c.callback orelse return;
         const action = cb(c.userdata, c, result);
@@ -1488,6 +1504,172 @@ test "RealIO timeout fires on real ring" {
         .timeout => |r| try r,
         else => try testing.expect(false),
     }
+}
+
+fn mainThreadSleeps(pid: posix.pid_t) bool {
+    var path_buf: [32]u8 = undefined;
+    const path = std.fmt.bufPrint(&path_buf, "/proc/{d}/stat\x00", .{pid}) catch unreachable;
+    const opened = linux.open(@ptrCast(path.ptr), .{}, 0);
+    if (linux.errno(opened) != .SUCCESS) return false;
+    const fd: posix.fd_t = @intCast(opened);
+    defer posix.close(fd);
+    var buf: [512]u8 = undefined;
+    const n = posix.read(fd, &buf) catch return false;
+    // "pid (name) state ...", and the name may contain parentheses.
+    const end = std.mem.lastIndexOfScalar(u8, buf[0..n], ')') orelse return false;
+    return end + 2 < n and buf[end + 2] == 'S';
+}
+
+test "RealIO keeps waiting when a signal interrupts the wait" {
+    const fds = try posix.socketpair(posix.AF.UNIX, posix.SOCK.STREAM, 0);
+    defer posix.close(fds[0]);
+    defer posix.close(fds[1]);
+    const pid = std.c.fork();
+    if (pid < 0) return error.SkipZigTest;
+    if (pid == 0) {
+        var io = RealIO.init(.{ .entries = 16 }) catch std.c._exit(2);
+        var timer = Completion{};
+        var received = Completion{};
+        var timer_ctx = TestCtx{};
+        var ctx = TestCtx{};
+        var buf: [1]u8 = undefined;
+        io.timeout(.{ .ns = 60 * std.time.ns_per_s }, &timer, &timer_ctx, testCallback) catch std.c._exit(3);
+        io.recv(.{ .fd = fds[0], .buf = &buf }, &received, &ctx, testCallback) catch std.c._exit(3);
+        // A call that also submits something reports that instead of EINTR.
+        io.tick(0) catch std.c._exit(3);
+        _ = posix.write(fds[0], "r") catch std.c._exit(3);
+        io.tick(1) catch |err| {
+            std.debug.print("tick failed: {t}\n", .{err});
+            std.c._exit(1);
+        };
+        std.c._exit(if (ctx.calls == 1 and timer_ctx.calls == 0) 0 else 4);
+    }
+    errdefer _ = linux.kill(pid, .KILL);
+    var ready: [1]u8 = undefined;
+    try testing.expectEqual(1, try posix.read(fds[1], &ready));
+    while (!mainThreadSleeps(pid)) posix.sched_yield();
+
+    // A stop and a continue end the wait in the kernel with EINTR, even
+    // though the process has no handler for either.
+    var status: c_int = 0;
+    try testing.expectEqual(0, linux.kill(pid, .STOP));
+    try testing.expectEqual(pid, std.c.waitpid(pid, &status, std.c.W.UNTRACED));
+    try testing.expectEqual(0, linux.kill(pid, .CONT));
+
+    try testing.expectEqual(1, try posix.write(fds[1], "x"));
+    try testing.expectEqual(pid, std.c.waitpid(pid, &status, 0));
+    if (status == 2 << 8) return error.SkipZigTest; // no ring
+    try testing.expectEqual(0, status);
+}
+
+test "RealIO dispatches a whole batch when it has no memory for pool results" {
+    var failing: testing.FailingAllocator = .init(testing.allocator, .{});
+    var io = RealIO.init(.{ .entries = 16, .allocator = failing.allocator() }) catch return error.SkipZigTest;
+    defer io.deinit();
+    const fds = try posix.socketpair(posix.AF.UNIX, posix.SOCK.STREAM, 0);
+    defer posix.close(fds[0]);
+    defer posix.close(fds[1]);
+
+    const Scene = struct {
+        io: *RealIO,
+        failing: *testing.FailingAllocator,
+        fd: posix.fd_t,
+        pool_op: Completion = .{},
+        pool_fired: bool = false,
+        last_fired: bool = false,
+
+        /// Leaves a result in the pool that the backend has no memory to take.
+        fn first(ud: ?*anyopaque, _: *Completion, _: Result) CallbackAction {
+            const scene: *@This() = @ptrCast(@alignCast(ud.?));
+            scene.io.fchmod(.{ .fd = scene.fd, .mode = 0o600 }, &scene.pool_op, scene, poolDone) catch unreachable;
+            const pool = scene.io.pool;
+            while (true) {
+                pool.completed_mutex.lock();
+                defer pool.completed_mutex.unlock();
+                if (pool.completed.items.len != 0) break;
+            }
+            scene.failing.fail_index = scene.failing.alloc_index;
+            return .disarm;
+        }
+
+        fn poolDone(ud: ?*anyopaque, _: *Completion, _: Result) CallbackAction {
+            const scene: *@This() = @ptrCast(@alignCast(ud.?));
+            scene.pool_fired = true;
+            return .disarm;
+        }
+
+        fn last(ud: ?*anyopaque, _: *Completion, _: Result) CallbackAction {
+            const scene: *@This() = @ptrCast(@alignCast(ud.?));
+            scene.last_fired = true;
+            return .disarm;
+        }
+    };
+    var scene: Scene = .{ .io = &io, .failing = &failing, .fd = fds[1] };
+
+    // The completion queue gets a receive, then the wakeup, then another
+    // receive. First the ring must be reading the eventfd.
+    try io.tick(0);
+    try testing.expectEqual(2, try posix.write(fds[1], "ab"));
+    var bufs: [2][1]u8 = undefined;
+    var receives: [2]Completion = @splat(.{});
+    try io.recv(.{ .fd = fds[0], .buf = &bufs[0] }, &receives[0], &scene, Scene.first);
+    _ = try io.ring.submit();
+    Wakeup.notify(io.wakeup);
+    while (io.ring.cq_ready() < 2) posix.sched_yield();
+    try io.recv(.{ .fd = fds[0], .buf = &bufs[1] }, &receives[1], &scene, Scene.last);
+
+    io.tick(1) catch |err| try testing.expectEqual(error.OutOfMemory, err);
+    failing.fail_index = std.math.maxInt(usize);
+    try testing.expect(scene.last_fired);
+    while (!scene.pool_fired) try io.tick(1);
+}
+
+/// What `run` prints before it ends its process with a signal.
+fn expectChildPanic(comptime run: fn () anyerror!void, message: []const u8) !void {
+    const pipe = try posix.pipe();
+    const pid = std.c.fork();
+    if (pid < 0) return error.SkipZigTest;
+    if (pid == 0) {
+        _ = std.c.dup2(pipe[1], 2);
+        posix.close(pipe[0]);
+        posix.close(pipe[1]);
+        run() catch std.c._exit(2);
+        std.c._exit(0);
+    }
+    posix.close(pipe[1]);
+    defer posix.close(pipe[0]);
+    var output: [4096]u8 = undefined;
+    var len: usize = 0;
+    while (true) {
+        var chunk: [4096]u8 = undefined;
+        const n = try posix.read(pipe[0], &chunk);
+        if (n == 0) break;
+        const kept = @min(n, output.len - len);
+        @memcpy(output[len..][0..kept], chunk[0..kept]);
+        len += kept;
+    }
+    var status: c_int = 0;
+    try testing.expectEqual(pid, std.c.waitpid(pid, &status, 0));
+    if (status == 2 << 8) return error.SkipZigTest;
+    try testing.expect(status & 0x7f != 0); // ended by a signal
+    try testing.expect(std.mem.indexOf(u8, output[0..len], message) != null);
+}
+
+test "RealIO panics when a callback calls tick" {
+    try expectChildPanic(struct {
+        fn nested(ud: ?*anyopaque, _: *Completion, _: Result) CallbackAction {
+            const io: *RealIO = @ptrCast(@alignCast(ud.?));
+            io.tick(0) catch {};
+            return .disarm;
+        }
+
+        fn run() !void {
+            var io = try RealIO.init(.{ .entries = 16 });
+            var c = Completion{};
+            try io.timeout(.{ .ns = 1 }, &c, &io, nested);
+            try io.tick(1);
+        }
+    }.run, "reached unreachable code");
 }
 
 test "RealIO recv on socketpair delivers bytes" {
