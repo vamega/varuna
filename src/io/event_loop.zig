@@ -882,18 +882,20 @@ pub fn EventLoopOf(comptime IO: type) type {
             if (self.timeout_pending) self.cancelForShutdown(&self.wake_timeout_completion, &self.shutdown_timer_cancels[0]);
             if (self.timer_pending) self.cancelForShutdown(&self.tick_timeout_completion, &self.shutdown_timer_cancels[1]);
             for (self.peers, 0..) |*peer, slot_index| {
-                if (peer.fd >= 0) {
-                    const slot: u16 = @intCast(slot_index);
-                    self.abandonPendingSends(slot);
-                    const embedded_completions = peerEmbeddedCompletionCount(peer);
-                    if (embedded_completions > 0 and peer.state != .disconnecting) {
-                        peer.state = .disconnecting;
-                        peer.disconnecting_completions = embedded_completions;
-                    }
-                    const fd = peer.fd;
-                    peer.fd = -1;
-                    self.io.closeSocket(fd);
+                // A peer without a socket may wait for one, which is closed
+                // when it comes. The kernel has a part of the peer until then.
+                if (peer.fd < 0 and !peer.connect_pending) continue;
+                const slot: u16 = @intCast(slot_index);
+                self.abandonPendingSends(slot);
+                const embedded_completions = peerEmbeddedCompletionCount(peer);
+                if (embedded_completions > 0 and peer.state != .disconnecting) {
+                    peer.state = .disconnecting;
+                    peer.disconnecting_completions = embedded_completions;
                 }
+                if (peer.fd < 0) continue;
+                const fd = peer.fd;
+                peer.fd = -1;
+                self.io.closeSocket(fd);
             }
             // Note: listen_fd is NOT closed here -- it is owned by the caller
             // (e.g. net.Server in client.zig) and will be closed by the caller's defer.
@@ -4940,4 +4942,27 @@ test "the option of the UDP socket outlives a tick error" {
     try std.testing.expectEqualSlices(u8, &std.mem.toBytes(@as(c_int, 8 * 1024 * 1024)), option.optval);
     // This checks the lent bytes once more.
     try el.io.tick(0);
+}
+
+test "a socket that opens during shutdown does not connect" {
+    const SimIO = @import("sim_io.zig").SimIO;
+    const Seen = struct {
+        steps: u32 = 0,
+
+        fn look(io: *SimIO, context: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            for (io.loans.items) |*loan| if (loan.op == .setsockopt or loan.op == .connect) {
+                self.steps += 1;
+            };
+        }
+    };
+    var seen: Seen = .{};
+    var el = try EventLoopOf(SimIO).initBareWithIO(std.testing.allocator, try SimIO.init(std.testing.allocator, .{ .hostility = .none, .max_ops_per_tick = 1 }), 0);
+    const tid = try el.addTorrentContext(.{ .shared_fds = &.{}, .info_hash = @splat(1), .peer_id = @splat(2) });
+    const slot = try el.addPeerForTorrent(.initIp4(.{ 10, 0, 0, 1 }, 6881), tid);
+    try std.testing.expect(el.peers[slot].fd == -1 and el.peers[slot].connect_pending);
+    el.io.pre_tick_ctx = &seen;
+    el.io.pre_tick_hook = Seen.look;
+    el.deinit();
+    try std.testing.expectEqual(0, seen.steps);
 }

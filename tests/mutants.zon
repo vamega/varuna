@@ -99,6 +99,12 @@
         .new = "            const on_stack = udp_recv_buffer_size;\n            self.setsockoptForStartup(.{\n                .fd = fd,\n                .level = posix.SOL.SOCKET,\n                .optname = posix.SO.RCVBUF,\n                .optval = &on_stack,",
     },
     .{
+        .name = "late-socket-connects-during-shutdown",
+        .file = "src/io/event_loop.zig",
+        .old = "if (peer.fd < 0 and !peer.connect_pending) continue;",
+        .new = "if (peer.fd < 0) continue;",
+    },
+    .{
         .name = "remove-torrent-index-only",
         .file = "src/io/event_loop.zig",
         .old = "            for (self.peers, 0..) |*peer, i| {",
