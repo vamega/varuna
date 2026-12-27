@@ -45,10 +45,40 @@
         .new = "if (ticket < first) return .rejected;",
     },
     .{
-        .name = "deferred-cache-forgets-old-owner",
+        .name = "removed-torrent-keeps-cached-buffer",
+        .file = "src/io/event_loop.zig",
+        .old = "if (cached.torrent_id == torrent_id) seed_handler.dropCachedPiece(self);",
+        .new = "_ = cached;",
+    },
+    .{
+        .name = "queued-response-borrows-buffer",
         .file = "src/io/seed_handler.zig",
-        .old = "piece_buffer.next_free = self.deferred_piece_buffers;",
-        .new = "piece_buffer.next_free = null;",
+        .old = "    self.retainPieceBuffer(piece_buffer);\n}",
+        .new = "}",
+    },
+    .{
+        .name = "flushed-response-keeps-buffer",
+        .file = "src/io/seed_handler.zig",
+        .old = "    dropQueuedResponses(self);\n}",
+        .new = "    self.queued_responses.clearRetainingCapacity();\n}",
+    },
+    .{
+        .name = "cancelled-response-keeps-buffer",
+        .file = "src/io/seed_handler.zig",
+        .old = "self.releasePieceBuffer(self.queued_responses.swapRemove(i).piece_buffer);",
+        .new = "_ = self.queued_responses.swapRemove(i);",
+    },
+    .{
+        .name = "stale-response-keeps-buffer",
+        .file = "src/io/seed_handler.zig",
+        .old = "            self.releasePieceBuffer(resp.piece_buffer);\n            continue;",
+        .new = "            continue;",
+    },
+    .{
+        .name = "utp-batch-sent-again",
+        .file = "src/io/seed_handler.zig",
+        .old = "catch return sent;",
+        .new = "catch return 0;",
     },
     .{
         .name = "remove-torrent-index-only",

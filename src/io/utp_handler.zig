@@ -1600,3 +1600,31 @@ test "canceling an old uTP send releases only the original listener" {
     try std.testing.expectEqual(1, new.owners);
     try std.testing.expectEqual(replacement.capacity, new.packet_pool.stats().used_bytes);
 }
+
+test "a uTP block that is in the stream is not sent again when the next one fails" {
+    const seed_handler = @import("seed_handler.zig");
+    const allocator = std.testing.allocator;
+    const seeder = try TestSeeder.create();
+    defer seeder.destroy();
+    const el = &seeder.el;
+    receiveTestPacket(el, TestClient.remote, .st_syn, 100, 1, 0, "");
+    const sock = el.utp_manager.?.getSocket(el.peers[0].utp_slot.?).?;
+    sock.peer_wnd_size = 0;
+
+    // The stream has room for the small block twice, but never for the other.
+    const small = 100;
+    const large = 16 * 1024;
+    try sock.pending_send.ensureTotalCapacityPrecise(allocator, 2 * (13 + small));
+    const piece = try el.createPieceBuffer(small + large);
+    defer el.releasePieceBuffer(piece);
+    @memset(piece.buf, 'x');
+    try seed_handler.queuePieceBlockResponse(el, 0, 0, 0, small, piece);
+    try seed_handler.queuePieceBlockResponse(el, 0, 0, small, large, piece);
+    var no_memory = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0, .resize_fail_index = 0 });
+    sock.allocator = no_memory.allocator();
+    defer sock.allocator = allocator;
+    seed_handler.flushQueuedResponses(el);
+    try std.testing.expect(no_memory.has_induced_failure);
+    try std.testing.expectEqual(13 + small, sock.pendingSendSlice().len);
+    try std.testing.expectEqual(small, el.peers[0].bytes_uploaded_to);
+}

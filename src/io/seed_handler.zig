@@ -7,6 +7,7 @@ const buffer_pools = @import("buffer_pools.zig");
 const PieceBuffer = buffer_pools.PieceBuffer;
 const VectoredSendState = buffer_pools.VectoredSendState;
 const BlockRequest = @import("types.zig").BlockRequest;
+const DownloadingPieceKey = @import("downloading_piece.zig").DownloadingPieceKey;
 const Layout = @import("../torrent/layout.zig").Layout;
 const LayoutSpan = Layout.Span;
 const utp_handler = @import("utp_handler.zig");
@@ -30,7 +31,7 @@ fn findPendingSeedReadIndex(items: anytype, read_id: u32) ?usize {
     return null;
 }
 
-fn queuePieceBlockResponse(
+pub fn queuePieceBlockResponse(
     self: anytype,
     slot: u16,
     piece_index: u32,
@@ -50,21 +51,32 @@ fn queuePieceBlockResponse(
         .piece_buffer = piece_buffer,
         .slot_generation = self.slot_generations[slot],
     });
+    self.retainPieceBuffer(piece_buffer);
 }
 
-fn deferCachedPieceBuffer(self: anytype, piece_buffer: *PieceBuffer) void {
-    // Queued responses can borrow the cache until the next flush. Link the
-    // old owner in place so memory pressure cannot lose the release.
-    piece_buffer.next_free = self.deferred_piece_buffers;
-    self.deferred_piece_buffers = piece_buffer;
+/// The cache takes the reference of the caller.
+fn setCachedPiece(self: anytype, piece: DownloadingPieceKey, piece_buffer: *PieceBuffer) void {
+    dropCachedPiece(self);
+    self.cached_piece = piece;
+    self.cached_piece_buffer = piece_buffer;
 }
 
-fn releaseDeferredPieceBuffers(self: anytype) void {
-    while (self.deferred_piece_buffers) |piece_buf| {
-        self.deferred_piece_buffers = piece_buf.next_free;
-        piece_buf.next_free = null;
-        self.releasePieceBuffer(piece_buf);
-    }
+/// Answers that are queued or on their way keep the buffer.
+pub fn dropCachedPiece(self: anytype) void {
+    assertCache(self);
+    const piece_buffer = self.cached_piece_buffer orelse return;
+    self.cached_piece = null;
+    self.cached_piece_buffer = null;
+    self.releasePieceBuffer(piece_buffer);
+}
+
+fn assertCache(self: anytype) void {
+    std.debug.assert((self.cached_piece == null) == (self.cached_piece_buffer == null));
+}
+
+pub fn dropQueuedResponses(self: anytype) void {
+    for (self.queued_responses.items) |resp| self.releasePieceBuffer(resp.piece_buffer);
+    self.queued_responses.clearRetainingCapacity();
 }
 
 fn createPlaintextBatchSendState(
@@ -173,16 +185,17 @@ fn submitCopiedPieceBatch(self: anytype, slot: u16, batch: anytype) bool {
 }
 
 /// Send piece block responses over uTP. Serializes each block as a framed
-/// PIECE message and routes it through the uTP byte stream.
-fn submitUtpPieceBatch(self: anytype, slot: u16, batch: anytype) bool {
-    for (batch) |resp| {
+/// PIECE message and routes it through the uTP byte stream. Returns how many
+/// are in the stream. None of the block that failed is.
+fn submitUtpPieceBatch(self: anytype, slot: u16, batch: anytype) usize {
+    for (batch, 0..) |resp, sent| {
         const block_len: usize = @intCast(resp.block_length);
         const start: usize = @intCast(resp.block_offset);
         const block_data = resp.piece_buffer.buf[start .. start + block_len];
 
-        utp_handler.utpSendPiece(self, slot, resp.piece_index, resp.block_offset, block_data) catch return false;
+        utp_handler.utpSendPiece(self, slot, resp.piece_index, resp.block_offset, block_data) catch return sent;
     }
-    return true;
+    return batch.len;
 }
 
 /// qBittorrent has at most 500 requests on their way to one peer.
@@ -207,6 +220,7 @@ fn hasUploadRoom(self: anytype, slot: u16, request: BlockRequest) bool {
             }
         }
     }
+    assertCache(self);
     const pool = &self.piece_buffer_pool;
     const can_read = self.verificationRoom() != 0;
     if (can_read and pool.live_bytes < pool.live_limit) return true;
@@ -468,11 +482,7 @@ fn answerRead(self: anytype, read_id: u32) void {
     const pending = self.pending_reads.swapRemove(findPendingSeedReadIndex(self.pending_reads.items, read_id).?);
 
     // Update cache
-    if (self.cached_piece_buffer) |old| {
-        deferCachedPieceBuffer(self, old);
-    }
-    self.cached_piece_buffer = pending.piece_buffer;
-    self.cached_piece = .{ .torrent_id = pending.torrent_id, .piece_index = pending.piece_index };
+    setCachedPiece(self, .{ .torrent_id = pending.torrent_id, .piece_index = pending.piece_index }, pending.piece_buffer);
 
     // Queue for batched send (flushed after CQE dispatch)
     answerFromRead(self, pending, pending.slot, pending.slot_generation, pending.block_offset, pending.block_length);
@@ -514,7 +524,7 @@ pub fn cancelQueuedResponse(self: anytype, slot: u16, payload: []const u8) void 
         if (r.slot == slot and r.piece_index == request.piece_index and
             r.block_offset == request.block_offset and r.block_length == request.block_length)
         {
-            _ = self.queued_responses.swapRemove(i);
+            self.releasePieceBuffer(self.queued_responses.swapRemove(i).piece_buffer);
             self.giveBack(peer.torrent_id, .upload, request.block_length);
             // Don't increment i -- swapRemove moved the last element here
         } else {
@@ -528,10 +538,7 @@ pub fn cancelQueuedResponse(self: anytype, slot: u16, payload: []const u8) void 
 pub fn flushQueuedResponses(self: anytype) void {
     const QueuedBlockResponse = @TypeOf(self.*).QueuedBlockResponse;
 
-    if (self.queued_responses.items.len == 0) {
-        releaseDeferredPieceBuffers(self);
-        return;
-    }
+    if (self.queued_responses.items.len == 0) return;
 
     // Process all queued responses, grouping by slot.
     // Since most responses in a tick are for the same peer, we use a simple
@@ -539,7 +546,10 @@ pub fn flushQueuedResponses(self: anytype) void {
     // Responses to a peer that is gone are not for the next one in its slot.
     var kept: usize = 0;
     for (self.queued_responses.items) |resp| {
-        if (resp.slot_generation != self.slot_generations[resp.slot]) continue;
+        if (resp.slot_generation != self.slot_generations[resp.slot]) {
+            self.releasePieceBuffer(resp.piece_buffer);
+            continue;
+        }
         self.queued_responses.items[kept] = resp;
         kept += 1;
     }
@@ -569,43 +579,28 @@ pub fn flushQueuedResponses(self: anytype) void {
             continue;
         }
 
-        var total_len: usize = 0;
-        var total_uploaded: u64 = 0;
-        for (batch) |resp| {
-            total_len += 4 + 1 + 8 + @as(usize, resp.block_length);
-            total_uploaded += resp.block_length;
-        }
-
-        var submitted = false;
-
         // uTP peers: route through the uTP byte stream instead of io_uring send.
-        if (peer.transport == .utp) {
-            submitted = submitUtpPieceBatch(self, current_slot, batch);
-        } else {
-            if (!peer.crypto.isEncrypted()) {
-                submitted = submitPlaintextPieceBatch(self, current_slot, batch);
-            }
-            if (!submitted) {
-                submitted = submitCopiedPieceBatch(self, current_slot, batch);
-            }
-        }
+        const sent = if (peer.transport == .utp)
+            submitUtpPieceBatch(self, current_slot, batch)
+        else if ((!peer.crypto.isEncrypted() and submitPlaintextPieceBatch(self, current_slot, batch)) or
+            submitCopiedPieceBatch(self, current_slot, batch))
+            batch.len
+        else
+            0;
 
-        if (submitted) {
-            peer.bytes_uploaded_to += total_uploaded;
-            self.accountTorrentBytes(peer.torrent_id, 0, total_uploaded);
-            i = j;
-            continue;
-        }
+        var total_uploaded: u64 = 0;
+        for (batch[0..sent]) |resp| total_uploaded += resp.block_length;
+        peer.bytes_uploaded_to += total_uploaded;
+        self.accountTorrentBytes(peer.torrent_id, 0, total_uploaded);
 
-        for (batch) |resp| {
+        for (batch[sent..]) |resp| {
             sendPieceBlock(self, resp.slot, resp.piece_index, resp.block_offset, resp.block_length, resp.piece_buffer);
         }
 
         i = j;
     }
 
-    self.queued_responses.items.len = 0;
-    releaseDeferredPieceBuffers(self);
+    dropQueuedResponses(self);
 }
 
 pub fn sendPieceBlock(self: anytype, slot: u16, piece_index: u32, block_offset: u32, block_length: u32, piece_buffer: *PieceBuffer) void {
@@ -628,7 +623,7 @@ pub fn sendPieceBlock(self: anytype, slot: u16, piece_index: u32, block_offset: 
 
     // uTP peers: route through the uTP byte stream instead of io_uring send.
     if (peer.transport == .utp) {
-        submitted = submitUtpPieceBatch(self, slot, batch[0..]);
+        submitted = submitUtpPieceBatch(self, slot, batch[0..]) == 1;
     } else {
         if (!peer.crypto.isEncrypted()) {
             submitted = submitPlaintextPieceBatch(self, slot, batch[0..]);
@@ -659,6 +654,7 @@ test "queuePieceBlockResponse stores block metadata without copying" {
     try std.testing.expectEqual(@as(u16, 3), queued.slot);
     try std.testing.expectEqual(@as(u32, 7), queued.piece_index);
     try std.testing.expectEqualStrings(source.buf, queued.piece_buffer.buf);
+    try std.testing.expectEqual(2, source.ref_count);
 }
 
 test "findPendingSeedReadIndex matches by unique read id" {
@@ -836,17 +832,93 @@ test "upload waits for the last send reference to release its buffer" {
     try std.testing.expectEqual(0, el.piece_buffer_pool.live_bytes);
 }
 
-test "deferred cache release visits every displaced piece" {
+/// A seeder of torrents of one block each. Slot 0 asks for them, but no peer is
+/// there to get the answers.
+const TestSeeds = struct {
     const SimIO = @import("sim_io.zig").SimIO;
     const EL = @import("event_loop.zig").EventLoopOf(SimIO);
-    var el = try EL.initBareWithIO(std.testing.allocator, try SimIO.init(std.testing.allocator, .{}), 0);
-    defer el.deinit();
-    const first = try el.createPieceBuffer(1024);
-    const second = try el.createPieceBuffer(1024);
-    deferCachedPieceBuffer(&el, first);
-    deferCachedPieceBuffer(&el, second);
-    try std.testing.expectEqual(first, second.next_free.?);
-    releaseDeferredPieceBuffers(&el);
-    try std.testing.expectEqual(@as(?*PieceBuffer, null), el.deferred_piece_buffers);
-    try std.testing.expectEqual(@as(usize, 0), el.piece_buffer_pool.live_bytes);
+    const Session = @import("../torrent/session.zig").Session;
+    const Bitfield = @import("../bitfield.zig").Bitfield;
+    const block_len = 16 * 1024;
+
+    el: EL,
+    sessions: [3]Session,
+    complete: Bitfield,
+    ids: [3]u32,
+
+    fn create() !*TestSeeds {
+        const allocator = std.testing.allocator;
+        const self = try allocator.create(TestSeeds);
+        self.el = try EL.initBareWithIO(allocator, try SimIO.init(allocator, .{}), 0);
+        self.complete = try Bitfield.init(allocator, 1);
+        try self.complete.set(0);
+        inline for (&self.sessions, &self.ids, .{ "a", "b", "c" }, 50..) |*session, *id, name, fd| {
+            session.* = try Session.load(allocator, "d4:infod6:lengthi16384e4:name1:" ++ name ++ "12:piece lengthi16384e6:pieces20:" ++ @as([20]u8, @splat('h')) ++ "ee", "/tmp");
+            try self.el.io.setFileBytes(fd, &@as([block_len]u8, @splat(name[0])));
+            id.* = try self.el.addTorrentContext(.{
+                .session = session,
+                .shared_fds = &.{fd},
+                .complete_pieces = &self.complete,
+                .info_hash = session.metainfo.info_hash,
+                .peer_id = @splat('p'),
+            });
+        }
+        return self;
+    }
+
+    fn destroy(self: *TestSeeds) void {
+        self.el.deinit();
+        for (&self.sessions) |*session| session.deinit(std.testing.allocator);
+        self.complete.deinit(std.testing.allocator);
+        std.testing.allocator.destroy(self);
+    }
+
+    /// Reads the piece of a torrent. The answer waits for the next flush.
+    fn read(self: *TestSeeds, torrent: usize) !void {
+        self.el.peers[0].torrent_id = self.ids[torrent];
+        var request: [12]u8 = @splat(0);
+        std.mem.writeInt(u32, request[8..12], block_len, .big);
+        servePieceRequest(&self.el, 0, &request);
+        try std.testing.expectEqual(1, self.el.pending_reads.items.len);
+        while (self.el.pending_reads.items.len > 0) try self.el.io.tick(1);
+        try std.testing.expectEqual(self.ids[torrent], self.el.cached_piece.?.torrent_id);
+    }
+};
+
+test "a removed torrent gives back its cached piece, and others can still upload" {
+    const seeds = try TestSeeds.create();
+    defer seeds.destroy();
+    const el = &seeds.el;
+    const pool = &el.piece_buffer_pool;
+    pool.live_limit = TestSeeds.block_len;
+    try seeds.read(0);
+    flushQueuedResponses(el);
+    try std.testing.expectEqual(pool.live_limit, pool.live_bytes);
+
+    el.removeTorrent(seeds.ids[0]);
+    el.peers[0].torrent_id = seeds.ids[1];
+    try std.testing.expect(hasUploadRoom(el, 0, .{ .piece_index = 0, .block_offset = 0, .block_length = TestSeeds.block_len }));
+    try std.testing.expectEqual(0, pool.live_bytes);
+    try seeds.read(1);
+    flushQueuedResponses(el);
+    el.removeTorrent(seeds.ids[1]);
+    try std.testing.expectEqual(0, pool.live_bytes);
+}
+
+test "displaced cached pieces live until their answers are sent, also if the torrent goes" {
+    for ([_]bool{ false, true }) |has_other_peer| {
+        const seeds = try TestSeeds.create();
+        defer seeds.destroy();
+        const el = &seeds.el;
+        const pool = &el.piece_buffer_pool;
+        for (0..3) |i| try seeds.read(i);
+        el.removeTorrent(seeds.ids[2]);
+        try std.testing.expectEqual(3 * TestSeeds.block_len, pool.live_bytes);
+        for (el.queued_responses.items, "abc") |response, byte| {
+            try std.testing.expect(std.mem.allEqual(u8, response.piece_buffer.buf, byte));
+        }
+        if (has_other_peer) el.slot_generations[0] +%= 1;
+        flushQueuedResponses(el);
+        try std.testing.expectEqual(0, pool.live_bytes);
+    }
 }

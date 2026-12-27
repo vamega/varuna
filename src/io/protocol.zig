@@ -1413,7 +1413,7 @@ test "cancel removes matching queued response" {
     const piece_buffer = try testing.allocator.create(EventLoop.PieceBuffer);
     piece_buffer.* = .{
         .buf = &.{},
-        .ref_count = 2, // extra ref so it won't be freed during test
+        .ref_count = 2, // one of the test, and one of the queue
     };
     defer testing.allocator.destroy(piece_buffer);
 
@@ -1438,6 +1438,7 @@ test "cancel removes matching queued response" {
     processMessage(&el, slot);
 
     try testing.expectEqual(@as(usize, 0), el.queued_responses.items.len);
+    try testing.expectEqual(1, piece_buffer.ref_count);
 }
 
 test "cancel does not remove non-matching queued response" {
@@ -1475,6 +1476,7 @@ test "cancel does not remove non-matching queued response" {
 
     // Response should still be in the queue
     try testing.expectEqual(@as(usize, 1), el.queued_responses.items.len);
+    try testing.expectEqual(2, piece_buffer.ref_count);
 
     // Clean up
     _ = el.queued_responses.swapRemove(0);

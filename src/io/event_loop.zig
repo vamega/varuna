@@ -450,8 +450,8 @@ pub fn EventLoopOf(comptime IO: type) type {
         message_buffers: bp.MessageBufferPool = .{},
 
         // Queued piece block responses (batched per tick, flushed after CQE dispatch)
+        // Each holds a reference to its piece buffer.
         queued_responses: std.ArrayList(QueuedBlockResponse),
-        deferred_piece_buffers: ?*PieceBuffer = null,
 
         // Connection limits. Those of metadata fetches count too, but a fetch that has
         // none may always open one.
@@ -951,9 +951,8 @@ pub fn EventLoopOf(comptime IO: type) type {
             // Now that the kernel has completed all pending operations,
             // it is safe to free the buffers they referenced.
             // Free piece cache (only if not from huge page pool)
-            if (self.cached_piece_buffer) |piece_buffer| {
-                self.releasePieceBuffer(piece_buffer);
-            }
+            seed_handler.dropCachedPiece(self);
+            seed_handler.dropQueuedResponses(self);
             // Free huge page cache pool
             {
                 var it = self.pending_writes.valueIterator();
@@ -975,11 +974,6 @@ pub fn EventLoopOf(comptime IO: type) type {
             }
             self.pending_reads.deinit(self.allocator);
             self.read_followers.deinit(self.allocator);
-            while (self.deferred_piece_buffers) |piece_buf| {
-                self.deferred_piece_buffers = piece_buf.next_free;
-                piece_buf.next_free = null;
-                self.releasePieceBuffer(piece_buf);
-            }
             self.piece_buffer_pool.deinit(self.allocator);
             if (self.huge_page_cache) |*hpc| hpc.deinit();
             self.queued_responses.deinit(self.allocator);
@@ -1404,7 +1398,7 @@ pub fn EventLoopOf(comptime IO: type) type {
                 self.unregisterTorrentHashes(tc.info_hash, tc.info_hash_v2);
             }
             if (self.cached_piece) |cached| {
-                if (cached.torrent_id == torrent_id) self.cached_piece = null;
+                if (cached.torrent_id == torrent_id) seed_handler.dropCachedPiece(self);
             }
             if (self.getTorrentContext(torrent_id) == null) return;
             self.torrents.items[torrentIndex(torrent_id)] = null;

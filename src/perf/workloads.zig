@@ -521,6 +521,7 @@ fn runSeedPlaintextBurst(
 
     for (0..iterations) |iter| {
         for (0..block_count) |idx| {
+            event_loop.retainPieceBuffer(piece_buffer);
             try event_loop.queued_responses.append(allocator, .{
                 .slot = 0,
                 .piece_index = @intCast(iter & 0xffff),

@@ -125,7 +125,6 @@ control-message-misses-reuse	src.root	io.buffer_pools.test.message buffers reuse
 creator-piece-length-unlimited	src.root	torrent.create.test.the creator refuses a piece that no client would load
 current-buffer-takes-part-of-block	src.root	io.protocol.test.a PIECE that is not one whole block is ignored without a DownloadingPiece too
 dead-tracker-holds-up-the-stop	tests.all	magnet_test.test.an idle daemon that stops says goodbye to its tracker, but not for long
-deferred-cache-forgets-old-owner	src.root	io.seed_handler.test.deferred cache release visits every displaced piece
 delayed-hash-lets-loop-sleep	src.root	io.hasher.test.SimHasher: verify results can be delayed by drain ticks
 delete-files-before-saved	tests.all	restore_test.test.a kill during a removal deletes all files or none
 delete-ignores-shared-path	tests.all	restore_test.test.cross-seed deletion leaves shared file names in place even if the other torrent is stopped
