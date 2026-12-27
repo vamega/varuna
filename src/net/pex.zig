@@ -24,6 +24,11 @@ pub const max_added_per_message: usize = 50;
 /// Maximum number of dropped peers per PEX message.
 pub const max_dropped_per_message: usize = 50;
 
+/// Most peers that one received message adds, and most that it drops. The
+/// rest of a longer list is ignored. BEP 11 asks for 50 of each, but the first
+/// message of a peer may have more: libtorrent sends up to 100.
+pub const max_received_per_message: usize = 200;
+
 /// Size of a compact IPv4 peer entry (4 bytes IP + 2 bytes port).
 pub const compact_ipv4_size: usize = 6;
 
@@ -161,7 +166,10 @@ pub const TorrentPexState = struct {
 /// Parse a ut_pex message payload (bencoded dictionary).
 /// The payload is the data after the BEP 10 sub-ID byte.
 pub fn parsePexMessage(allocator: std.mem.Allocator, data: []const u8) !PexMessage {
-    const root = bencode.parse(allocator, data) catch return error.InvalidPexMessage;
+    const root = bencode.parse(allocator, data) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidPexMessage,
+    };
 
     const dict = switch (root) {
         .dict => |d| d,
@@ -190,6 +198,7 @@ pub fn parsePexMessage(allocator: std.mem.Allocator, data: []const u8) !PexMessa
     if (added_data) |data_bytes| {
         const peer_count = data_bytes.len / compact_ipv4_size;
         for (0..peer_count) |i| {
+            if (added.items.len >= max_received_per_message) break;
             const offset = i * compact_ipv4_size;
             const addr = addressFromCompactIpv4(data_bytes[offset..][0..compact_ipv4_size]) orelse continue;
             const flags: PeerFlags = if (added_flags != null and i < added_flags.?.len)
@@ -213,6 +222,7 @@ pub fn parsePexMessage(allocator: std.mem.Allocator, data: []const u8) !PexMessa
     if (added6_data) |data_bytes| {
         const peer_count = data_bytes.len / compact_ipv6_size;
         for (0..peer_count) |i| {
+            if (added.items.len >= max_received_per_message) break;
             const offset = i * compact_ipv6_size;
             const addr = addressFromCompactIpv6(data_bytes[offset..][0..compact_ipv6_size]) orelse continue;
             const flags: PeerFlags = if (added6_flags != null and i < added6_flags.?.len)
@@ -232,6 +242,7 @@ pub fn parsePexMessage(allocator: std.mem.Allocator, data: []const u8) !PexMessa
     if (dropped_data) |data_bytes| {
         const peer_count = data_bytes.len / compact_ipv4_size;
         for (0..peer_count) |i| {
+            if (dropped.items.len >= max_received_per_message) break;
             const offset = i * compact_ipv4_size;
             const addr = addressFromCompactIpv4(data_bytes[offset..][0..compact_ipv4_size]) orelse continue;
             try dropped.append(allocator, .{ .address = addr, .flags = .{} });
@@ -247,14 +258,17 @@ pub fn parsePexMessage(allocator: std.mem.Allocator, data: []const u8) !PexMessa
     if (dropped6_data) |data_bytes| {
         const peer_count = data_bytes.len / compact_ipv6_size;
         for (0..peer_count) |i| {
+            if (dropped.items.len >= max_received_per_message) break;
             const offset = i * compact_ipv6_size;
             const addr = addressFromCompactIpv6(data_bytes[offset..][0..compact_ipv6_size]) orelse continue;
             try dropped.append(allocator, .{ .address = addr, .flags = .{} });
         }
     }
 
+    const added_peers = try added.toOwnedSlice(allocator);
+    errdefer allocator.free(added_peers);
     return .{
-        .added = try added.toOwnedSlice(allocator),
+        .added = added_peers,
         .dropped = try dropped.toOwnedSlice(allocator),
     };
 }
@@ -672,6 +686,55 @@ test "parse PEX message with multiple IPv4 peers" {
     try std.testing.expect(msg.added[0].flags.encryption);
     try std.testing.expectEqual(@as(u16, 51413), msg.added[1].address.getPort());
     try std.testing.expect(msg.added[1].flags.seed);
+}
+
+fn parseForTest(allocator: std.mem.Allocator, payload: []const u8) !void {
+    var msg = try parsePexMessage(allocator, payload);
+    defer msg.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 3), msg.added.len);
+    try std.testing.expectEqual(@as(usize, 2), msg.dropped.len);
+}
+
+test "a PEX message frees what it owns after any allocation failure" {
+    const v4 = [_]u8{ 10, 0, 0, 1, 0x1A, 0xE1 };
+    const v6 = [_]u8{ 0x20, 0x01, 0x0d, 0xb8 } ++ @as([11]u8, @splat(0)) ++ [_]u8{ 1, 0x1A, 0xE1 };
+    const input: []const u8 = "d5:added12:" ++ v4 ++ v4 ++ "7:added.f2:\x01\x02" ++ "6:added618:" ++ v6 ++ "8:added6.f1:\x04" ++
+        "7:dropped6:" ++ v4 ++ "8:dropped618:" ++ v6 ++ "e";
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, parseForTest, .{input});
+}
+
+test "a PEX message adds and drops no more peers than the limit" {
+    const allocator = std.testing.allocator;
+    var input = std.ArrayList(u8).empty;
+    defer input.deinit(allocator);
+    // The lists of each kind are below the limit, both together are above it.
+    const counts = [_]struct { []const u8, usize, usize }{
+        .{ "added", compact_ipv4_size, max_received_per_message - 10 },
+        .{ "added6", compact_ipv6_size, 30 },
+        .{ "dropped", compact_ipv4_size, max_received_per_message - 5 },
+        .{ "dropped6", compact_ipv6_size, 30 },
+    };
+    try input.append(allocator, 'd');
+    for (counts) |list| {
+        try input.print(allocator, "{d}:{s}{d}:", .{ list[0].len, list[0], list[1] * list[2] });
+        for (0..list[2]) |i| {
+            // Each entry has a port of its own. No address or port is zero.
+            const entry = try input.addManyAsSlice(allocator, list[1]);
+            @memset(entry, 0x20);
+            std.mem.writeInt(u16, entry[list[1] - 2 ..][0..2], @intCast(i + 1), .big);
+        }
+    }
+    try input.append(allocator, 'e');
+
+    var msg = try parsePexMessage(allocator, input.items);
+    defer msg.deinit(allocator);
+    try std.testing.expectEqual(max_received_per_message, msg.added.len);
+    try std.testing.expectEqual(max_received_per_message, msg.dropped.len);
+    // The first of each list are kept, in their order.
+    try std.testing.expectEqual(@as(u16, 1), msg.added[0].address.getPort());
+    try std.testing.expectEqual(@as(u16, 10), msg.added[max_received_per_message - 1].address.getPort());
+    try std.testing.expectEqual(@as(u16, 5), msg.dropped[max_received_per_message - 1].address.getPort());
+    try std.testing.expectEqual(posix.AF.INET6, msg.dropped[max_received_per_message - 1].address.any.family);
 }
 
 test "fuzz PEX message parser" {

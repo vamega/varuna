@@ -4641,4 +4641,28 @@
         .old = "errdefer allocator.free(end_str);",
         .new = "",
     },
+    .{
+        .name = "pex-leaks-added-on-oom",
+        .file = "src/net/pex.zig",
+        .old = "errdefer allocator.free(added_peers);",
+        .new = "",
+    },
+    .{
+        .name = "pex-oom-reads-as-invalid",
+        .file = "src/net/pex.zig",
+        .old = "error.OutOfMemory => return error.OutOfMemory,\n        else => return error.InvalidPexMessage,",
+        .new = "else => return error.InvalidPexMessage,",
+    },
+    .{
+        .name = "pex-received-added-unlimited",
+        .file = "src/net/pex.zig",
+        .old = "if (added.items.len >= max_received_per_message) break;",
+        .new = "",
+    },
+    .{
+        .name = "pex-received-dropped-unlimited",
+        .file = "src/net/pex.zig",
+        .old = "if (dropped.items.len >= max_received_per_message) break;",
+        .new = "",
+    },
 }

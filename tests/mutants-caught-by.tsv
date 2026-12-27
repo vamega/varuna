@@ -418,9 +418,13 @@ peers-send-what-a-web-seed-sent	tests.all	received_once_test.test.a web seed tak
 pendingsend-early-release-07f4093	tests.all	sim_multi_source_eventloop_test.test.multi-source: 3 peers all hold full piece, picker spreads load (8 seeds)
 percent-at-the-end-not-decoded	src.root	net.http_text.test.percent-encoding round-trips and uses only safe bytes
 pex-flags-not-bounded	src.root	net.pex.test.fuzz PEX message parser
+pex-leaks-added-on-oom	src.root	net.pex.test.a PEX message frees what it owns after any allocation failure
 pex-offered-on-private	tests.all	peer_rules_test.test.a private torrent neither offers PEX nor learns peers from it
+pex-oom-reads-as-invalid	src.root	net.pex.test.a PEX message frees what it owns after any allocation failure
 pex-port-swap-255820a	src.root	net.pex.test.CompactPeer roundtrip IPv4
 pex-private-gate	src.root	io.event_loop.test.private torrents reject peers found outside their tracker
+pex-received-added-unlimited	src.root	net.pex.test.a PEX message adds and drops no more peers than the limit
+pex-received-dropped-unlimited	src.root	net.pex.test.a PEX message adds and drops no more peers than the limit
 pex-utp-flag-before-tcp	src.root	io.protocol.test.a peer that others reach over uTP is dialed there, once TCP has failed
 pex-utp-flag-ignored	src.root	io.protocol.test.a peer that others reach over uTP is dialed there, once TCP has failed
 picker-hint-not-restored	src.root	torrent.piece_tracker.test.release returns piece to pool
