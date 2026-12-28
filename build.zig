@@ -8,6 +8,8 @@ const compile_all = @import("build/compile_all.zig");
 const properties = @import("build/properties.zig");
 const test_binaries = @import("build/test_binaries.zig");
 
+const package_version = @import("build.zig.zon").version;
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     if (target.result.os.tag == .macos and target.result.cpu.arch == .x86_64) {
@@ -100,6 +102,7 @@ pub fn build(b: *std.Build) void {
     build_options.addOption(TlsBackend, "tls_backend", tls_backend);
     build_options.addOption(CryptoBackend, "crypto_backend", crypto_backend);
     build_options.addOption(IoBackend, "io_backend", io_backend);
+    build_options.addOption([]const u8, "version", package_version);
 
     const toml_dep = b.dependency("toml", .{
         .target = target,
@@ -1517,6 +1520,7 @@ pub fn build(b: *std.Build) void {
         sim_options.addOption(TlsBackend, "tls_backend", .none);
         sim_options.addOption(CryptoBackend, "crypto_backend", .varuna);
         sim_options.addOption(IoBackend, "io_backend", .io_uring);
+        sim_options.addOption([]const u8, "version", package_version);
         const sim_varuna_mod = b.createModule(.{
             .root_source_file = b.path("src/root.zig"),
             .target = target,

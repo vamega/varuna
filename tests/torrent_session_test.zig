@@ -63,7 +63,7 @@ test "addPeersToEventLoop honors uTP-only transport for tracker peers" {
         .total_size = loaded.totalSize(),
         .piece_count = loaded.pieceCount(),
         .added_on = 0,
-        .peer_id = "-VR0001-test00000001".*,
+        .peer_id = "-VR0100-test00000001".*,
         .tracker_key = @as([8]u8, @splat(0)),
         .session = loaded,
         .piece_tracker = piece_tracker,

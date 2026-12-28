@@ -119,7 +119,7 @@ test "a peer gets pieces with padding, and does not write the padding" {
     // The torrent is its own peer: the seeding side reads the files that the
     // other side writes.
     try world.writeFiles();
-    const id = try world.el.addTorrent(&world.session, &world.pieces, world.fds, "-VR0001-test00000001".*);
+    const id = try world.el.addTorrent(&world.session, &world.pieces, world.fds, "-VR0100-test00000001".*);
     world.el.setTorrentCompletePieces(id, &world.all);
     const listener = try Listener.init();
     defer posix.close(listener.fd);
@@ -139,7 +139,7 @@ test "a check finds the pieces of a torrent with padding" {
         defer state.deinit(testing.allocator);
         try testing.expectEqual(expected, state.complete_pieces.count);
 
-        const id = try world.el.addTorrent(&world.session, &world.pieces, world.fds, "-VR0001-test00000001".*);
+        const id = try world.el.addTorrent(&world.session, &world.pieces, world.fds, "-VR0100-test00000001".*);
         defer world.el.removeTorrent(id);
         const Check = struct {
             var found: ?u32 = null;
@@ -177,7 +177,7 @@ fn downloadFromWebSeed(run_length: u32) !void {
     world.el.http_executor = executor;
     defer world.el.http_executor = null;
     world.el.web_seed_max_request_bytes = run_length;
-    const id = try world.el.addTorrent(&world.session, &world.pieces, world.fds, "-VR0001-test00000001".*);
+    const id = try world.el.addTorrent(&world.session, &world.pieces, world.fds, "-VR0100-test00000001".*);
     const seeds = try testing.allocator.create(WebSeedManager); // owned by the event loop
     const meta = &world.session.metainfo;
     seeds.* = try .init(testing.allocator, &.{url}, meta.name, meta.isMultiFile(), meta.files, piece_length, world.data.len);

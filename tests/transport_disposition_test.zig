@@ -179,7 +179,7 @@ test "utp_only auto transport does not fall back to tcp when utp setup is unavai
     const tid = try el.addTorrentContext(.{
         .shared_fds = empty_fds[0..],
         .info_hash = @as([20]u8, @splat(0x42)),
-        .peer_id = "-VR0001-test00000001".*,
+        .peer_id = "-VR0100-test00000001".*,
     });
     const addr = try net.Address.parseIp4("127.0.0.1", 6881);
 
@@ -212,7 +212,7 @@ test "tcp_and_utp auto transport starts with tcp" {
     const tid = try el.addTorrentContext(.{
         .shared_fds = empty_fds[0..],
         .info_hash = @as([20]u8, @splat(0x55)),
-        .peer_id = "-VR0001-test00000002".*,
+        .peer_id = "-VR0100-test00000002".*,
     });
     const addr = try net.Address.parseIp4("127.0.0.1", 6882);
 
@@ -247,7 +247,7 @@ test "the time limit of a uTP connect holds with frequent ticks" {
     const tid = try el.addTorrentContext(.{
         .shared_fds = empty_fds[0..],
         .info_hash = @as([20]u8, @splat(0x57)),
-        .peer_id = "-VR0001-test00000004".*,
+        .peer_id = "-VR0100-test00000004".*,
     });
     const addr = try net.Address.parseIp4("127.0.0.1", 6884);
 
@@ -281,7 +281,7 @@ test "outbound tcp peer connect carries a deadline" {
     const tid = try el.addTorrentContext(.{
         .shared_fds = empty_fds[0..],
         .info_hash = @as([20]u8, @splat(0x58)),
-        .peer_id = "-VR0001-test00000005".*,
+        .peer_id = "-VR0100-test00000005".*,
     });
     const addr = try net.Address.parseIp4("127.0.0.1", 6885);
 
@@ -310,7 +310,7 @@ test "outbound tcp peer connect uses configured deadline" {
     const tid = try el.addTorrentContext(.{
         .shared_fds = empty_fds[0..],
         .info_hash = @as([20]u8, @splat(0x59)),
-        .peer_id = "-VR0001-test00000006".*,
+        .peer_id = "-VR0100-test00000006".*,
     });
     const addr = try net.Address.parseIp4("127.0.0.1", 6886);
 

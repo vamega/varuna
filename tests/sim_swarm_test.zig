@@ -135,7 +135,7 @@ test "VirtualPeer seeder transfers a piece to EventLoop downloader" {
     el.clock = varuna.runtime.Clock.simAtSecs(10_000);
 
     // ── 6. Register the torrent ──────────────────────────────────
-    const peer_id = "-VR0001-simdl0000001".*;
+    const peer_id = "-VR0100-simdl0000001".*;
     const tid = try el.addTorrent(&session, &tracker, shared_fds, peer_id);
 
     // ── 7. Create socketpair and inject the EventLoop's fd ──────

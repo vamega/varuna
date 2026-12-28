@@ -16,6 +16,7 @@ const url_mod = @import("../net/url.zig");
 const Url = url_mod.Url;
 const TlsStream = @import("tls.zig").TlsStream;
 const build_options = @import("build_options");
+const version = @import("../version.zig");
 
 const address_mod = @import("../net/address.zig");
 const bound_socket = @import("bound_socket.zig");
@@ -1193,7 +1194,7 @@ pub fn HttpExecutorOf(comptime IO: type) type {
                 .cookie = slot.job.cookieSlice(),
                 .extra_headers = header_storage[0..header_count],
                 .connection = "keep-alive",
-                .user_agent = "varuna/0.1",
+                .user_agent = version.user_agent,
             });
         }
 

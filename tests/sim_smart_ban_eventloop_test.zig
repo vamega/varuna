@@ -219,7 +219,7 @@ fn runOneSeedAgainstEventLoop(seed: u64, opts: BuggifyOpts) !SeedOutcome {
     el.clock = clock_mod.Clock.simAtSecs(1_000_000); // far past zero so time-gated logic opens
 
     // ── 5. Register the torrent ──────────────────────────────────
-    const downloader_peer_id = "-VR0001-simdleventl0".*;
+    const downloader_peer_id = "-VR0100-simdleventl0".*;
     const tid = try el.addTorrent(&session, &tracker, shared_fds, downloader_peer_id);
 
     // ── 6. Spin up 6 SimPeer seeders + addInboundPeer for each ──

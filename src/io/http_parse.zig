@@ -1,6 +1,7 @@
 const std = @import("std");
 const http_text = @import("../net/http_text.zig");
 const url_mod = @import("../net/url.zig");
+const version = @import("../version.zig");
 const Url = url_mod.Url;
 
 /// `Url` as `HttpExecutor` reads it. Other code uses `Url` directly.
@@ -24,7 +25,7 @@ pub const Request = struct {
     cookie: ?[]const u8 = null,
     extra_headers: []const Header = &.{},
     connection: []const u8 = "keep-alive",
-    user_agent: []const u8 = "varuna/0.1",
+    user_agent: []const u8 = version.user_agent,
 };
 
 /// Rejects a value that could end its line early and so add a header, or
@@ -90,6 +91,15 @@ pub fn parseUrl(text: []const u8) error{InvalidUrl}!ParsedUrl {
         .path = url.target,
         .is_https = url.scheme == .https,
     };
+}
+
+test "default request advertises the canonical User-Agent" {
+    const allocator = std.testing.allocator;
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(allocator);
+
+    try appendRequest(allocator, &buf, .{ .host = "t.example", .path = "/announce" });
+    try std.testing.expect(std.mem.indexOf(u8, buf.items, "\r\nUser-Agent: Varuna/0.1.0\r\n") != null);
 }
 
 test "appendRequest includes method body content type cookie and custom headers" {

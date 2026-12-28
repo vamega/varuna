@@ -13,6 +13,12 @@ pub fn peerIdToClientName(allocator: std.mem.Allocator, peer_id: *const [20]u8) 
         const code = peer_id[1..3];
         const ver = peer_id[3..7];
 
+        if (code[0] == 'V' and code[1] == 'R') {
+            if (decodeVarunaVersion(ver)) |v| {
+                return std.fmt.allocPrint(allocator, "Varuna {d}.{d}.{d}", .{ v[0], v[1], v[2] });
+            }
+        }
+
         const name = azureusClientName(code);
         if (name.len > 0) {
             return formatAzureusVersion(allocator, name, ver);
@@ -37,6 +43,22 @@ pub fn peerIdToClientName(allocator: std.mem.Allocator, peer_id: *const [20]u8) 
     // Unknown: show hex prefix for debugging
     const hex = std.fmt.bytesToHex(peer_id[0..8].*, .lower);
     return std.fmt.allocPrint(allocator, "Unknown ({s})", .{hex});
+}
+
+/// Decode Varuna's `-VRXYZ0-` prefix, where each version component is one
+/// BEP 20 / Azureus base-36 digit (`0`-`9`, `A`-`Z` for 10-35).
+fn decodeVarunaVersion(ver: *const [4]u8) ?[3]u8 {
+    return .{
+        decodeBep20Digit(ver[0]) orelse return null,
+        decodeBep20Digit(ver[1]) orelse return null,
+        decodeBep20Digit(ver[2]) orelse return null,
+    };
+}
+
+fn decodeBep20Digit(c: u8) ?u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'A' and c <= 'Z') return 10 + (c - 'A');
+    return null;
 }
 
 /// Map Azureus-style 2-letter client codes to client names.
@@ -207,7 +229,19 @@ test "azureus-style Varuna" {
     const id: [20]u8 = "-VR0100-xxxxxxxxxxxx".*;
     const name = try peerIdToClientName(std.testing.allocator, &id);
     defer std.testing.allocator.free(name);
-    try std.testing.expectEqualStrings("Varuna 0.1", name);
+    try std.testing.expectEqualStrings("Varuna 0.1.0", name);
+}
+
+test "azureus-style Varuna base-36 components" {
+    const id123: [20]u8 = "-VR1230-xxxxxxxxxxxx".*;
+    const name123 = try peerIdToClientName(std.testing.allocator, &id123);
+    defer std.testing.allocator.free(name123);
+    try std.testing.expectEqualStrings("Varuna 1.2.3", name123);
+
+    const id0102: [20]u8 = "-VR0A20-xxxxxxxxxxxx".*;
+    const name0102 = try peerIdToClientName(std.testing.allocator, &id0102);
+    defer std.testing.allocator.free(name0102);
+    try std.testing.expectEqualStrings("Varuna 0.10.2", name0102);
 }
 
 test "azureus-style Vuze" {

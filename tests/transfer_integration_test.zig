@@ -154,7 +154,7 @@ test "single-piece transfer between seeder and downloader on shared event loop" 
     el.encryption_mode = .disabled;
 
     // ── 7. Register the torrent context ──────────────────────
-    const peer_id = "-VR0001-test00000001".*;
+    const peer_id = "-VR0100-test00000001".*;
     const tid = try el.addTorrent(&session, &tracker, shared_fds, peer_id);
     el.setTorrentCompletePieces(tid, &complete_pieces);
 

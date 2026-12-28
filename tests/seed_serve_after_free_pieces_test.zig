@@ -137,7 +137,7 @@ fn runDownloaderPeerInner(ctx: *PeerCtx) !void {
     @memcpy(hs[1..20], "BitTorrent protocol");
     @memset(hs[20..28], 0);
     @memcpy(hs[28..48], &ctx.info_hash);
-    @memcpy(hs[48..68], "-VR0001-fpfix0000002");
+    @memcpy(hs[48..68], "-VR0100-fpfix0000002");
     _ = try posix.send(fd, &hs, 0);
 
     // ── Read peer handshake (68 bytes) ───────────────────────
@@ -336,7 +336,7 @@ test "seeder serves REQUEST after Session.freePieces() (regression: a4579e9)" {
 
     el.encryption_mode = .disabled;
 
-    const peer_id = "-VR0001-fpfix0000001".*;
+    const peer_id = "-VR0100-fpfix0000001".*;
     const tid = try el.addTorrent(&session, &tracker, shared_fds, peer_id);
     el.setTorrentCompletePieces(tid, &complete_pieces);
 

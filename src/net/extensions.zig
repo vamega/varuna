@@ -1,6 +1,7 @@
 const std = @import("std");
 const bencode = @import("../torrent/bencode.zig");
 const bencode_encode = @import("../torrent/bencode_encode.zig");
+const version = @import("../version.zig");
 
 /// BEP 10 Extension Protocol constants and utilities.
 ///
@@ -29,7 +30,7 @@ pub const ext_ut_metadata = "ut_metadata";
 pub const ext_ut_pex = "ut_pex";
 
 /// Client version string advertised in extension handshakes.
-pub const client_version = "varuna";
+pub const client_version = version.bep10_client;
 
 // ── Extension ID map ─────────────────────────────────────────
 
@@ -251,6 +252,10 @@ test "setExtensionBit sets only the correct bit" {
     reserved[5] = 0x01;
     setExtensionBit(&reserved);
     try std.testing.expectEqual(@as(u8, 0x11), reserved[5]);
+}
+
+test "client version advertises the canonical Varuna identity" {
+    try std.testing.expectEqualStrings("Varuna 0.1.0", client_version);
 }
 
 test "encode extension handshake produces valid bencode" {

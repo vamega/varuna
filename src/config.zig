@@ -383,7 +383,7 @@ pub const Config = struct {
         /// Masquerade as a different client for peer ID generation.
         /// Format: "ClientName X.Y.Z" e.g. "qBittorrent 5.1.4", "rTorrent 0.16".
         /// Supported: qBittorrent, rTorrent, uTorrent, Deluge, Transmission.
-        /// When null (default), uses Varuna's own peer ID prefix (-VR0001-).
+        /// When null (default), uses Varuna's own peer ID prefix (-VR0100-).
         masquerade_as: ?[]const u8 = null,
         /// Disable tracker announces and scrapes, and rely on DHT/PEX for peer discovery.
         /// Useful for testing DHT peer discovery or for privacy-conscious operation.

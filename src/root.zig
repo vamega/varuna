@@ -15,6 +15,7 @@ pub const importer = @import("tools/importer.zig");
 pub const storage = @import("storage/root.zig");
 pub const tracker = @import("tracker/root.zig");
 pub const torrent = @import("torrent/root.zig");
+pub const version = @import("version.zig");
 
 // Pull subsystem source-side `test "..."` blocks into the test runner.
 // `pub const x = @import(...)` does NOT propagate test discovery in
@@ -44,4 +45,5 @@ test {
     _ = storage;
     _ = torrent;
     _ = tracker;
+    _ = version;
 }

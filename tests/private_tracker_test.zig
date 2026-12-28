@@ -50,9 +50,9 @@ test "announce URL includes info_hash percent-encoded" {
 }
 
 test "announce URL includes peer_id" {
-    const url = try buildTestUrl(.{ .peer_id = "-VR0001-012345678901".* });
+    const url = try buildTestUrl(.{ .peer_id = "-VR0100-012345678901".* });
     defer std.testing.allocator.free(url);
-    try std.testing.expect(std.mem.indexOf(u8, url, "peer_id=-VR0001-012345678901") != null);
+    try std.testing.expect(std.mem.indexOf(u8, url, "peer_id=-VR0100-012345678901") != null);
 }
 
 test "announce URL includes port" {

@@ -1,7 +1,8 @@
 const std = @import("std");
 const Random = @import("../runtime/random.zig").Random;
+const app_version = @import("../version.zig");
 
-pub const prefix = "-VR0001-";
+pub const prefix = app_version.peer_id_prefix;
 
 /// Supported client identities for peer ID masquerading.
 pub const ClientId = enum {
@@ -175,6 +176,7 @@ test "default peer id keeps the Varuna prefix" {
     const value = try generate(&rng, null);
 
     try std.testing.expectEqual(@as(usize, 20), value.len);
+    try std.testing.expectEqualStrings("-VR0100-", value[0..8]);
     try std.testing.expectEqualStrings(prefix, value[0..prefix.len]);
 }
 

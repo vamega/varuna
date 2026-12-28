@@ -4576,7 +4576,7 @@ test "announce request reports bytes left while downloading" {
         .total_size = loaded.totalSize(),
         .piece_count = loaded.pieceCount(),
         .added_on = 0,
-        .peer_id = "-VR0001-ann-left-012".*,
+        .peer_id = "-VR0100-ann-left-012".*,
         .tracker_key = "abcd1234".*,
         .session = loaded,
         .piece_tracker = pt,
