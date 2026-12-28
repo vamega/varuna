@@ -125,14 +125,15 @@ pub const Ledbat = struct {
             self.bytes_acked +|= bytes;
 
             if (self.bytes_acked >= self.cwnd and self.cwnd > 0) {
-                const window_factor: i64 = @divTrunc(@as(i64, self.bytes_acked) * @as(i64, mss), @as(i64, self.cwnd));
-                const delay_factor: i64 = @divTrunc(off_target * @as(i64, mss), @as(i64, target_delay_us));
-                const gain = @divTrunc(window_factor * delay_factor, @as(i64, mss));
+                const window_factor: i128 = @divTrunc(@as(i128, self.bytes_acked) * @as(i128, mss), @as(i128, self.cwnd));
+                const delay_factor: i128 = @divTrunc(@as(i128, off_target) * @as(i128, mss), @as(i128, target_delay_us));
+                const gain: i128 = @divTrunc(window_factor * delay_factor, @as(i128, mss));
 
                 if (gain > 0) {
-                    self.cwnd = @min(self.cwnd +| @as(u32, @intCast(gain)), max_cwnd);
+                    const increase: u32 = @intCast(@min(gain, @as(i128, max_cwnd)));
+                    self.cwnd = @min(self.cwnd +| increase, max_cwnd);
                 } else if (gain < 0) {
-                    const decrease: u32 = @intCast(@min(-gain, @as(i64, self.cwnd - min_cwnd)));
+                    const decrease: u32 = @intCast(@min(-gain, @as(i128, self.cwnd -| min_cwnd)));
                     self.cwnd = @max(self.cwnd - decrease, min_cwnd);
                 }
 
@@ -288,4 +289,23 @@ test "ledbat takes no base delay from a peer that has not measured one" {
     // The clocks differ by 50 minutes.
     for (0..20) |_| ledbat.onAck(1400, 3_000_000_000, 1_100_000);
     try std.testing.expect(ledbat.window() > 20 * 1400);
+}
+
+test "ledbat congestion avoidance handles small target delay and extreme acks without overflow" {
+    var cc = Ledbat.initWithTargetDelay(0); // clamped to 1us on ack
+    cc.cwnd = Ledbat.min_cwnd + 1400;
+    cc.ssthresh = cc.cwnd;
+    cc.base_delay = 1;
+    // Extreme negative gain: queuing_delay near maxInt(u32), bytes_acked = maxInt(u32).
+    // Previously `window_factor * delay_factor` overflowed signed i64.
+    cc.onAck(std.math.maxInt(u32), std.math.maxInt(u32) - 1, 1_000_000);
+    try std.testing.expectEqual(Ledbat.min_cwnd, cc.cwnd);
+
+    // Extreme positive gain: queuing_delay = 0, huge bytes_acked, cwnd = 1.
+    cc.cwnd = 1;
+    cc.ssthresh = 1;
+    cc.base_delay = std.math.maxInt(u32);
+    cc.current_delay_filter = @splat(0);
+    cc.onAck(std.math.maxInt(u32), 1, 1_000_001);
+    try std.testing.expect(cc.cwnd >= Ledbat.min_cwnd and cc.cwnd <= Ledbat.max_cwnd);
 }

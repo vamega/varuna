@@ -5457,4 +5457,16 @@
         .old = ".enable_super_seeding => if (session.super_seeding) .none else .enable_super_seeding,",
         .new = ".enable_super_seeding => .enable_super_seeding,",
     },
+    .{
+        .name = "file-owners-candidate-overwrites-parent",
+        .file = "src/daemon/file_owners.zig",
+        .old = "        const entry = try self.parent_for_name.getOrPut(self.allocator, fs.path.basename(path));\n        if (!entry.found_existing) {\n            entry.value_ptr.* = parent;\n        } else if (entry.value_ptr.*) |existing| {\n            if (!std.mem.eql(u8, existing, parent)) entry.value_ptr.* = null;\n        }",
+        .new = "        try self.parent_for_name.put(self.allocator, fs.path.basename(path), parent);",
+    },
+    .{
+        .name = "ledbat-gain-overflows-i64",
+        .file = "src/net/ledbat.zig",
+        .old = "                const window_factor: i128 = @divTrunc(@as(i128, self.bytes_acked) * @as(i128, mss), @as(i128, self.cwnd));\n                const delay_factor: i128 = @divTrunc(@as(i128, off_target) * @as(i128, mss), @as(i128, target_delay_us));\n                const gain: i128 = @divTrunc(window_factor * delay_factor, @as(i128, mss));",
+        .new = "                const window_factor: i64 = @divTrunc(@as(i64, self.bytes_acked) * @as(i64, mss), @as(i64, self.cwnd));\n                const delay_factor: i64 = @divTrunc(off_target * @as(i64, mss), @as(i64, target_delay_us));\n                const gain: i128 = @divTrunc(window_factor * delay_factor, @as(i64, mss));",
+    },
 }

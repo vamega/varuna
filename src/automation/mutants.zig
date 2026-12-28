@@ -109,8 +109,10 @@ const Queue = struct {
             .dir = dir,
             .name = name,
             .builds = try arena.alloc(?bool, self.binaries.len),
+            .mutated_names = try arena.alloc(?[]const []const u8, self.binaries.len),
         };
         @memset(attempt.builds, null);
+        @memset(attempt.mutated_names, null);
         for (guesses) |g| {
             const place = try attempt.find(g.binary, g.tests) orelse continue;
             return self.caught(name, place, g.why, started);
@@ -196,6 +198,9 @@ const Attempt = struct {
     name: []const u8,
     /// Whether each binary compiles, once that is known.
     builds: []?bool,
+    /// Test names of each compiled mutated binary, so indices are mapped by
+    /// name even when a mutant alters lazy comptime test registration order.
+    mutated_names: []?[]const []const u8,
     /// Tests that failed, but do not prove anything.
     doubtful: std.ArrayList(Place) = .empty,
 
@@ -203,29 +208,37 @@ const Attempt = struct {
     fn find(self: *Attempt, binary: usize, tests: []const u32) !?Place {
         if (!try self.build(binary)) return null;
         const io = self.queue.shell.io;
-        var left: std.ArrayList(u32) = .empty;
-        for (tests) |index| if (!self.isDoubtful(.{ .binary = binary, .index = index })) try left.append(self.arena, index);
         const mutated = try self.open(self.dir, binary);
-        while (left.items.len > 0) {
-            const failure = (try mutated.run(io, left.items, search_timeout_ms)).failure orelse return null;
-            const index = left.items[failure.position];
-            const place: Place = .{ .binary = binary, .index = index };
-            const evidence = try confirm(Pair{ .io = io, .original = try self.open(self.queue.base, binary), .mutated = mutated, .index = index });
+        const mut_names = self.mutated_names[binary] orelse blk: {
+            const loaded = try mutated.names(self.arena, io);
+            self.mutated_names[binary] = loaded;
+            break :blk loaded;
+        };
+        const orig_names = self.queue.binaries[binary].names;
+        var mapped = try mapIndicesByName(self.arena, orig_names, mut_names, tests, self.doubtful.items, binary);
+        while (mapped.items.len > 0) {
+            const mut_indices = try self.arena.alloc(u32, mapped.items.len);
+            for (mapped.items, mut_indices) |item, *dst| dst.* = item.mutated;
+            const failure = (try mutated.run(io, mut_indices, search_timeout_ms)).failure orelse return null;
+            const item = mapped.items[failure.position];
+            const place: Place = .{ .binary = binary, .index = item.original };
+            const evidence = try confirm(Pair{
+                .io = io,
+                .original = try self.open(self.queue.base, binary),
+                .mutated = mutated,
+                .original_index = item.original,
+                .mutated_index = item.mutated,
+            });
             if (evidence == .steady) return place;
-            printReport("          {s}: {s} {s}, which proves nothing\n", .{ self.name, self.queue.binaries[binary].names[index], switch (evidence) {
+            printReport("          {s}: {s} {s}, which proves nothing\n", .{ self.name, orig_names[item.original], switch (evidence) {
                 .steady => unreachable,
                 .fails_anyway => "fails without the bug too",
                 .unsteady => "failed once and then passed",
             } });
             try self.doubtful.append(self.arena, place);
-            try left.replaceRange(self.arena, 0, failure.position + 1, &.{});
+            try mapped.replaceRange(self.arena, 0, failure.position + 1, &.{});
         }
         return null;
-    }
-
-    fn isDoubtful(self: *const Attempt, place: Place) bool {
-        for (self.doubtful.items) |other| if (std.meta.eql(place, other)) return true;
-        return false;
     }
 
     fn build(self: *Attempt, binary: usize) !bool {
@@ -245,6 +258,37 @@ const Attempt = struct {
     }
 };
 
+const MappedIndex = struct { original: u32, mutated: u32 };
+
+/// Maps unmodified test indices onto the mutated binary's indices by exact test
+/// name, skipping doubtful places and tests absent from the mutated binary.
+fn mapIndicesByName(
+    arena: std.mem.Allocator,
+    orig_names: []const []const u8,
+    mut_names: []const []const u8,
+    orig_indices: []const u32,
+    doubtful: []const Place,
+    binary: usize,
+) !std.ArrayList(MappedIndex) {
+    var by_name: std.StringHashMapUnmanaged(u32) = .empty;
+    try by_name.ensureTotalCapacity(arena, @intCast(mut_names.len));
+    for (mut_names, 0..) |name, i| by_name.putAssumeCapacity(name, @intCast(i));
+
+    var mapped: std.ArrayList(MappedIndex) = .empty;
+    for (orig_indices) |orig_index| {
+        const place: Place = .{ .binary = binary, .index = orig_index };
+        var skip = false;
+        for (doubtful) |other| if (std.meta.eql(place, other)) {
+            skip = true;
+            break;
+        };
+        if (skip) continue;
+        const mut_index = by_name.get(orig_names[orig_index]) orelse continue;
+        try mapped.append(arena, .{ .original = orig_index, .mutated = mut_index });
+    }
+    return mapped;
+}
+
 /// `log_dir` is the directory of the worker, because all of them use the binaries
 /// of the unmodified copy.
 fn openBinary(arena: std.mem.Allocator, queue: *const Queue, dir: []const u8, name: []const u8, log_dir: []const u8) !TestBinary {
@@ -262,11 +306,14 @@ const Pair = struct {
     io: std.Io,
     original: TestBinary,
     mutated: TestBinary,
-    index: u32,
+    original_index: u32,
+    mutated_index: u32,
 
     fn run(self: Pair, which: enum { original, mutated }, limit_ms: u64) !TestBinary.Run {
-        const binary = if (which == .original) self.original else self.mutated;
-        return binary.run(self.io, &.{self.index}, limit_ms);
+        return switch (which) {
+            .original => self.original.run(self.io, &.{self.original_index}, limit_ms),
+            .mutated => self.mutated.run(self.io, &.{self.mutated_index}, limit_ms),
+        };
     }
 };
 
@@ -726,4 +773,15 @@ test "failedTests reads names once and ignores other errors" {
     try std.testing.expectEqual(@as(usize, 2), names.len);
     try std.testing.expectEqualStrings("io.a.test.first", names[0]);
     try std.testing.expectEqualStrings("it's fine", names[1]);
+}
+
+test "mapIndicesByName translates shifted test indices across binaries" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const orig = [_][]const u8{ "a.test.one", "b.test.two", "c.test.three" };
+    // Simulate a mutant that shifts registration order and drops "b.test.two".
+    const mut = [_][]const u8{ "c.test.three", "a.test.one" };
+    const mapped = try mapIndicesByName(arena.allocator(), &orig, &mut, &.{ 0, 1, 2 }, &.{.{ .binary = 0, .index = 2 }}, 0);
+    try std.testing.expectEqual(@as(usize, 1), mapped.items.len);
+    try std.testing.expectEqual(MappedIndex{ .original = 0, .mutated = 1 }, mapped.items[0]);
 }

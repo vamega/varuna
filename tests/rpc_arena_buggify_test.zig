@@ -103,7 +103,8 @@ fn driveRandomSequence(
             const cap = arena.capacity();
             const remaining = cap - arena.used();
             if (remaining == 0) return false;
-            const max_size = if (op < 5) @min(remaining, 256) else if (op < 7) @min(remaining, 8 * 1024) else remaining;
+            const tier = rng.random().uintLessThan(u32, 8);
+            const max_size = if (tier < 5) @min(remaining, 256) else if (tier < 7) @min(remaining, 8 * 1024) else remaining;
             if (max_size == 0) return false;
             const size = rng.random().uintLessThan(usize, max_size) + 1;
             const buf = a.alloc(u8, size) catch |err| {

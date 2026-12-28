@@ -148,14 +148,23 @@ pub const AliasScan = struct {
 pub const Candidates = struct {
     allocator: std.mem.Allocator,
     files: std.ArrayList([]const u8) = .empty,
-    parent_for_name: std.StringHashMapUnmanaged([]const u8) = .empty,
+    /// Maps basename -> the unique parent directory across candidates with that
+    /// basename, or `null` once two distinct candidate parents share the name.
+    /// With two distinct parents, any claimed path with the same basename
+    /// differs from at least one candidate parent and must enter the alias scan.
+    parent_for_name: std.StringHashMapUnmanaged(?[]const u8) = .empty,
 
     pub fn add(self: *Candidates, root: []const u8, relative_path: []const u8) !void {
         const path = try fs.path.resolve(self.allocator, &.{ root, relative_path });
         if (!fs.path.isAbsolute(path)) return error.DirectoryIdentityUnavailable;
         const parent = fs.path.dirname(path) orelse return error.DirectoryIdentityUnavailable;
         try self.files.append(self.allocator, path);
-        try self.parent_for_name.put(self.allocator, fs.path.basename(path), parent);
+        const entry = try self.parent_for_name.getOrPut(self.allocator, fs.path.basename(path));
+        if (!entry.found_existing) {
+            entry.value_ptr.* = parent;
+        } else if (entry.value_ptr.*) |existing| {
+            if (!std.mem.eql(u8, existing, parent)) entry.value_ptr.* = null;
+        }
     }
 
     pub fn scan(self: *const Candidates, allocator: std.mem.Allocator, claims: *const Claims) !?*AliasScan {
@@ -165,8 +174,11 @@ pub const Candidates = struct {
         while (paths.next()) |item| {
             if (item.value_ptr.count == 0) continue;
             const path = item.key_ptr.*;
-            const parent = self.parent_for_name.get(fs.path.basename(path)) orelse continue;
-            if (std.mem.eql(u8, parent, fs.path.dirname(path) orelse continue)) continue;
+            const maybe_parent = self.parent_for_name.get(fs.path.basename(path)) orelse continue;
+            const dir = fs.path.dirname(path) orelse continue;
+            if (maybe_parent) |parent| {
+                if (std.mem.eql(u8, parent, dir)) continue;
+            }
             const result = scan_result orelse blk: {
                 scan_result = try AliasScan.create(allocator);
                 break :blk scan_result.?;
@@ -292,4 +304,27 @@ test "a deletion of the last run does not own what an unusable torrent may have"
     defer claims.deinit();
     try claims.addUnknown(.unusable_torrents, "");
     try std.testing.expect(try claims.mayBelongToAnother(.restored_deletion, "/data", "t/file"));
+}
+
+test "candidates sharing a basename across directories still trigger alias scan" {
+    const files = [_]File{.{ .length = 0, .relative_path = "shared.bin", .full_path = "", .offset = 0 }};
+    var claims = Claims.init(std.testing.allocator);
+    defer claims.deinit();
+    const survivor: Owner = .of(&files);
+    // Surviving torrent owns /dir2/shared.bin.
+    try claims.addFiles(survivor, "/dir2", &files);
+
+    // Batch deletes both /dir1/shared.bin (which may symlink to /dir2) and
+    // /dir2/shared.bin. Adding /dir2 last must not hide /dir1 from AliasScan.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var candidates: Candidates = .{ .allocator = arena.allocator() };
+    try candidates.add("/dir1", "shared.bin");
+    try candidates.add("/dir2", "shared.bin");
+
+    const maybe_scan = try candidates.scan(std.testing.allocator, &claims);
+    try std.testing.expect(maybe_scan != null);
+    defer maybe_scan.?.destroy(std.testing.allocator);
+    try std.testing.expect(maybe_scan.?.directories.contains("/dir1"));
+    try std.testing.expect(maybe_scan.?.directories.contains("/dir2"));
 }
