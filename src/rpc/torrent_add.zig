@@ -8,6 +8,14 @@ const BodyStream = @import("body_stream.zig").BodyStream;
 const json_body = @import("json_body.zig");
 const preferences = @import("../daemon/preferences.zig");
 const server = @import("server.zig");
+const HttpExecutor = @import("../io/http_executor.zig").HttpExecutor;
+
+/// A Cookie header value that cannot end its line early or overflow a job.
+pub fn validCookie(cookie: []const u8) bool {
+    if (cookie.len > HttpExecutor.max_cookie_len) return false;
+    for (cookie) |c| if ((c < ' ' and c != '\t') or c == 0x7f) return false;
+    return true;
+}
 
 /// Capture the effective incomplete path at the time of the request. An
 /// explicit false wins over the default and even an explicit path.
@@ -137,4 +145,18 @@ pub fn AddWalk(comptime Manager: type) type {
             return self.rejected.?;
         }
     };
+}
+
+test "cookie values reject header breaks and overlong text" {
+    try std.testing.expect(validCookie(""));
+    try std.testing.expect(validCookie("uid=42; pass=secret"));
+    try std.testing.expect(validCookie("a=\tb"));
+    try std.testing.expect(!validCookie("a\r\nX-Injected: yes"));
+    try std.testing.expect(!validCookie("a\nb"));
+    try std.testing.expect(!validCookie("a\x00b"));
+    try std.testing.expect(!validCookie("a\x7fb"));
+    const too_long = @as([HttpExecutor.max_cookie_len + 1]u8, @splat('x'));
+    try std.testing.expect(!validCookie(&too_long));
+    const longest = @as([HttpExecutor.max_cookie_len]u8, @splat('x'));
+    try std.testing.expect(validCookie(&longest));
 }

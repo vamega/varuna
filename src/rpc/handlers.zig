@@ -651,6 +651,9 @@ pub fn ApiHandlerOf(comptime IO: type) type {
         /// Options that varuna does not have are ignored; see docs/api-compatibility.md.
         fn handleTorrentsAdd(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
             const sm = self.session_manager;
+            const cookie = params.get("cookie") orelse "";
+            if (!torrent_add.validCookie(cookie))
+                return errorResponse(allocator, 400, error.InvalidCookie);
             const save_path = blk: {
                 const path = std.mem.trim(u8, params.get("savepath") orelse "", " \t\r\n");
                 break :blk std.fs.path.resolve(allocator, &.{ sm.default_save_path, path });
@@ -676,6 +679,7 @@ pub fn ApiHandlerOf(comptime IO: type) type {
                 .tags = params.get("tags") orelse "",
                 .name = std.mem.trim(u8, params.get("rename") orelse "", " \t\r\n"),
                 .download_path = download_path,
+                .cookie = cookie,
                 // `paused` is the name before qBittorrent 5.
                 .stopped = parseBoolParam(params, "stopped") orelse parseBoolParam(params, "paused") orelse false,
                 .forced = parseBoolParam(params, "forced") orelse false,

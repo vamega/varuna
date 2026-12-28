@@ -96,6 +96,8 @@ pub const AddOptions = struct {
     name: []const u8 = "",
     /// Absolute incomplete-content directory, captured when accepting the add.
     download_path: []const u8 = "",
+    /// Cookie header for fetching a remote `.torrent` URL.
+    cookie: []const u8 = "",
     /// Add the torrent without starting it.
     stopped: bool = false,
     /// Ignore the queue limits when starting. Ignored with `stopped`.
@@ -121,6 +123,8 @@ pub const AddOptions = struct {
         copy.name = try allocator.dupe(u8, self.name);
         errdefer allocator.free(copy.name);
         copy.download_path = try allocator.dupe(u8, self.download_path);
+        errdefer allocator.free(copy.download_path);
+        copy.cookie = try allocator.dupe(u8, self.cookie);
         return copy;
     }
 
@@ -129,6 +133,7 @@ pub const AddOptions = struct {
         allocator.free(self.tags);
         allocator.free(self.name);
         allocator.free(self.download_path);
+        allocator.free(self.cookie);
     }
 };
 
@@ -1003,6 +1008,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             job.extra_headers[0] = try HttpExecutor.ExtraHeader.set(
                 "Accept: application/x-bittorrent, application/octet-stream;q=0.9, */*;q=0.1",
             );
+            if (ctx.options.cookie.len > 0) try job.setCookie(ctx.options.cookie);
             return job;
         }
 

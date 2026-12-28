@@ -772,6 +772,26 @@ test "torrents/add applies forced only when the torrent starts" {
     }
 }
 
+test "torrents/add rejects cookies that could break the header line" {
+    var ctx = TestCtx.init();
+    defer ctx.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const too_long = @as([513]u8, @splat('x'));
+    for ([_][]const u8{
+        "cookie=uid%3D42%0D%0AX-Injected%3A+yes&urls=http%3A%2F%2F127.0.0.1%3A1%2Fa.torrent",
+        "cookie=bad%0Aheader&urls=http%3A%2F%2F127.0.0.1%3A1%2Fa.torrent",
+        "cookie=bad%00value&urls=http%3A%2F%2F127.0.0.1%3A1%2Fa.torrent",
+        try std.fmt.allocPrint(a, "cookie={s}&urls=http%3A%2F%2F127.0.0.1%3A1%2Fa.torrent", .{too_long}),
+    }) |body| {
+        const resp = ctx.handle("POST", "/api/v2/torrents/add", body);
+        defer if (resp.owned_body) |b| std.testing.allocator.free(b);
+        try std.testing.expectEqual(@as(u16, 400), resp.status);
+        try std.testing.expect(std.mem.indexOf(u8, resp.body, "InvalidCookie") != null);
+    }
+}
+
 test "a torrent that cannot be loaded refuses changes, but not those of all torrents" {
     var el = varuna.io.event_loop.EventLoop.initBare(std.testing.allocator, 0) catch |err| {
         if (err == error.SystemResources) return error.SkipZigTest;
