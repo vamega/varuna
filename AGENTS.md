@@ -195,7 +195,7 @@ An agent can look at `varuna-tui` without a terminal:
 - `--real 127.0.0.1:8080` starts the real program in a pseudo-terminal and reads its output with Ghostty's emulator. Set `VARUNA_PASSWORD` to sign in, and begin the keys with `wait:"online"`.
 - `zig build test-tui` checks the logic and compares whole screens with `tests/tui/snapshots/`. A failure shows the changed rows, columns and styles. After an intended change: `TUI_ACCEPT=1 zig build test-tui`, then read the diff of the snapshots before you commit.
 - `zig build test-tui-pty` runs the real program against two daemons and a tracker on the loopback interface, including HTTPS through a path-prefixed reverse proxy and refused untrusted or mismatched certificates.
-- `zig build measure-tui -Doptimize=safe -- 10000` reports the time and memory that the real program needs for a long list. `test-tui-pty` runs it with two deltas of each kind.
+- `zig build measure-tui -Doptimize=safe -- 10000` reports the time and memory that the real program needs for a long list. `verify -- --full` runs it with two deltas of each kind.
 - `zig build build-tui` installs `zig-out/bin/varuna-tui`; `zig build run-tui -- 127.0.0.1:8080` or `-- --ca-file FILE https://host/prefix` runs it.
 
 Press `P` for [server preferences](progress-reports/2026-12-25-tui-server-preferences.md). Use `[` and `]` to switch groups, Enter to stage edits, and `w` to apply them.

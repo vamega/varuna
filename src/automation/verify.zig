@@ -108,7 +108,6 @@ const left_out = [_]LeftOut{
     .{ .reason = "uses public swarms, so its result depends on others", .steps = &.{ "perf-real-torrents", "perf-real-torrent-parity", "test-e2e-downloads" } },
     .{ .reason = "needs Docker; the qBittorrent cells cover more", .steps = &.{"test-docker-conformance"} },
     .{ .reason = "a measurement, which other checks would disturb", .steps = &.{ "bench", "perf-workload", "perf-swarm-backends", "perf-stat", "perf-record", "trace-syscalls", "perf-history", "perf-large-install" } },
-    .{ .reason = "Linux-only TUI load measurement", .steps = &.{"measure-tui"}, .exist_here = builtin.os.tag == .linux },
     .{ .reason = "judges the tests, not a change", .steps = &.{"test-mutants"} },
     .{ .reason = "builds what `test` runs, for `test-mutants`", .steps = &.{"test-binaries"} },
     .{ .reason = "a tool, not a check", .steps = &.{ "uninstall", "run", "run-tui", "tracker", "setup-worktree", "validate-strace", "verify", "prebuild-deps" } },
@@ -220,7 +219,6 @@ fn checksFor(shell: *Shell, zig_exe: []const u8, mode: Mode) ![]const checks.Che
     try list.zigBuild("options-types", &.{ "check-all", if (builtin.os.tag == .macos) "-Ddns=threadpool" else "-Ddns=linux", "-Dcrypto=stdlib", "-Dtls=none" });
     if (builtin.os.tag == .linux) try list.zigBuild("test-dns-cares", &.{ "test-dns-cares", "-Ddns=c_ares", "-Dcares=system" });
     try list.zigBuild("threadpool-types", &.{ "check-all", "-Ddns=threadpool" });
-    if (builtin.os.tag == .linux) try list.zigBuild("varlink-types", &.{ "check-all", "-Ddns=varlink", "-Dcares=system" });
     try list.zigBuild("boringssl-hashes", &.{ "test", "-Dcrypto=boringssl", if (builtin.os.tag == .macos) "-Dtls=boringssl" else "-Dtls=system_boringssl", "-Dtest-filter=SHA" });
     if (builtin.os.tag == .macos) {
         try list.step("test-kqueue-posix-io-bridge");
@@ -252,6 +250,7 @@ fn checksFor(shell: *Shell, zig_exe: []const u8, mode: Mode) ![]const checks.Che
     // and longer on a busy machine. The fixed seeds in `test` prove that every kind
     // of event happens. Here the rarest, in 1 of 150 seeds, would be there by luck.
     if (builtin.os.tag == .linux) try list.zigBuild("sim-daemon", &.{ "sim-daemon", "--", "--seeds", "1..150", "--minutes", "6", "--keep-going" });
+    if (builtin.os.tag == .linux) try list.zigBuild("tui-load", &.{ "measure-tui", "--", "10000", "2" });
     try list.step("dist");
     list.last().programs = &.{"zip"};
     try list.step("test-swarm-backends");

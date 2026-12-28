@@ -156,13 +156,6 @@ pub fn build(b: *std.Build) void {
         run_real.addArgs(&.{ client_path.?, daemon_path.?, tools_path.? });
         run_real.addPassthruArgs();
         pty_step.dependOn(&run_real.step);
-
-        const long_list = b.addRunArtifact(load);
-        long_list.setCwd(.{ .cwd_relative = repo_root });
-        long_list.has_side_effects = true;
-        long_list.stdio = .inherit;
-        long_list.addArgs(&.{ client_path.?, "10000", "2" });
-        pty_step.dependOn(&long_list.step);
     }
 
     const measure_step = b.step("measure-tui", "Measure time and memory of varuna-tui with a long list");
