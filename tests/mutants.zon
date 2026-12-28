@@ -5409,4 +5409,10 @@
         .old = "        assert(!self.in_tick);\n        self.in_tick = true;",
         .new = "        self.in_tick = true;",
     },
+    .{
+        .name = "varlink-uses-macos-af-inet6",
+        .file = "src/io/dns_varlink.zig",
+        .old = "10 => 16,",
+        .new = "30 => 16,",
+    },
 }

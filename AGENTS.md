@@ -223,6 +223,7 @@ See [docs/io_uring_static_violation_analysis.md](docs/io_uring_static_violation_
 ## Key Docs
 - [Transfer accounting](progress-reports/2026-12-28-transfer-accounting.md) - wire bytes vs verified bytes, daemon-run session totals, qBittorrent share ratios and persisted monotonic active time
 - [Bug audit sweep](progress-reports/2026-12-28-bug-audit-sweep.md) - DHT IPv6 persistence round-trip, OOM-safe `MerkleCache`/`BanList`, epoll re-entrant `tick` guards, and whole-daemon simulator handling of lost requests and slot changes between polls
+- [Native macOS daemon checks](progress-reports/2026-12-28-macos-native-daemon.md) - real kqueue backend validation, Varlink family values, and loopback test portability
 - [Adversarial review fixes and piece-count caps](progress-reports/2026-12-27-astra-review-fixes.md) - torrent creator double-free/double-join, `max_piece_count` cap, overflow-safe bitfields, refcounted abandoned storage waits, and IPv6 DHT reply budgeting
 - [Event loop pools and refcounted seed cache](progress-reports/2026-12-27-event-loop-pools-lifetimes.md) - TLC-verified refcounted queued seed responses, deferred UDP listener start, off-stack `SO_RCVBUF`, typed `MessageBufferPool` handles, and Z3-verified pool guards
 - [I/O backend and storage wait safety](progress-reports/2026-12-27-io-backend-safety.md) - `RealIO.tick` `EINTR`/CQE fixes, ticket-ordered mmap unmaps, epoll OOM rollback, threadpool DNS job refs, and typed file owners

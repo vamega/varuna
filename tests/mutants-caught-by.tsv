@@ -834,6 +834,7 @@ varlink-downgrades-partial-reply	tests.properties.all	dns.test.DNS fallback requ
 varlink-outage-follows-vpn	tests.properties.all	dns.test.DNS recovery retries Varlink at five seconds or immediately on a new VPN
 varlink-recovery-late	tests.properties.all	dns.test.DNS recovery retries Varlink at five seconds or immediately on a new VPN
 varlink-uses-down-link	src.root	io.dns_varlink.test.c-ares Varlink checks link state even when a down device still has an index
+varlink-uses-macos-af-inet6	src.root	io.dns_varlink.test.c-ares Varlink rejects malformed frames and picks the requested interface
 waiting-candidate-forgotten	src.root	io.event_loop.test.peer candidates persist when connection capacity is exhausted
 waiting-peers-not-woken	tests.all	peer_rules_test.test.blocks whose request could not be sent are requested again
 waiting-recheck-never-reads	tests.all	recheck_test.test.the rechecks of many torrents share a limit of pieces for each pass

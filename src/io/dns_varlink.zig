@@ -60,9 +60,11 @@ pub fn parseReply(a: std.mem.Allocator, bytes: []const u8, port: u16, requested:
     for (params.addresses) |entry| {
         const index = entry.ifindex orelse 0;
         if (requested) |want| if (index != 0 and index != want) continue;
+        // systemd runs on Linux, so its Varlink family values are Linux AF constants.
+        // Keep that wire representation independent of the host sockaddr ABI.
         const len: usize = switch (entry.family) {
-            posix.AF.INET => 4,
-            posix.AF.INET6 => 16,
+            2 => 4,
+            10 => 16,
             else => continue,
         };
         if (entry.address.len != len) return error.InvalidVarlinkReply;

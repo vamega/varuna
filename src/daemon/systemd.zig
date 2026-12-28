@@ -85,10 +85,12 @@ pub fn divide(fds: []const posix.fd_t, api_port: u16) Sockets {
 }
 
 test "the sockets of systemd are divided by their port, in any order" {
+    const reuse_addr: i32 = 1;
     var fds: [3]posix.fd_t = undefined;
     var ports: [3]u16 = undefined;
     for (&fds, &ports) |*fd, *port| {
         fd.* = try posix.socket(posix.AF.INET, posix.SOCK.STREAM, 0);
+        try posix.setsockopt(fd.*, posix.SOL.SOCKET, posix.SO.REUSEADDR, std.mem.asBytes(&reuse_addr));
         const address = net.Address.initIp4(.{ 127, 0, 0, 1 }, 0);
         try posix.bind(fd.*, &address.any, address.getOsSockLen());
         var bound: net.Address = undefined;
@@ -109,10 +111,11 @@ test "the sockets of systemd are divided by their port, in any order" {
     try std.testing.expectEqualSlices(posix.fd_t, fds[0..1], sockets.api());
     try std.testing.expectEqual(fds[1], sockets.peer);
 
-    // The same port on another address.
+    // The same port on a wildcard address.
     const second = try posix.socket(posix.AF.INET, posix.SOCK.STREAM, 0);
     defer posix.close(second);
-    const address = net.Address.initIp4(.{ 127, 0, 0, 2 }, ports[0]);
+    try posix.setsockopt(second, posix.SOL.SOCKET, posix.SO.REUSEADDR, std.mem.asBytes(&reuse_addr));
+    const address = net.Address.initIp4(.{ 0, 0, 0, 0 }, ports[0]);
     try posix.bind(second, &address.any, address.getOsSockLen());
     sockets = divide(&.{ fds[0], second, fds[2] }, ports[0]);
     try std.testing.expectEqualSlices(posix.fd_t, &.{ fds[0], second }, sockets.api());
