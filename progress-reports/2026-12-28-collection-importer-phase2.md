@@ -30,12 +30,15 @@ marked `needs_recheck`, and do not receive unchecked pieces.
 - The resume DB stores full v2 hashes separately from the canonical 20-byte
   torrent key; duplicate detection must consult both.
 
-## Remaining issues / follow-up
+## Verification and remaining follow-up
 
-- Run the focused synthetic importer suite, the targeted mutants, and the
-  repository verification matrix before merging. The full suite includes
-  unrelated local-network scenarios and was not used as an importer test
-  harness; `zig build test-importer` exists for the offline fixture coverage.
+- `timeout 180 nix develop --command zig build test-importer -j1` passed.
+- `nix develop --command zig fmt --check build.zig build src tests` passed.
+- All five Phase 2 safety mutants were caught by the synthetic apply/restore
+  fixture.
+- `nix develop .#performance-tools --command zig build verify` passed with 38
+  checks, 0 failures; the 4 Lean/TLA+/Z3/Valgrind checks were not run because
+  those tools are available only in the formal dev shell.
 - Tracker URL edits are represented as remove/add overrides where the source
   collection has a different effective URL set. Source-only tier changes for
   identical URLs are not modeled separately.
