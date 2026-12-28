@@ -289,10 +289,10 @@ pub const BanList = struct {
 
         var it = self.banned_ips.iterator();
         while (it.next()) |entry| {
-            const ip_str = keyToIpStr(allocator, entry.key_ptr.*) catch continue;
+            const ip_str = try keyToIpStr(allocator, entry.key_ptr.*);
             errdefer allocator.free(ip_str);
             const reason_copy: ?[]const u8 = if (entry.value_ptr.reason) |r|
-                allocator.dupe(u8, r) catch null
+                try allocator.dupe(u8, r)
             else
                 null;
             errdefer if (reason_copy) |r| allocator.free(r);
@@ -321,12 +321,9 @@ pub const BanList = struct {
         }
 
         for (self.ipv4_ranges.items) |r| {
-            const start_str = formatIpv4(allocator, r.start) catch continue;
+            const start_str = try formatIpv4(allocator, r.start);
             errdefer allocator.free(start_str);
-            const end_str = formatIpv4(allocator, r.end) catch {
-                allocator.free(start_str);
-                continue;
-            };
+            const end_str = try formatIpv4(allocator, r.end);
             errdefer allocator.free(end_str);
             try result.append(allocator, .{
                 .start_str = start_str,
@@ -336,12 +333,9 @@ pub const BanList = struct {
             });
         }
         for (self.ipv6_ranges.items) |r| {
-            const start_str = formatIpv6(allocator, r.start) catch continue;
+            const start_str = try formatIpv6(allocator, r.start);
             errdefer allocator.free(start_str);
-            const end_str = formatIpv6(allocator, r.end) catch {
-                allocator.free(start_str);
-                continue;
-            };
+            const end_str = try formatIpv6(allocator, r.end);
             errdefer allocator.free(end_str);
             try result.append(allocator, .{
                 .start_str = start_str,
@@ -372,9 +366,9 @@ pub const BanList = struct {
         var it = self.banned_ips.iterator();
         while (it.next()) |entry| {
             if (entry.value_ptr.source != .manual) continue;
-            if (!first) try buf.append(allocator, '\n');
-            const ip_str = keyToIpStr(allocator, entry.key_ptr.*) catch continue;
+            const ip_str = try keyToIpStr(allocator, entry.key_ptr.*);
             defer allocator.free(ip_str);
+            if (!first) try buf.append(allocator, '\n');
             try buf.appendSlice(allocator, ip_str);
             first = false;
         }
@@ -942,7 +936,7 @@ test "bans free what they own after any allocation failure" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, banForTest, .{});
 }
 
-test "a list of the bans leaks nothing after any allocation failure" {
+test "a list of the bans is whole or fails, and leaks nothing, after any allocation failure" {
     var bl = BanList.init(std.testing.allocator);
     defer bl.deinit();
     _ = try bl.banIp(BanList.parseIpStr("10.0.0.1").?, "one", .manual);
@@ -956,19 +950,31 @@ test "a list of the bans leaks nothing after any allocation failure" {
         var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index, .resize_fail_index = 0 });
         const allocator = failing.allocator();
         if (bl.listBans(allocator)) |bans| {
-            for (bans) |info| {
-                allocator.free(info.ip_str);
-                if (info.reason) |r| allocator.free(r);
+            defer {
+                for (bans) |info| {
+                    allocator.free(info.ip_str);
+                    if (info.reason) |r| allocator.free(r);
+                }
+                allocator.free(bans);
             }
-            allocator.free(bans);
-        } else |_| {}
+            try std.testing.expectEqual(2, bans.len);
+            for (bans) |info| try std.testing.expect(info.reason != null);
+        } else |err| try std.testing.expectEqual(error.OutOfMemory, err);
         if (bl.listRanges(allocator)) |ranges| {
-            for (ranges) |info| {
-                allocator.free(info.start_str);
-                allocator.free(info.end_str);
+            defer {
+                for (ranges) |info| {
+                    allocator.free(info.start_str);
+                    allocator.free(info.end_str);
+                }
+                allocator.free(ranges);
             }
-            allocator.free(ranges);
-        } else |_| {}
+            try std.testing.expectEqual(3, ranges.len);
+        } else |err| try std.testing.expectEqual(error.OutOfMemory, err);
+        if (bl.getBannedIpsString(allocator)) |text| {
+            defer allocator.free(text);
+            try std.testing.expectEqual(3, std.mem.count(u8, text, "\n"));
+            try std.testing.expect(std.mem.indexOf(u8, text, "\n\n") == null);
+        } else |err| try std.testing.expectEqual(error.OutOfMemory, err);
         try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
         if (!failing.has_induced_failure) break;
     }

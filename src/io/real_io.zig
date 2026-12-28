@@ -1520,13 +1520,16 @@ fn mainThreadSleeps(pid: posix.pid_t) bool {
     return end + 2 < n and buf[end + 2] == 'S';
 }
 
-test "RealIO keeps waiting when a signal interrupts the wait" {
+fn expectWaitSurvivesSignal(has_ring: bool) !void {
     const fds = try posix.socketpair(posix.AF.UNIX, posix.SOCK.STREAM, 0);
-    defer posix.close(fds[0]);
+    var child_fd: ?posix.fd_t = fds[0];
+    defer if (child_fd) |fd| posix.close(fd);
     defer posix.close(fds[1]);
     const pid = std.c.fork();
     if (pid < 0) return error.SkipZigTest;
     if (pid == 0) {
+        posix.close(fds[1]);
+        if (!has_ring) std.posix.setrlimit(.NOFILE, .{ .cur = 0, .max = 0 }) catch std.c._exit(3);
         var io = RealIO.init(.{ .entries = 16 }) catch std.c._exit(2);
         var timer = Completion{};
         var received = Completion{};
@@ -1544,22 +1547,58 @@ test "RealIO keeps waiting when a signal interrupts the wait" {
         };
         std.c._exit(if (ctx.calls == 1 and timer_ctx.calls == 0) 0 else 4);
     }
-    errdefer _ = linux.kill(pid, .KILL);
+    // Close the child's end in the parent so an early child exit delivers EOF.
+    posix.close(fds[0]);
+    child_fd = null;
+    var reaped = false;
+    errdefer if (!reaped) {
+        _ = linux.kill(pid, .KILL);
+        var st: c_int = 0;
+        _ = std.c.waitpid(pid, &st, 0);
+    };
+
+    var status: c_int = 0;
     var ready: [1]u8 = undefined;
-    try testing.expectEqual(1, try posix.read(fds[1], &ready));
-    while (!mainThreadSleeps(pid)) posix.sched_yield();
+    const ready_n = try posix.read(fds[1], &ready);
+    if (ready_n == 0) {
+        try testing.expectEqual(pid, std.c.waitpid(pid, &status, 0));
+        reaped = true;
+        if (status == 2 << 8) return error.SkipZigTest; // no ring
+        return error.ChildExitedEarly;
+    }
+    try testing.expectEqual(@as(usize, 1), ready_n);
+
+    var wait_attempts: usize = 0;
+    while (!mainThreadSleeps(pid)) : (wait_attempts += 1) {
+        if (std.c.waitpid(pid, &status, std.c.W.NOHANG) == pid) {
+            reaped = true;
+            if (status == 2 << 8) return error.SkipZigTest;
+            return error.ChildExitedEarly;
+        }
+        if (wait_attempts >= 200) return error.ChildDidNotSleep;
+        var ts: linux.timespec = .{ .sec = 0, .nsec = 5 * std.time.ns_per_ms };
+        _ = linux.nanosleep(&ts, null);
+    }
 
     // A stop and a continue end the wait in the kernel with EINTR, even
     // though the process has no handler for either.
-    var status: c_int = 0;
     try testing.expectEqual(0, linux.kill(pid, .STOP));
     try testing.expectEqual(pid, std.c.waitpid(pid, &status, std.c.W.UNTRACED));
     try testing.expectEqual(0, linux.kill(pid, .CONT));
 
     try testing.expectEqual(1, try posix.write(fds[1], "x"));
     try testing.expectEqual(pid, std.c.waitpid(pid, &status, 0));
+    reaped = true;
     if (status == 2 << 8) return error.SkipZigTest; // no ring
     try testing.expectEqual(0, status);
+}
+
+test "RealIO keeps waiting when a signal interrupts the wait" {
+    try expectWaitSurvivesSignal(true);
+}
+
+test "a test with a child process ends when the child gets no ring" {
+    try testing.expectError(error.SkipZigTest, expectWaitSurvivesSignal(false));
 }
 
 test "RealIO dispatches a whole batch when it has no memory for pool results" {

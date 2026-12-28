@@ -891,17 +891,49 @@ pub const DhtEngine = struct {
             }
         }
 
-        var buf: [1500]u8 = undefined;
-        const len = krpc.encodeGetPeersResponseFull(
+        // Stay inside one IPv6 UDP payload (1500 - 40 - 8 = 1452 bytes) so
+        // IPv6-heavy swarms pack as many peers as fit instead of failing encoding.
+        var buf: [1452]u8 = undefined;
+        const nodes_opt = if (nodes_len > 0) nodes_buf[0..nodes_len] else null;
+        const nodes6_opt = if (nodes6_len > 0) nodes6_buf[0..nodes6_len] else null;
+        const base_len = krpc.encodeGetPeersResponseFull(
             &buf,
             q.transaction_id,
             self.own_id,
             &peer_token,
-            if (nodes_len > 0) nodes_buf[0..nodes_len] else null,
-            if (nodes6_len > 0) nodes6_buf[0..nodes6_len] else null,
-            if (values_counts.v4 > 0) values_v4_buf[0..values_counts.v4] else null,
-            if (values_counts.v6 > 0) values_v6_buf[0..values_counts.v6] else null,
+            nodes_opt,
+            nodes6_opt,
+            null,
+            null,
         ) catch return;
+
+        var room: usize = buf.len - base_len;
+        // "6:valuesl" + "e" = 10 bytes, each "6:<6B>" entry = 8 bytes.
+        const v4_fit: usize = if (values_counts.v4 > 0 and room >= 10 + 8) blk: {
+            const fit = @min(values_counts.v4, (room - 10) / 8);
+            room -= 10 + fit * 8;
+            break :blk fit;
+        } else 0;
+        // "7:values6l" + "e" = 11 bytes, each "18:<18B>" entry = 21 bytes.
+        const v6_fit: usize = if (values_counts.v6 > 0 and room >= 11 + 21) blk: {
+            const fit = @min(values_counts.v6, (room - 11) / 21);
+            room -= 11 + fit * 21;
+            break :blk fit;
+        } else 0;
+
+        const len = if (v4_fit == 0 and v6_fit == 0)
+            base_len
+        else
+            krpc.encodeGetPeersResponseFull(
+                &buf,
+                q.transaction_id,
+                self.own_id,
+                &peer_token,
+                nodes_opt,
+                nodes6_opt,
+                if (v4_fit > 0) values_v4_buf[0..v4_fit] else null,
+                if (v6_fit > 0) values_v6_buf[0..v6_fit] else null,
+            ) catch return;
         self.queueSend(buf[0..len], sender);
     }
 
@@ -2090,4 +2122,48 @@ test "a new engine on the heap waits for no answer through a proxy" {
     engine.handleIncoming(packet[0..len], .initIp4(.{ 192, 0, 2, 1 }, 6881));
     try std.testing.expectEqual(null, engine.last_answer);
     try std.testing.expectEqual(0, engine.nodeCount());
+}
+
+test "a torrent with many IPv6 peers gets an answer with as many as fit" {
+    const allocator = std.testing.allocator;
+    const most = PeerStore.max_peers_per_hash;
+    const hash: [20]u8 = @splat(0xAA);
+    for ([_]usize{ 0, 1, 50, most - 1 }) |v4_count| {
+        var rng = Random.simRandom(0x33);
+        var engine = DhtEngine.init(allocator, &rng, @splat(1));
+        defer engine.deinit();
+        engine.clock = .simAtSecs(1_000_000);
+        const now = engine.clock.now();
+        for (0..routing_table.K) |i| {
+            _ = engine.table.addNode(.{ .id = @splat(@intCast(2 + i)), .address = testPeer6(200 + i) }, now);
+        }
+        for (0..most) |i| {
+            const peer: net.Address = if (i < v4_count) .initIp4(.{ 10, 0, 0, @intCast(i) }, 6881) else testPeer6(i);
+            try engine.peer_store.announce(allocator, hash, peer, now);
+        }
+
+        var query: [200]u8 = undefined;
+        const len = try krpc.encodeGetPeersQuery(&query, 0x1234, @splat(9), hash);
+        engine.handleIncoming(query[0..len], .initIp4(.{ 10, 0, 0, 1 }, 6881));
+        try std.testing.expectEqual(1, engine.send_queue.items.len);
+        const packet = &engine.send_queue.items[0];
+        // The next peer would have been too much for one packet over IPv6.
+        try std.testing.expect(packet.len <= 1452);
+        const response = (try krpc.parse(packet.data[0..packet.len])).response;
+        try std.testing.expect(response.token != null);
+        try std.testing.expect(response.nodes6 != null);
+        const v4 = if (response.values_raw) |raw| std.mem.count(u8, raw, "6:\x0a\x00\x00") else 0;
+        const v6 = if (response.values6_raw) |raw| std.mem.count(u8, raw, "18:\x20\x01\x0d\xb8") else 0;
+        try std.testing.expectEqual(v4_count, v4);
+        try std.testing.expect(v6 > 0);
+        if (v6 < most - v4_count) try std.testing.expect(packet.len + 21 > 1452);
+    }
+}
+
+fn testPeer6(network: usize) net.Address {
+    var ip: [16]u8 = @splat(0);
+    ip[0..4].* = .{ 0x20, 0x01, 0x0d, 0xb8 };
+    ip[7] = @intCast(network);
+    ip[15] = 1;
+    return .initIp6(ip, 6881, 0, 0);
 }

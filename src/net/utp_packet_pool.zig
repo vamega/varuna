@@ -23,7 +23,7 @@ pub const PoolStats = struct {
 pub const UtpPacketHandle = struct {
     slot_index: usize,
     /// Of the slot. A handle that was freed does not fit it any more.
-    gen: u32,
+    gen: u64,
     capacity: usize,
     len: usize,
     buf: []u8,
@@ -57,7 +57,7 @@ pub const UtpPacketPool = struct {
         next_free: usize,
         class: u8,
         refs: u8 = 0,
-        gen: u32 = 0,
+        gen: u64 = 0,
     };
 
     pub fn init(allocator: std.mem.Allocator, config: PoolConfig) !UtpPacketPool {
@@ -104,7 +104,6 @@ pub const UtpPacketPool = struct {
         self.free_heads[class] = if (slot.next_free == none) null else slot.next_free;
         const capacity = self.classCapacity(class);
         slot.refs = 1;
-        slot.gen +%= 1;
         self.used_bytes += capacity;
         if (class == mtu_class) self.mtu_used += capacity;
         return .{
@@ -144,6 +143,7 @@ pub const UtpPacketPool = struct {
         const slot = &self.slots.items[handle.slot_index];
         std.debug.assert(slot.gen == handle.gen);
         std.debug.assert(slot.refs > 0);
+        std.debug.assert(handle.buf.ptr == slot.ptr);
         return slot;
     }
 

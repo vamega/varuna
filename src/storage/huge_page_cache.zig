@@ -72,6 +72,7 @@ pub const HugePageCache = struct {
 
     pub fn deinit(self: *HugePageCache) void {
         std.debug.assert(self.outstanding == 0);
+        std.debug.assert(self.in_use == 0);
         self.free_ranges.deinit(self.allocator);
         if (self.buffer.len > 0) {
             posix.munmap(self.buffer);
@@ -159,6 +160,7 @@ pub const HugePageCache = struct {
     /// Every slice must be back.
     pub fn reset(self: *HugePageCache) void {
         std.debug.assert(self.outstanding == 0);
+        std.debug.assert(self.in_use == 0);
         self.used = 0;
         self.free_ranges.clearRetainingCapacity();
     }

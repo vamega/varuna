@@ -166,9 +166,10 @@ const TlsStreamImpl = struct {
 
         ssl_c.SSL_set_connect_state(ssl);
 
-        // Set SNI hostname -- BoringSSL needs a null-terminated string
+        // Set SNI hostname -- BoringSSL needs a null-terminated string without embedded NULs.
         var hostname_buf: [253:0]u8 = undefined;
-        if (hostname.len > 253) return error.TlsInitFailed;
+        if (hostname.len == 0 or hostname.len > 253 or std.mem.indexOfScalar(u8, hostname, 0) != null)
+            return error.TlsInitFailed;
         @memcpy(hostname_buf[0..hostname.len], hostname);
         hostname_buf[hostname.len] = 0;
 
@@ -530,6 +531,16 @@ test "a server must have a certificate for the name or address in the URL" {
     for ([_][]const u8{ "b.test", "sub.a.test", "unused.test", "127.0.0.2", "::2" }) |name| {
         errdefer printReport("accepted: {s}\n", .{name});
         try std.testing.expectError(error.TlsCertVerifyFailed, server.handshake(name));
+    }
+}
+
+test "a name that BoringSSL would read as another one is refused" {
+    if (build_options.tls_backend == .none) return error.SkipZigTest;
+    const server = try TestServer.init();
+    defer server.deinit();
+    for ([_][]const u8{ "", "\x00", "a.test\x00", "a.test\x00.b.test", "127.0.0.1\x00.b.test" }) |name| {
+        errdefer printReport("not refused: '{s}'\n", .{name});
+        try std.testing.expectError(error.TlsInitFailed, server.handshake(name));
     }
 }
 
