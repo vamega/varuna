@@ -113,14 +113,14 @@ pub fn processMessage(self: anytype, slot: u16) void {
             const sess_bf = tc_bf.session orelse return;
             const piece_count = sess_bf.pieceCount();
             // BEP 3: bitfield length must be ceil(piece_count / 8)
-            const expected_len = (piece_count + 7) / 8;
+            const expected_len = Bitfield.byteCount(piece_count);
             if (payload.len != expected_len) {
                 self.removePeer(slot);
                 return;
             }
             // BEP 3: spare bits in the last byte must be zero
-            const spare: u32 = expected_len * 8 - piece_count;
-            if (spare > 0 and spare < 8) {
+            const spare: u32 = (8 - (piece_count % 8)) % 8;
+            if (spare > 0) {
                 const mask = @as(u8, 0xFF) >> @as(u3, @intCast(8 - spare));
                 if (payload[payload.len - 1] & mask != 0) {
                     self.removePeer(slot);
@@ -183,17 +183,23 @@ pub fn processMessage(self: anytype, slot: u16) void {
                     policy.prefetchDownloadingPiece(peer, i)
                 else
                     null;
-                // For a `DownloadingPiece`, `settleRequests` does this.
+                // For a `DownloadingPiece`, `settleRequests` updates the peer's
+                // in-flight count and request timeout only when this peer owed
+                // us the accepted block. Legacy paths decrement `inflight_requests`
+                // here, and refresh `request_started_at` only after accepting a
+                // valid whole block.
                 const asked = if (piece_dp) |dp| dp.askedPeers(block_index) else .{ null, null };
-                if (piece_dp == null and peer.downloading_piece == null) peer.inflight_requests -|= 1;
-                peer.last_piece_received_at = self.clock.now();
-                self.peer_times[slot].request_started_at = if (peer.inflight_requests > 0) peer.last_piece_received_at else 0;
+                if (piece_dp == null and peer.downloading_piece == null) {
+                    peer.inflight_requests -|= 1;
+                    if (peer.inflight_requests == 0) self.peer_times[slot].request_started_at = 0;
+                }
 
                 if (peer.current_piece != null and peer.current_piece.? == piece_index) {
                     if (peer.downloading_piece) |dp| {
                         // Multi-source path: write through DownloadingPiece
                         const delivered_now = dp.markBlockReceived(block_index, slot, peer.address, block_offset, block_data);
                         if (delivered_now) {
+                            peer.last_piece_received_at = self.clock.now();
                             policy.settleRequests(self, dp, asked, block_index, slot);
                             peer.blocks_received += 1;
                             peer.bytes_downloaded_from += block_data.len;
@@ -225,6 +231,8 @@ pub fn processMessage(self: anytype, slot: u16) void {
                     } else if (peer.piece_buf) |pbuf| {
                         // Legacy path (no DownloadingPiece)
                         if (isWholeBlock(pbuf.len, block_offset, block_data.len)) {
+                            peer.last_piece_received_at = self.clock.now();
+                            self.peer_times[slot].request_started_at = if (peer.inflight_requests > 0) peer.last_piece_received_at else 0;
                             @memcpy(pbuf[block_offset..][0..block_data.len], block_data);
                             peer.blocks_received += 1;
                             peer.bytes_downloaded_from += block_data.len;
@@ -244,6 +252,7 @@ pub fn processMessage(self: anytype, slot: u16) void {
                     // Block arrived early for the pre-fetched next piece
                     if (policy.prefetchDownloadingPiece(peer, prefetch_idx)) |next_dp| {
                         if (next_dp.markBlockReceived(block_index, slot, peer.address, block_offset, block_data)) {
+                            peer.last_piece_received_at = self.clock.now();
                             policy.settleRequests(self, next_dp, asked, block_index, slot);
                             policy.incrementPrefetchBlocksReceived(peer, prefetch_idx);
                             peer.bytes_downloaded_from += block_data.len;
@@ -257,6 +266,8 @@ pub fn processMessage(self: anytype, slot: u16) void {
                         }
                     } else if (policy.prefetchBuffer(peer, prefetch_idx)) |nbuf| {
                         if (isWholeBlock(nbuf.len, block_offset, block_data.len)) {
+                            peer.last_piece_received_at = self.clock.now();
+                            self.peer_times[slot].request_started_at = if (peer.inflight_requests > 0) peer.last_piece_received_at else 0;
                             @memcpy(nbuf[block_offset..][0..block_data.len], block_data);
                             policy.incrementPrefetchBlocksReceived(peer, prefetch_idx);
                             peer.bytes_downloaded_from += block_data.len;
@@ -1026,6 +1037,34 @@ test "bitfield returns early without torrent context" {
     try testing.expect(!peer.availability_known);
 }
 
+test "a bitfield of the wrong length is refused for the most pieces" {
+    const allocator = testing.allocator;
+    const SimIO = @import("sim_io.zig").SimIO;
+    const Session = @import("../torrent/session.zig").Session;
+    var el = try @import("event_loop.zig").EventLoopOf(SimIO).initBareWithIO(allocator, try SimIO.init(allocator, .{}), 0);
+    defer el.deinit();
+    var session = Session{
+        .torrent_bytes = "",
+        .metainfo = undefined,
+        .layout = .{
+            .piece_length = 16384,
+            .piece_count = std.math.maxInt(u32),
+            .total_size = 0,
+            .files = &.{},
+            .piece_hashes = null,
+            .version = .v1,
+        },
+        .manifest = undefined,
+    };
+    const torrent_id = try el.addTorrentContext(.{ .session = &session, .shared_fds = &.{}, .info_hash = @splat(0), .peer_id = @splat(0) });
+    const peer = &el.peers[0];
+    peer.* = .{ .state = .active_recv_header, .mode = .outbound, .torrent_id = torrent_id };
+    var body = [_]u8{ 5, 0xff };
+    peer.body_buf = &body;
+    processMessage(&el, 0);
+    try testing.expectEqual(.free, peer.state);
+}
+
 // ── PIECE (id=7) ─────────────────────────────────────────
 
 test "piece copies block data to piece_buf at correct offset" {
@@ -1397,6 +1436,93 @@ test "piece with out-of-bounds offset is rejected" {
     try testing.expectEqual(@as(u32, 0), peer.blocks_received);
     // inflight_requests still decrements (block was received, bounds check is after)
     try testing.expectEqual(@as(u32, 0), peer.inflight_requests);
+}
+
+test "only a block that we asked for gives a peer more time for the others" {
+    const allocator = testing.allocator;
+    const SimIO = @import("sim_io.zig").SimIO;
+    const dp_mod = @import("downloading_piece.zig");
+    const block = 16 * 1024;
+    for ([_]bool{ true, false }) |is_shared| for ([_]bool{ false, true }) |is_next| {
+        var el = try @import("event_loop.zig").EventLoopOf(SimIO).initBareWithIO(allocator, try SimIO.init(allocator, .{}), 0);
+        defer el.deinit();
+        el.clock = .simAtSecs(1000);
+        const torrent_id = try el.addTorrentContext(.{ .shared_fds = &.{}, .info_hash = @splat(0), .peer_id = @splat(0) });
+        const peer = &el.peers[0];
+        peer.* = .{ .state = .active_recv_header, .mode = .outbound, .torrent_id = torrent_id };
+        el.peer_count = 1;
+        el.markActivePeer(0);
+
+        const piece: u32 = 5;
+        if (is_shared) {
+            const dp = try dp_mod.createDownloadingPiece(allocator, piece, torrent_id, 4 * block, 4);
+            try el.downloading_pieces.put(allocator, .{ .torrent_id = torrent_id, .piece_index = piece }, dp);
+            _ = dp.addPeer(peer.address);
+            // Another peer owes us the last one.
+            for (0..3) |i| try testing.expect(dp.markBlockRequested(@intCast(i), 0));
+            try testing.expect(dp.markBlockRequested(3, 1));
+            if (is_next) {
+                peer.next_downloading_piece = dp;
+                peer.next_piece_buf = dp.buf;
+            } else {
+                peer.downloading_piece = dp;
+                peer.piece_buf = dp.buf;
+            }
+            peer.inflight_requests = 3;
+        } else {
+            const buf = try allocator.alloc(u8, 4 * block);
+            if (is_next) peer.next_piece_buf = buf else peer.piece_buf = buf;
+            peer.inflight_requests = 20;
+        }
+        if (is_next) peer.next_piece = piece else peer.current_piece = piece;
+        peer.blocks_expected = 4;
+        peer.next_blocks_expected = 4;
+        el.peer_times[0] = .{ .last_activity = 1000, .request_started_at = 1000 };
+
+        const body = try allocator.alloc(u8, 9 + block + 1);
+        defer allocator.free(body);
+        @memset(body, 0xee);
+        body[0] = 7;
+        const Message = struct { piece: u32 = piece, offset: u32 = 0, len: usize = block };
+        const send = struct {
+            fn send(loop: anytype, bytes: []u8, message: Message) void {
+                std.mem.writeInt(u32, bytes[1..5], message.piece, .big);
+                std.mem.writeInt(u32, bytes[5..9], message.offset, .big);
+                loop.peers[0].body_buf = bytes[0 .. 9 + message.len];
+                loop.peer_times[0].last_activity = loop.clock.now();
+                processMessage(loop, 0);
+            }
+        }.send;
+
+        // This one counts.
+        el.clock.advance(30);
+        send(&el, body, .{});
+        try testing.expectEqual(1030, el.peer_times[0].request_started_at);
+
+        // These do not: too short, too long, not at a block, another piece, past the end.
+        const useless = [_]Message{
+            .{ .offset = block, .len = 0 },         .{ .offset = block, .len = block - 1 },
+            .{ .offset = block, .len = block + 1 }, .{ .offset = block + 1 },
+            .{ .piece = piece + 1 },                .{ .offset = 4 * block },
+        };
+        for (useless) |message| {
+            el.clock.advance(9);
+            send(&el, body, message);
+            try testing.expectEqual(1030, el.peer_times[0].request_started_at);
+        }
+        if (is_shared) {
+            // One that we have, and one that we want from another peer.
+            send(&el, body, .{});
+            send(&el, body, .{ .offset = 3 * block });
+            try testing.expectEqual(1030, el.peer_times[0].request_started_at);
+        }
+        policy.checkPeerTimeouts(&el);
+        try testing.expectEqual(.active_recv_header, peer.state);
+        el.clock.advance(7);
+        el.peer_times[0].last_activity = el.clock.now();
+        policy.checkPeerTimeouts(&el);
+        try testing.expectEqual(.free, peer.state);
+    };
 }
 
 // ── CANCEL (id=8) ────────────────────────────────────────

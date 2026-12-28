@@ -829,7 +829,11 @@ pub fn settleRequests(self: anytype, dp: *const DownloadingPiece, asked: [2]?u16
         const debtor = maybe orelse continue;
         const peer = &self.peers[debtor];
         peer.inflight_requests -|= 1;
-        if (peer.inflight_requests == 0) self.peer_times[debtor].request_started_at = 0;
+        if (peer.inflight_requests == 0) {
+            self.peer_times[debtor].request_started_at = 0;
+        } else if (debtor == slot) {
+            self.peer_times[debtor].request_started_at = self.clock.now();
+        }
         if (debtor == slot) continue;
         // Nothing else may tell it to go on.
         self.refill_needed = true;

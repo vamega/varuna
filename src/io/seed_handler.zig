@@ -522,7 +522,8 @@ pub fn cancelQueuedResponse(self: anytype, slot: u16, payload: []const u8) void 
     var i: usize = 0;
     while (i < self.queued_responses.items.len) {
         const r = self.queued_responses.items[i];
-        if (r.slot == slot and r.piece_index == request.piece_index and
+        if (r.slot == slot and r.slot_generation == self.slot_generations[slot] and
+            r.piece_index == request.piece_index and
             r.block_offset == request.block_offset and r.block_length == request.block_length)
         {
             self.releasePieceBuffer(self.queued_responses.swapRemove(i).piece_buffer);
@@ -943,4 +944,26 @@ test "one send has no more parts than the kernel takes" {
     }
     try std.testing.expectEqual(2 * 1300, parts);
     el.removePeer(0);
+}
+
+test "a cancel leaves the answers for an earlier peer of the slot alone" {
+    const seeds = try TestSeeds.create();
+    defer seeds.destroy();
+    const el = &seeds.el;
+    el.clock = .simAtSecs(1000);
+    try seeds.read(0);
+    try std.testing.expectEqual(1, el.queued_responses.items.len);
+
+    // The next peer is of another torrent, with a limit.
+    el.slot_generations[0] +%= 1;
+    el.peers[0].torrent_id = seeds.ids[1];
+    el.setTorrentUlLimit(seeds.ids[1], 100_000);
+    el.spend(seeds.ids[1], .upload, 50_000);
+    var cancel: [12]u8 = @splat(0);
+    std.mem.writeInt(u32, cancel[8..12], TestSeeds.block_len, .big);
+    cancelQueuedResponse(el, 0, &cancel);
+    try std.testing.expectEqual(50_000, el.allowance(seeds.ids[1], .upload));
+    try std.testing.expectEqual(1, el.queued_responses.items.len);
+    flushQueuedResponses(el);
+    try std.testing.expectEqual(0, el.queued_responses.items.len);
 }
