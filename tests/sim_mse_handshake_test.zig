@@ -435,17 +435,15 @@ test "MSE simultaneous inbound+outbound handshake completes (single seed sanity)
     try testing.expect(result.el_inbound_completed);
 }
 
-/// The first seed whose inbound peer has a key with this first byte.
-fn seedWithKeyByte(byte: u8) u64 {
-    var seed: u64 = 1;
-    while (true) : (seed += 1) {
-        var random = Random.simRandom(seed ^ 0xbeef_0002);
-        if (mse.MseInitiatorHandshake.init(&random, @splat(0), .forced).public_key[0] == byte) return seed;
-    }
-}
-
 test "an encrypted peer is accepted when its key starts like a plaintext handshake" {
-    const seed = seedWithKeyByte(varuna.net.peer_wire.protocol_length);
+    // Pinned seed whose inbound peer's DH public key starts with the
+    // plaintext protocol length byte (19). Asserted below so a change in key
+    // generation or the RNG cannot silently make this test stop covering the
+    // plaintext-lookalike prefix.
+    const seed: u64 = 97;
+    var random = Random.simRandom(seed ^ 0xbeef_0002);
+    const public_key = mse.MseInitiatorHandshake.init(&random, @splat(0), .forced).public_key;
+    try testing.expectEqual(varuna.net.peer_wire.protocol_length, public_key[0]);
     for ([_]mse.EncryptionMode{ .forced, .preferred, .enabled }) |mode| {
         const result = try runSimultaneousFaults(seed, .{ .encryption_mode = mode });
         try testing.expectEqual(.complete, result.in_outcome);
