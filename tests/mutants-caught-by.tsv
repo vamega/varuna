@@ -171,6 +171,7 @@ dht-new-node-id-stops-search	src.root	dht.dht.test.a search ends when a node ans
 dht-new-torrents-always-first	tests.all	dht_many_torrents_test.test.new torrents do not keep the others from their turn
 dht-no-packets-accepted	src.root	config.test.senseless DHT speeds are refused
 dht-packets-in-one-burst	tests.all	dht_many_torrents_test.test.the speed follows the number of torrents
+dht-peer-store-backward-clock-uses-min-expiry	src.root	dht.peer_store.test.a newer peer is clamped on backward clock jump even when an older peer is within ttl
 dht-peerless-torrents-always-first	tests.all	dht_many_torrents_test.test.many downloads without peers do not keep the others from their turn
 dht-peerless-torrents-wait-as-long	tests.all	dht_many_torrents_test.test.more torrents than fit in one round take turns, and send no more packets
 dht-peers-wait-for-old-clock	src.root	dht.peer_store.test.peers expire after a clock that is set back
@@ -355,6 +356,7 @@ last-recheck-overtakes	tests.all	recheck_test.test.the rechecks of many torrents
 last-sync-ignores-earlier-error	tests.all	torrent_sync_test.test.the last sync of a removed torrent reports its pieces only if no sync failed
 late-mapping-installed	tests.all	io_backend_parity_test.test.closeSocket ends a read whose mapping is not installed yet
 late-socket-connects-during-shutdown	src.root	io.event_loop.test.a socket that opens during shutdown does not connect
+layout-compute-piece-count-wraps-u64	src.root	torrent.layout.test.computePieceCount rejects maxInt(u64) without wrapping
 layout-piece-offset-0	tests.properties.all	torrents.test.every byte of every file is in one piece, at one place
 ledbat-gain-overflows-i64	src.root	net.ledbat.test.ledbat congestion avoidance handles small target delay and extreme acks without overflow
 ledbat-zero-delay	src.root	net.ledbat.test.ledbat takes no base delay from a peer that has not measured one
