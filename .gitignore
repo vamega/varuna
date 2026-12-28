@@ -15,3 +15,4 @@
 .claude/*.lock
 .codex/worktrees/
 /formal/lean/.lake/
+/formal/lean/lake-manifest.json
