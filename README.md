@@ -52,6 +52,7 @@ Core downloading, seeding, private-tracker handling, persistence, and WebAPI com
   ```
 - **SQLite development files** (`libsqlite3-dev` on Debian/Ubuntu), or pass `-Dsqlite=amalgamation` to let Zig fetch and compile the pinned SQLite amalgamation.
 - Alternatively, on Linux with Nix, `nix develop` provides Zig 0.17.1, SQLite, c-ares, BoringSSL, liburing, and the test dependencies in one shell.
+- Native macOS toolchain setup and the tested kqueue workflows are in [docs/macos-development.md](docs/macos-development.md).
 
 ### Building Locally
 

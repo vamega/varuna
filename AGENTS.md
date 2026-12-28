@@ -27,6 +27,7 @@ Read these first when orienting:
 - [STATUS.md](STATUS.md) - current implementation state, completed work, known issues, next work
 - [progress-reports/2026-04-06-codebase-review.md](progress-reports/2026-04-06-codebase-review.md) - subsystem inventory and review notes
 - [docs/api-compatibility.md](docs/api-compatibility.md) - qBittorrent WebAPI compatibility status
+- [docs/macos-development.md](docs/macos-development.md) - native macOS toolchain, worktree setup, and kqueue integration checks
 - [docs/native-api.md](docs/native-api.md) - transport-neutral use cases, file safety and resource diagnostics for future clients
 - [docs/dht-bep52-plan.md](docs/dht-bep52-plan.md) - remaining BEP 52 creation work and longer-range DHT follow-up
 - [Collection import Phase 1](progress-reports/2026-12-28-collection-importer-phase1.md) - `varuna-tools import` offline dry-run inspector for qBittorrent and rTorrent
@@ -256,6 +257,7 @@ See [docs/io_uring_static_violation_analysis.md](docs/io_uring_static_violation_
 - [Tracker shutdown](progress-reports/2026-12-25-tracker-shutdown.md) - pending HTTP and UDP operations after DNS completes
 - [First cleanup and library checks](progress-reports/2026-12-25-first-cleanup.md) - shared tests, peer properties, SHA-1, c-ares and HTTP parsers
 - [HTTP parsing with llhttp](progress-reports/2026-12-25-llhttp.md) - strict request and response framing, limits and tests
+- [progress-reports/2026-12-28-macos-native-onboarding.md](progress-reports/2026-12-28-macos-native-onboarding.md) - native Mac setup and integration coverage
 - [docs/io-uring-syscalls.md](docs/io-uring-syscalls.md) - syscall reference and current io_uring coverage
 - [docs/future-features.md](docs/future-features.md) - deferred and follow-up work only, not a missing-feature inventory
 - [docs/utp-packet-pool-plan.md](docs/utp-packet-pool-plan.md) - uTP packet-pool, resend-limit, and high-speed transfer memory plan
