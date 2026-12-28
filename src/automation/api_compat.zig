@@ -150,6 +150,11 @@ const accepted = [_]Accepted{
 
 const username = "admin";
 const password = "adminadmin";
+/// Precomputed PBKDF2-HMAC-SHA512 (100,000 rounds) of `password` with salt
+/// `"a fixed test salt"[0..16]`, formatted as qBittorrent stores it:
+/// base64 salt, `:`, base64 key. Avoids ~1.6 s of debug-mode hashing per run
+/// while still exercising real login authentication.
+const password_hash = "YSBmaXhlZCB0ZXN0IHNhbA==:zp2SJelHN56ZYMI5DhCDV4pZTRCr+LuP8UzZhsxF5a2IKmc0IVsn5TcxQS09cGPpSBlzVlSJO/SPzYW+j5ZkOA==";
 
 pub const Server = struct {
     name: []const u8,
@@ -284,20 +289,11 @@ pub fn startQbittorrent(shell: *Shell, work_dir: []const u8, more: []const u8) !
         \\WebUI\Username={s}
         \\WebUI\Password_PBKDF2="@ByteArray({s})"
         \\
-    , .{ more, peer_port, dir, api_port, username, try passwordHash(shell.arena.allocator()) }));
+    , .{ more, peer_port, dir, api_port, username, password_hash }));
     return startServer(shell, "qbittorrent", dir, api_port, &.{
         "qbittorrent-nox",
         try shell.fmt("--profile={s}", .{dir}),
     });
-}
-
-/// Hashes the password as qBittorrent stores it: base64 salt, `:`, base64 key.
-fn passwordHash(arena: std.mem.Allocator) ![]const u8 {
-    const salt = "a fixed test salt"[0..16];
-    var key: [64]u8 = undefined;
-    const HmacSha512 = std.crypto.auth.hmac.sha2.HmacSha512;
-    try std.crypto.pwhash.pbkdf2(&key, password, salt, 100_000, HmacSha512);
-    return std.fmt.allocPrint(arena, "{b64}:{b64}", .{ salt, &key });
 }
 
 fn startServer(

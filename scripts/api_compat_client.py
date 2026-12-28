@@ -9,6 +9,7 @@ usage: api_compat_client.py <server url> <data directory> <output file>
 It hosts the only tracker the torrents name, on a loopback port.
 """
 
+import collections
 import collections.abc
 import hashlib
 import http.server
@@ -18,6 +19,7 @@ import shutil
 import sys
 import threading
 import time
+import urllib.parse
 
 import qbittorrentapi
 import requests
@@ -42,13 +44,31 @@ def bencode(value):
 class Tracker(http.server.BaseHTTPRequestHandler):
     """Answers announces with no peers, and serves one torrent file."""
 
+    lock = threading.Lock()
     announces = []
+    announces_by_hash = collections.Counter()
+
+    @classmethod
+    def announce_count(cls, info_hash=None):
+        with cls.lock:
+            if info_hash is None:
+                return len(cls.announces)
+            return cls.announces_by_hash[info_hash.lower()]
 
     def do_GET(self):
         if self.path == "/by-url.torrent":
             body = BY_URL.data
         else:
-            Tracker.announces.append(self.path)
+            query = urllib.parse.urlsplit(self.path).query
+            info_hash = None
+            for part in query.split("&"):
+                if part.startswith("info_hash="):
+                    info_hash = urllib.parse.unquote_to_bytes(part[len("info_hash=") :]).hex().lower()
+                    break
+            with Tracker.lock:
+                Tracker.announces.append(self.path)
+                if info_hash is not None:
+                    Tracker.announces_by_hash[info_hash] += 1
             # qBittorrent delays a reannounce until the minimum has passed.
             body = bencode({"interval": 1800, "min interval": 1, "peers": b""})
         self.send_response(200)
@@ -114,6 +134,8 @@ client = qbittorrentapi.Client(
     REQUESTS_ARGS={"timeout": 10},
 )
 record = {}
+step_timings = []
+script_start = time.monotonic()
 
 
 def scrub(value):
@@ -130,14 +152,25 @@ def scrub(value):
     return value
 
 
+class HarnessTimeout(Exception):
+    """Raised when a harness wait predicate times out instead of returning an API result."""
+
+
 def step(name, function):
     assert name not in record, name
+    t0 = time.monotonic()
     try:
         record[name] = {"result": scrub(function())}
+    except HarnessTimeout:
+        raise
     except qbittorrentapi.exceptions.HTTPError as error:
         record[name] = {"http_status": error.http_status_code}
     except Exception as error:  # A client that fails to parse a reply is a finding.
         record[name] = {"exception": f"{type(error).__name__}: {error}"[:200]}
+    finally:
+        elapsed = time.monotonic() - t0
+        step_timings.append((elapsed, name))
+        print(f"step {elapsed:6.3f}s  {name}", file=sys.stderr)
 
 
 session = requests.Session()
@@ -165,26 +198,72 @@ def fields(torrent_hash, *names):
     return {name: values.get(name) for name in names}
 
 
-def wait_for(check, seconds=20):
-    """Polls until `check` returns true. Returns its last value."""
+def wait_for(check, seconds=20, description=None):
+    """Polls until `check` returns true, or aborts with HarnessTimeout."""
     deadline = time.monotonic() + seconds
-    while not (value := check()) and time.monotonic() < deadline:
-        time.sleep(0.2)
-    return value
+    while True:
+        value = check()
+        if value:
+            return value
+        if time.monotonic() >= deadline:
+            what = description or "condition"
+            raise HarnessTimeout(f"timed out after {seconds}s waiting for {what}")
+        time.sleep(0.03)
+
+
+def wait_state(torrent_hash, target_state, *names, extra=None):
+    """Polls until the torrent is listed in `target_state` (and `extra` holds)."""
+    def ready():
+        rows = client.torrents_info(torrent_hashes=torrent_hash)
+        if not rows:
+            return None
+        values = dict(rows[0])
+        if values.get("state") != target_state:
+            return None
+        if extra is not None and not extra(values):
+            return None
+        return {name: values.get(name) for name in ("state", *names)}
+
+    return wait_for(ready, description=f"{torrent_hash[:8]} state=={target_state}")
 
 
 def settled(torrent_hash, *names):
     """Waits until the state stops changing, then returns the fields."""
     # qBittorrent answers a request to add a torrent before it lists it.
-    wait_for(lambda: client.torrents_info(torrent_hashes=torrent_hash))
+    wait_for(
+        lambda: client.torrents_info(torrent_hashes=torrent_hash),
+        description=f"{torrent_hash[:8]} listed",
+    )
     previous, since = None, time.monotonic()
     deadline = since + 20
-    while time.monotonic() < deadline and time.monotonic() - since < 1.5:
+    while True:
+        now = time.monotonic()
         state = info(torrent_hash)["state"]
         if state != previous:
-            previous, since = state, time.monotonic()
-        time.sleep(0.2)
-    return fields(torrent_hash, "state", *names)
+            previous, since = state, now
+        if now - since >= 1.5:
+            return fields(torrent_hash, "state", *names)
+        if now >= deadline:
+            raise HarnessTimeout(f"timed out waiting for {torrent_hash[:8]} to settle (last={previous!r})")
+        time.sleep(0.03)
+
+
+def settled_many(torrent_hashes):
+    """Waits until all given torrents stop changing state, then returns their states."""
+    for h in torrent_hashes:
+        wait_for(lambda h=h: client.torrents_info(torrent_hashes=h), description=f"{h[:8]} listed")
+    previous, since = None, time.monotonic()
+    deadline = since + 20
+    while True:
+        now = time.monotonic()
+        states = tuple(info(h)["state"] for h in torrent_hashes)
+        if states != previous:
+            previous, since = states, now
+        if now - since >= 1.5:
+            return [{"state": s} for s in states]
+        if now >= deadline:
+            raise HarnessTimeout(f"timed out waiting for {len(torrent_hashes)} torrents to settle (last={previous!r})")
+        time.sleep(0.03)
 
 
 def names(**filters):
@@ -266,7 +345,7 @@ step(
 step("info when added stopped", lambda: settled(SEED.hash) and info(SEED.hash))
 step("properties when added stopped", lambda: dict(client.torrents_properties(torrent_hash=SEED.hash)))
 step("files when added stopped", lambda: client.torrents_files(torrent_hash=SEED.hash)[0])
-step("a stopped torrent does not announce", lambda: len(Tracker.announces))
+step("a stopped torrent does not announce", lambda: Tracker.announce_count())
 step(
     "add two files with the older names",
     lambda: raw(
@@ -279,13 +358,21 @@ step(
         ],
     )["status"],
 )
-step("both files are added", lambda: wait_for(lambda: len(names()) == 3) and sorted(names()))
-step("old name for stopped", lambda: [settled(MULTI.hash), settled(SMALL.hash)])
+step("both files are added", lambda: wait_for(lambda: len(names()) == 3, description="3 torrents") and sorted(names()))
+step("old name for stopped", lambda: settled_many([MULTI.hash, SMALL.hash]))
 step("add a file that contains form text", lambda: added(client.torrents_add(torrent_files={"torrents": FORM_TEXT.data}, is_stopped=True)))
-step("form text in a file does nothing", lambda: wait_for(lambda: len(names()) == 4) and settled(FORM_TEXT.hash, "save_path"))
+step(
+    "form text in a file does nothing",
+    lambda: wait_for(lambda: len(names()) == 4, description="4 torrents")
+    and wait_state(FORM_TEXT.hash, "stoppedDL", "save_path"),
+)
 step("delete the file that contains form text", lambda: client.torrents_delete(torrent_hashes=FORM_TEXT.hash))
 step("add a folder with one file", lambda: added(client.torrents_add(torrent_files={"torrents": LONE.data}, save_path=ROOT + "/data", is_stopped=True)))
-step("a folder with one file", lambda: wait_for(lambda: len(names()) == 4) and settled(LONE.hash, "content_path", "root_path"))
+step(
+    "a folder with one file",
+    lambda: wait_for(lambda: len(names()) == 4, description="4 torrents")
+    and wait_state(LONE.hash, "stoppedDL", "content_path", "root_path"),
+)
 step("files of a folder with one file", lambda: [f.name for f in client.torrents_files(torrent_hash=LONE.hash)])
 step("find the file in its folder", lambda: client.torrents_recheck(torrent_hashes=LONE.hash))
 step("found the file in its folder", lambda: wait_for(lambda: info(LONE.hash)["progress"] == 1) and settled(LONE.hash, "progress", "amount_left"))
@@ -296,7 +383,7 @@ step("duplicate add raw status", lambda: raw("POST", "torrents/add", files={"tor
 step("add garbage", lambda: client.torrents_add(torrent_files={"torrents": b"nonsense"}))
 step("add nothing", lambda: status("POST", "torrents/add", data={"savepath": ROOT + "/data"}))
 step("add by URL", lambda: added(client.torrents_add(urls=TRACKER + "/by-url.torrent", is_stopped=True, rename="given name", category="url")) or True)
-step("added by URL", lambda: wait_for(lambda: BY_URL.hash in [t.hash for t in client.torrents_info()]) and settled(BY_URL.hash, "name", "category"))
+step("added by URL", lambda: wait_state(BY_URL.hash, "stoppedDL", "name", "category"))
 step("add a magnet link", lambda: added(client.torrents_add(urls=MAGNET, is_stopped=True)))
 step("info of a magnet link", lambda: settled(MAGNET_HASH) and info(MAGNET_HASH))
 step("properties of a magnet link", lambda: dict(client.torrents_properties(torrent_hash=MAGNET_HASH)))
@@ -310,7 +397,7 @@ step("recheck a stopped torrent", lambda: client.torrents_recheck(torrent_hashes
 step("rechecked", lambda: wait_for(lambda: info(SEED.hash)["progress"] == 1) and settled(SEED.hash, "progress", "amount_left", "completed"))
 step("start", lambda: client.torrents_start(torrent_hashes=SEED.hash))
 step("idle seed", lambda: wait_for(lambda: info(SEED.hash)["state"] == "stalledUP") and info(SEED.hash))
-step("a started torrent announces", lambda: wait_for(lambda: len(Tracker.announces) > 0))
+step("a started torrent announces", lambda: wait_for(lambda: Tracker.announce_count(SEED.hash) > 0, description="seed announce"))
 step("properties of a seed", lambda: dict(client.torrents_properties(torrent_hash=SEED.hash)))
 step("trackers of a seed", lambda: wait_for(lambda: client.torrents_trackers(torrent_hash=SEED.hash)[-1].status == 2) and client.torrents_trackers(torrent_hash=SEED.hash))
 step("start an idle download", lambda: client.torrents_start(torrent_hashes=[MULTI.hash, SMALL.hash]))
@@ -322,9 +409,9 @@ step("start with the older name", lambda: status("POST", "torrents/resume", data
 step("started with the older name", lambda: settled(SMALL.hash))
 step("stop unknown and known", lambda: client.torrents_stop(torrent_hashes=[UNKNOWN, SMALL.hash]))
 step("stopped", lambda: settled(SMALL.hash))
-announces = len(Tracker.announces)
+seed_announces = Tracker.announce_count(SEED.hash)
 step("reannounce", lambda: client.torrents_reannounce(torrent_hashes=SEED.hash))
-step("reannounced", lambda: wait_for(lambda: len(Tracker.announces) > announces))
+step("reannounced", lambda: wait_for(lambda: Tracker.announce_count(SEED.hash) > seed_announces, description="seed reannounce"))
 
 # ── Listing ──────────────────────────────────────────────
 # Now: one seed, one idle download, and stopped: one file, one URL, one magnet.
@@ -367,9 +454,9 @@ step("priority is 1", lambda: wait_for(lambda: info(MULTI.hash)["priority"] == 1
 step("decrease priority", lambda: client.torrents_decrease_priority(torrent_hashes=MULTI.hash))
 step("disable queueing", lambda: client.app_set_preferences({"queueing_enabled": False}))
 step("force start", lambda: client.torrents_set_force_start(enable=True, torrent_hashes=SEED.hash))
-step("forced", lambda: wait_for(lambda: info(SEED.hash)["force_start"]) and settled(SEED.hash, "force_start"))
+step("forced", lambda: wait_state(SEED.hash, "forcedUP", "force_start", extra=lambda v: bool(v.get("force_start"))))
 step("stop forcing", lambda: client.torrents_set_force_start(enable=False, torrent_hashes=SEED.hash))
-step("not forced", lambda: wait_for(lambda: not info(SEED.hash)["force_start"]) and settled(SEED.hash, "force_start"))
+step("not forced", lambda: wait_state(SEED.hash, "stalledUP", "force_start", extra=lambda v: not v.get("force_start")))
 step("turn auto management off", lambda: client.torrents_set_auto_management(enable=False, torrent_hashes=SEED.hash))
 step("toggle sequential", lambda: client.torrents_toggle_sequential_download(torrent_hashes=SEED.hash))
 step("toggle first and last piece", lambda: client.torrents_toggle_first_last_piece_priority(torrent_hashes=SEED.hash))
@@ -434,7 +521,14 @@ step("moved", lambda: wait_for(lambda: info(SEED.hash)["save_path"].rstrip("/") 
 step("after the move", lambda: wait_for(lambda: info(SEED.hash)["state"] == "stalledUP") and fields(SEED.hash, "state", "progress", "save_path", "content_path"))
 step("old file is gone", lambda: not os.path.exists(f"{ROOT}/data/{SEED_NAME}"))
 step("move a stopped torrent", lambda: client.torrents_set_location(location=ROOT + "/moved", torrent_hashes=SMALL.hash))
-step("moved while stopped", lambda: wait_for(lambda: info(SMALL.hash)["save_path"].rstrip("/") == ROOT + "/moved") and settled(SMALL.hash))
+step(
+    "moved while stopped",
+    lambda: wait_state(
+        SMALL.hash,
+        "stoppedDL",
+        extra=lambda v: v.get("save_path", "").rstrip("/") == ROOT + "/moved",
+    ),
+)
 step("move to nowhere", lambda: client.torrents_set_location(location="", torrent_hashes=SEED.hash))
 step("move to a bad place", lambda: client.torrents_set_location(location="/proc/varuna", torrent_hashes=SEED.hash))
 step("after a move to a bad place", lambda: settled(SEED.hash, "save_path"))
@@ -499,21 +593,40 @@ step("sync is partial later", lambda: bool(sync.update().get("full_update")))
 step("sync with an unknown rid", lambda: client.sync_maindata(rid=12345).get("full_update"))
 
 
-def synced(name, change, *read):
-    """Makes a change, then checks that a delta carries it."""
+def synced(name, change, torrent_hash, expected):
+    """Makes a change, then checks that a delta carries the expected fields."""
     step(name, change)
-    step(name + ", in sync", lambda: wait_for(lambda: sync.torrent(*read) != before[read]) and sync.torrent(*read))
+    keys = tuple(expected.keys())
+
+    def check():
+        got = sync.torrent(torrent_hash, *keys)
+        return got if got == expected else None
+
+    step(name + ", in sync", lambda: wait_for(check, description=f"sync {name}"))
 
 
-before = {}
-for keys in ((SEED.hash, "name"), (SEED.hash, "ratio_limit"), (SEED.hash, "share_limit_action"), (SEED.hash, "tags"), (MULTI.hash, "state"), (SEED.hash, "seq_dl"), (SEED.hash, "dl_limit")):
-    before[keys] = {k: sync.state.get("torrents", {}).get(keys[0], {}).get(k) for k in keys[1:]}
-synced("rename again", lambda: client.torrents_rename(torrent_hash=SEED.hash, new_torrent_name="second"), SEED.hash, "name")
-synced("change ratio", lambda: status("POST", "torrents/setShareLimits", data={"hashes": SEED.hash, "ratioLimit": 4, "seedingTimeLimit": -2, "inactiveSeedingTimeLimit": -2, "shareLimitAction": "RemoveWithContent", "shareLimitsMode": "Default"}), SEED.hash, "ratio_limit", "share_limit_action")
-synced("change limit", lambda: client.torrents_set_download_limit(limit=5000, torrent_hashes=SEED.hash), SEED.hash, "dl_limit")
-synced("toggle order", lambda: client.torrents_toggle_sequential_download(torrent_hashes=SEED.hash), SEED.hash, "seq_dl")
-synced("stop all", lambda: client.torrents_stop(torrent_hashes="all"), MULTI.hash, "state")
-synced("delete a tag", lambda: client.torrents_delete_tags(tags="z"), SEED.hash, "tags")
+synced("rename again", lambda: client.torrents_rename(torrent_hash=SEED.hash, new_torrent_name="second"), SEED.hash, {"name": "second"})
+synced(
+    "change ratio",
+    lambda: status(
+        "POST",
+        "torrents/setShareLimits",
+        data={
+            "hashes": SEED.hash,
+            "ratioLimit": 4,
+            "seedingTimeLimit": -2,
+            "inactiveSeedingTimeLimit": -2,
+            "shareLimitAction": "RemoveWithContent",
+            "shareLimitsMode": "Default",
+        },
+    ),
+    SEED.hash,
+    {"ratio_limit": 4, "share_limit_action": "RemoveWithContent"},
+)
+synced("change limit", lambda: client.torrents_set_download_limit(limit=5000, torrent_hashes=SEED.hash), SEED.hash, {"dl_limit": 5000})
+synced("toggle order", lambda: client.torrents_toggle_sequential_download(torrent_hashes=SEED.hash), SEED.hash, {"seq_dl": True})
+synced("stop all", lambda: client.torrents_stop(torrent_hashes="all"), MULTI.hash, {"state": "stoppedDL"})
+synced("delete a tag", lambda: client.torrents_delete_tags(tags="z"), SEED.hash, {"tags": 'a, t "q"'})
 step("tags after the delete, in sync", lambda: sorted(sync.state["tags"]))
 step("remove categories", lambda: client.torrents_remove_categories(categories=[NAME, "tv"]))
 step("categories after the removal, in sync", lambda: sync.update() and sorted(sync.state["categories"]))
@@ -530,3 +643,9 @@ step("no access after logout", lambda: status("GET", "torrents/info"))
 
 with open(OUT, "w") as file:
     json.dump(record, file, indent=1, sort_keys=True)
+
+total_elapsed = time.monotonic() - script_start
+print(f"total {total_elapsed:6.3f}s ({len(step_timings)} steps)", file=sys.stderr)
+print("top 10 slowest steps:", file=sys.stderr)
+for elapsed, name in sorted(step_timings, reverse=True)[:10]:
+    print(f"  {elapsed:6.3f}s  {name}", file=sys.stderr)
