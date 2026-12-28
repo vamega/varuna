@@ -452,7 +452,10 @@ its state space.
 
 Canonical example: the trust-point tests in `src/io/peer_policy.zig`. Locks in the *what*:
 trust goes 0 → -2 → -4 → -6 → -8 across four hash failures; banning fires at `<= -7`.
-Test the production function, never a copy of it: a copy cannot fail when production breaks.
+In executable tests, call the production function directly rather than re-implementing it in
+the test: a test that only exercises a local copy cannot fail when production breaks. (A
+property test may still keep a simple reference model, provided it checks the production
+function against that model.)
 
 When a plain model of the data structure exists, prefer a property test. `tests/property.zig`
 runs random commands, shrinks a failure and prints the seed; see
@@ -492,6 +495,32 @@ that as a failure. Asserting liveness under randomized faults requires either (a
 deterministic fault profiles per seed (defeats BUGGIFY's purpose), (b) a fault-aware
 liveness window per seed (test fragility), or (c) running until convergence under
 adversarial fault timing (test flakiness). None are good. Pin to safety.
+
+### Formal models — abstract design and invariant proofs
+
+Formal verification under `formal/` (TLA+, Z3, Lean) is an explicit exception to the rule
+against testing a separate model. Here the goal is not to avoid calling production code, but
+to extract an abstract model of a state machine, kernel contract, allocator, or protocol
+algorithm and prove properties that finite tests cannot establish — such as exhaustive
+interleaving safety, liveness under fairness, full-domain bitvector bounds, or unbounded
+inductive invariants.
+
+Extracting our best understanding of a subsystem (for example, `io_uring` operation and
+buffer-loan lifetimes) and proving properties about that model is valuable even without a
+mechanical compiler link to Zig: it surfaces design flaws, clarifies hidden preconditions,
+and highlights where the implementation and our mental model disagree.
+
+To keep formal models useful as the codebase moves:
+
+- **Record provenance.** Note the source files, key symbols, and base commit the model was
+  extracted from so contributors know when an implementation change may have outpaced the
+  model and when to re-audit it.
+- **Prove non-vacuity.** Pair positive proofs with negative checks — historical bug configs
+  or failing witness theorems — that confirm the invariants actually break when a required
+  guard is removed.
+- **Complement, never replace, production tests.** A passing proof verifies the abstract
+  model, not the compiled Zig binary. Production regressions still need executable tests
+  (and mutants in `tests/mutants.zon`) covering the real code path.
 
 ### When to write which
 
@@ -630,9 +659,11 @@ build` step. One-off shell scripts that duplicate build logic are not permitted.
 
 `zig fmt` is not optional. The diff is not a style debate.
 
-Zig is the only language in the repository for new code. If a task seems to require a shell
-script or Python helper, write a `zig build` step instead. Type safety and reproducibility
-are worth the initial investment.
+Zig is the only language in the repository for production code, tests, and build/repo
+automation. If a task seems to require a shell script or Python helper, write a `zig build`
+step instead. The sole exception is `formal/`, which uses dedicated verification languages
+and proof scripts (such as TLA+, Lean, and Z3) invoked through `zig build verify-*` steps
+inside `nix develop .#formal`.
 
 ---
 
