@@ -22,6 +22,8 @@ const Network = struct {
     random: Random,
     /// Sorted.
     nodes: [node_count]NodeId = undefined,
+    /// Immutable compact encodings of `nodes`, precomputed once.
+    compact_nodes: [node_count][26]u8 = undefined,
     is_alive: [node_count]bool = undefined,
     on_their_way: std.Deque(Message) = .empty,
     searches: std.AutoHashMapUnmanaged(NodeId, Search) = .empty,
@@ -62,6 +64,9 @@ const Network = struct {
                 return node_id.order(a, b) == .lt;
             }
         }.lessThan);
+        for (&self.compact_nodes, 0..) |*compact, node| {
+            compact.* = node_id.encodeCompactNode(.{ .id = self.nodes[node], .address = addressOf(@intCast(node)) });
+        }
         for (&self.is_alive) |*alive| alive.* = r.uintLessThan(u32, 100) < 75;
         self.engine = try DhtEngine.create(testing.allocator, r, node_id.generateRandom(r));
         self.engine.clock = .simAtSecs(start_seconds);
@@ -160,7 +165,7 @@ const Network = struct {
         var compact: [k * 26]u8 = undefined;
         const count = self.nodesKnownBy(from, message.target, &known);
         for (known[0..count], 0..) |node, i| {
-            compact[i * 26 ..][0..26].* = node_id.encodeCompactNode(.{ .id = self.nodes[node], .address = addressOf(node) });
+            compact[i * 26 ..][0..26].* = self.compact_nodes[node];
         }
         const is_popular = if (self.everyone_has_peers) |hash| std.mem.eql(u8, &hash, &message.target) else false;
         const holds_peers = is_popular or blk: {
@@ -177,14 +182,8 @@ const Network = struct {
 
     /// Those that have at least `bits` bits in common with the target.
     fn nodesNear(self: *const Network, target: NodeId, bits: u8) struct { u32, u32 } {
-        var first = target;
-        var last = target;
-        for (bits..160) |bit| {
-            const mask = @as(u8, 0x80) >> @intCast(bit % 8);
-            first[bit / 8] &= ~mask;
-            last[bit / 8] |= mask;
-        }
-        return .{ self.countBefore(first), self.countBefore(last) };
+        const bounds = prefixBounds(target, bits);
+        return .{ self.countBefore(bounds.first), self.countBefore(bounds.last) };
     }
 
     fn countBefore(self: *const Network, id: NodeId) u32 {
@@ -225,6 +224,67 @@ const Network = struct {
         return hash;
     }
 };
+
+/// The lowest and highest NodeIds that share at least `bits` leading bits with
+/// `target`.
+fn prefixBounds(target: NodeId, bits: u8) struct { first: NodeId, last: NodeId } {
+    var first = target;
+    var last = target;
+    if (bits >= 160) return .{ .first = first, .last = last };
+    const full_bytes: usize = @intCast(bits / 8);
+    const rem: u8 = bits % 8;
+    if (rem == 0) {
+        @memset(first[full_bytes..], 0);
+        @memset(last[full_bytes..], 0xff);
+    } else {
+        const keep: u8 = @as(u8, 0xff) << @intCast(8 - rem);
+        first[full_bytes] &= keep;
+        last[full_bytes] |= ~keep;
+        @memset(first[full_bytes + 1 ..], 0);
+        @memset(last[full_bytes + 1 ..], 0xff);
+    }
+    return .{ .first = first, .last = last };
+}
+
+test "byte-oriented prefix bounds match the bit-by-bit loop" {
+    var random = Random.simRandom(0x5eed);
+    const targets = [_]NodeId{
+        @splat(0),
+        @splat(0xff),
+        @splat(0x80),
+        @splat(0x7f),
+    };
+    for (0..64) |_| {
+        var target: NodeId = undefined;
+        random.bytes(&target);
+        for (0..161) |bits| {
+            var first = target;
+            var last = target;
+            for (bits..160) |bit| {
+                const mask = @as(u8, 0x80) >> @intCast(bit % 8);
+                first[bit / 8] &= ~mask;
+                last[bit / 8] |= mask;
+            }
+            const got = prefixBounds(target, @intCast(bits));
+            try testing.expectEqual(first, got.first);
+            try testing.expectEqual(last, got.last);
+        }
+    }
+    for (targets) |target| {
+        for (0..161) |bits| {
+            var first = target;
+            var last = target;
+            for (bits..160) |bit| {
+                const mask = @as(u8, 0x80) >> @intCast(bit % 8);
+                first[bit / 8] &= ~mask;
+                last[bit / 8] |= mask;
+            }
+            const got = prefixBounds(target, @intCast(bits));
+            try testing.expectEqual(first, got.first);
+            try testing.expectEqual(last, got.last);
+        }
+    }
+}
 
 /// The packets that few torrents may send per minute, with some room for the
 /// edges.
