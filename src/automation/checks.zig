@@ -6,6 +6,7 @@ const printReport = @import("logging").report;
 const builtin = @import("builtin");
 const Shell = @import("shell.zig");
 const fs = @import("fs_compat");
+const sync = @import("sync_compat");
 
 pub const Check = struct {
     name: []const u8,
@@ -14,6 +15,10 @@ pub const Check = struct {
     needed: bool = false,
     /// Runs after the others, by itself, because its result depends on timing.
     alone: bool = false,
+    /// Uses many CPU cores by itself (compiles, parallel test runners, formal provers).
+    /// Bounded separately by `Options.max_cpu_heavy` so lightweight timer-waiting checks
+    /// can fill remaining `jobs` slots without thrashing CPU or suffering HOL blocking.
+    cpu_heavy: bool = false,
     /// Programs that must be on PATH. Without them the check is not run.
     programs: []const []const u8 = &.{},
     /// Nix devShell name suggested when a required program is absent.
@@ -26,6 +31,8 @@ pub const skipped_mark = "SKIPPED";
 pub const Options = struct {
     log_dir: []const u8,
     jobs: usize,
+    /// Maximum number of `cpu_heavy` checks allowed to run concurrently (`0` = equal to `jobs`).
+    max_cpu_heavy: usize = 0,
     timeout_seconds: u32 = 600,
 };
 
@@ -88,14 +95,20 @@ pub fn run(shell: *Shell, title: []const u8, checks: []const Check, options: Opt
         outcome.* = tryOne(shell, check, log, options.timeout_seconds);
         if (outcome.status != .passed) may_go_on = false;
     }
-    var next: std.atomic.Value(usize) = .init(0);
     var threads: [64]std.Thread = undefined;
     const jobs = @min(options.jobs, checks.len, threads.len);
+    const max_cpu_heavy = if (options.max_cpu_heavy == 0)
+        @max(1, jobs)
+    else
+        @max(1, @min(options.max_cpu_heavy, @max(1, jobs)));
     if (may_go_on) {
-        for (threads[0..jobs]) |*slot| {
-            slot.* = try std.Thread.spawn(.{}, work, .{ shell, checks, logs, outcomes, &next, options.timeout_seconds });
+        if (jobs > 0) {
+            var scheduler = try Scheduler.init(shell.arena.allocator(), checks, max_cpu_heavy);
+            for (threads[0..jobs]) |*slot| {
+                slot.* = try std.Thread.spawn(.{}, work, .{ shell, checks, logs, outcomes, &scheduler, options.timeout_seconds });
+            }
+            for (threads[0..jobs]) |slot| slot.join();
         }
-        for (threads[0..jobs]) |slot| slot.join();
         for (checks, logs, outcomes) |check, log, *outcome| {
             if (check.alone) outcome.* = tryOne(shell, check, log, options.timeout_seconds);
         }
@@ -136,18 +149,74 @@ fn statusName(status: @FieldType(Outcome, "status")) []const u8 {
     };
 }
 
+/// Two-class concurrency scheduler: caps simultaneous `cpu_heavy` checks at
+/// `max_cpu_heavy` while scanning past ineligible heavy checks so lightweight
+/// checks never suffer head-of-line blocking.
+const Scheduler = struct {
+    checks: []const Check,
+    claimed: []bool,
+    max_cpu_heavy: usize,
+    active_cpu_heavy: usize = 0,
+    remaining: usize,
+    mutex: sync.Mutex = .{},
+    cond: sync.Condition = .{},
+
+    fn init(arena: std.mem.Allocator, list: []const Check, max_cpu_heavy: usize) !Scheduler {
+        const claimed = try arena.alloc(bool, list.len);
+        var remaining: usize = 0;
+        for (list, claimed) |check, *slot| {
+            const parallel = !check.needed and !check.alone;
+            slot.* = !parallel;
+            if (parallel) remaining += 1;
+        }
+        return .{
+            .checks = list,
+            .claimed = claimed,
+            .max_cpu_heavy = @max(1, max_cpu_heavy),
+            .remaining = remaining,
+        };
+    }
+
+    fn claimNext(self: *Scheduler) ?usize {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        while (true) {
+            if (self.remaining == 0) return null;
+            for (self.checks, self.claimed, 0..) |check, *slot, idx| {
+                if (slot.*) continue;
+                if (check.cpu_heavy and self.active_cpu_heavy >= self.max_cpu_heavy) continue;
+                slot.* = true;
+                self.remaining -= 1;
+                if (check.cpu_heavy) self.active_cpu_heavy += 1;
+                return idx;
+            }
+            // Only `cpu_heavy` checks remain and the cap is saturated.
+            std.debug.assert(self.active_cpu_heavy > 0);
+            self.cond.wait(&self.mutex);
+        }
+    }
+
+    fn finish(self: *Scheduler, idx: usize) void {
+        if (!self.checks[idx].cpu_heavy) return;
+        self.mutex.lock();
+        self.active_cpu_heavy -= 1;
+        self.cond.broadcast();
+        self.mutex.unlock();
+    }
+};
+
 fn work(
     shell: *Shell,
     checks: []const Check,
     logs: []const []const u8,
     outcomes: []Outcome,
-    next: *std.atomic.Value(usize),
+    scheduler: *Scheduler,
     timeout_seconds: u32,
 ) void {
-    while (true) {
-        const i = next.fetchAdd(1, .monotonic);
-        if (i >= checks.len) return;
-        if (!checks[i].needed and !checks[i].alone) outcomes[i] = tryOne(shell, checks[i], logs[i], timeout_seconds);
+    while (scheduler.claimNext()) |i| {
+        defer scheduler.finish(i);
+        outcomes[i] = tryOne(shell, checks[i], logs[i], timeout_seconds);
     }
 }
 
@@ -340,4 +409,112 @@ test "a check that cannot run does not count as passed" {
     const outcome = tryOne(&shell, .{ .name = "x", .argv = &.{"/bin/true"}, .programs = &.{"qbittorrent-nox"} }, path, 5);
     try testing.expectEqual(.skipped, outcome.status);
     try testing.expectEqualStrings("qbittorrent-nox", outcome.missing.?);
+}
+
+test "scheduler enforces max_cpu_heavy without head-of-line blocking lightweight checks" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+
+    const list = [_]Check{
+        .{ .name = "heavy-1", .argv = &.{"/bin/true"}, .cpu_heavy = true },
+        .{ .name = "heavy-2", .argv = &.{"/bin/true"}, .cpu_heavy = true },
+        .{ .name = "light-1", .argv = &.{"/bin/true"}, .cpu_heavy = false },
+        .{ .name = "light-2", .argv = &.{"/bin/true"}, .cpu_heavy = false },
+    };
+
+    const State = struct {
+        scheduler: Scheduler,
+        active_heavy: std.atomic.Value(usize) = .init(0),
+        max_heavy_seen: std.atomic.Value(usize) = .init(0),
+        light_while_heavy: std.atomic.Value(usize) = .init(0),
+        completed: std.atomic.Value(usize) = .init(0),
+        heavy1_started: sync.ResetEvent = .{},
+        lights_done: sync.ResetEvent = .{},
+        lights_finished: std.atomic.Value(usize) = .init(0),
+        hol_blocked: std.atomic.Value(bool) = .init(false),
+
+        fn runWorker(self: *@This()) void {
+            while (self.scheduler.claimNext()) |idx| {
+                defer self.scheduler.finish(idx);
+                if (self.scheduler.checks[idx].cpu_heavy) {
+                    const active = self.active_heavy.fetchAdd(1, .seq_cst) + 1;
+                    var prev_max = self.max_heavy_seen.load(.seq_cst);
+                    while (active > prev_max) {
+                        prev_max = self.max_heavy_seen.cmpxchgWeak(prev_max, active, .seq_cst, .seq_cst) orelse break;
+                    }
+                    if (idx == 0) {
+                        self.heavy1_started.set();
+                        // Hold heavy slot until BOTH lightweight checks finish while
+                        // `heavy-2` is waiting ahead of them in the list.
+                        self.lights_done.timedWait(5 * std.time.ns_per_s) catch {
+                            self.hol_blocked.store(true, .seq_cst);
+                        };
+                    }
+                    _ = self.active_heavy.fetchSub(1, .seq_cst);
+                } else {
+                    // Wait until heavy-1 is active so we prove concurrent execution.
+                    self.heavy1_started.timedWait(5 * std.time.ns_per_s) catch {};
+                    if (self.active_heavy.load(.seq_cst) > 0) {
+                        _ = self.light_while_heavy.fetchAdd(1, .seq_cst);
+                    }
+                    if (self.lights_finished.fetchAdd(1, .seq_cst) + 1 == 2) {
+                        self.lights_done.set();
+                    }
+                }
+                _ = self.completed.fetchAdd(1, .seq_cst);
+            }
+        }
+    };
+
+    var state: State = .{
+        .scheduler = try Scheduler.init(arena.allocator(), &list, 1),
+    };
+    var workers: [3]std.Thread = undefined;
+    for (&workers) |*slot| {
+        slot.* = try std.Thread.spawn(.{}, State.runWorker, .{&state});
+    }
+    for (workers) |slot| slot.join();
+
+    try testing.expect(!state.hol_blocked.load(.seq_cst));
+    try testing.expectEqual(@as(usize, 4), state.completed.load(.seq_cst));
+    try testing.expectEqual(@as(usize, 1), state.max_heavy_seen.load(.seq_cst));
+    try testing.expectEqual(@as(usize, 2), state.light_while_heavy.load(.seq_cst));
+}
+
+test "checks.run enforces max_cpu_heavy=1 with jobs=3 and runs lightweight checks concurrently" {
+    var shell = try Shell.initForTest(testing.allocator, testing.io);
+    defer shell.deinit();
+    if (std.c.getenv("PATH")) |p| try shell.env.put("PATH", std.mem.span(p));
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try shell.fmt(".zig-cache/tmp/{s}", .{tmp.sub_path});
+
+    const heavy1_cmd = try shell.fmt(
+        "mkdir '{s}/heavy.lock' && touch '{s}/heavy1.running' && i=0; while [ ! -f '{s}/light1.done' ] || [ ! -f '{s}/light2.done' ]; do sleep 0.02; i=$((i+1)); [ $i -lt 250 ] || {{ rmdir '{s}/heavy.lock'; exit 1; }}; done; rmdir '{s}/heavy.lock'",
+        .{ dir, dir, dir, dir, dir, dir },
+    );
+    const heavy2_cmd = try shell.fmt(
+        "mkdir '{s}/heavy.lock' && rmdir '{s}/heavy.lock'",
+        .{ dir, dir },
+    );
+    const light1_cmd = try shell.fmt(
+        "i=0; while [ ! -f '{s}/heavy1.running' ]; do sleep 0.02; i=$((i+1)); [ $i -lt 250 ] || exit 1; done; touch '{s}/light1.done'",
+        .{ dir, dir },
+    );
+    const light2_cmd = try shell.fmt(
+        "i=0; while [ ! -f '{s}/heavy1.running' ]; do sleep 0.02; i=$((i+1)); [ $i -lt 250 ] || exit 1; done; touch '{s}/light2.done'",
+        .{ dir, dir },
+    );
+
+    try run(&shell, "two-class", &.{
+        .{ .name = "heavy-1", .argv = &.{ "/bin/sh", "-c", heavy1_cmd }, .cpu_heavy = true },
+        .{ .name = "heavy-2", .argv = &.{ "/bin/sh", "-c", heavy2_cmd }, .cpu_heavy = true },
+        .{ .name = "light-1", .argv = &.{ "/bin/sh", "-c", light1_cmd }, .cpu_heavy = false },
+        .{ .name = "light-2", .argv = &.{ "/bin/sh", "-c", light2_cmd }, .cpu_heavy = false },
+    }, .{
+        .log_dir = dir,
+        .jobs = 3,
+        .max_cpu_heavy = 1,
+        .timeout_seconds = 10,
+    });
 }

@@ -141,9 +141,14 @@ pub fn run(shell: *Shell, args: []const []const u8) !void {
         .quick => "verify, quick (-- --full runs every check)",
         .full => "verify, full",
     };
+    const default_jobs: usize = if (mode == .small) 1 else @min(6, @max(2, cores / 2));
+    const jobs = @max(1, try shell.envInt(usize, "JOBS", default_jobs));
+    const default_cpu_heavy: usize = if (mode == .small) 1 else @min(3, @max(1, cores / 4));
+    const max_cpu_heavy = @max(1, @min(jobs, try shell.envInt(usize, "CPU_JOBS", default_cpu_heavy)));
     try checks.run(shell, title, try checksFor(shell, zig_exe, mode), .{
         .log_dir = try checks.newLogDir(shell, "verify"),
-        .jobs = try shell.envInt(usize, "JOBS", if (mode == .small) 1 else @min(4, @max(1, cores / 2))),
+        .jobs = jobs,
+        .max_cpu_heavy = max_cpu_heavy,
         .timeout_seconds = if (mode == .small) 3600 else 900,
     });
 }
@@ -180,6 +185,7 @@ fn checksFor(shell: *Shell, zig_exe: []const u8, mode: Mode) ![]const checks.Che
         try list.zigBuild("programs", &.{"install"});
         list.items.items[0].needed = true;
         try list.zigBuild("types", &.{ "check-all", "-Dtui=harness" });
+        list.last().cpu_heavy = true;
     } else {
         // Without these programs, no other check means anything.
         try list.zigBuild("programs", &.{ "install", "compile-all", "-Dtui=harness" });
@@ -189,11 +195,28 @@ fn checksFor(shell: *Shell, zig_exe: []const u8, mode: Mode) ![]const checks.Che
     try list.command("format", &.{ zig_exe, "fmt", "--check", "build.zig", "build", "src", "tests", "tui-harness/build.zig", "tui-harness/build.zig.zon" });
     try list.command("steps", &.{ try checks.selfPath(shell), "verify", "--zig-exe", zig_exe, "--check-steps" });
 
+    // LPT scheduling order: start the longest CPU-heavy checks (`test`,
+    // `test-properties`, `test-tui-pty`) and the longest timer-waiting
+    // scenarios (`bind-address`, `bind-webapi`, `bind-peers`, `bind-dns`, ...)
+    // right at t = 0. The two-class scheduler caps simultaneous `cpu_heavy`
+    // checks at `max_cpu_heavy` so timer-bound scenarios run concurrently
+    // without CPU thrashing or head-of-line blocking.
     // `test-properties` runs right below with many more cases, so skip the
     // smaller duplicate property run inside `test`.
     try list.zigBuild("test", &.{ "test", "-Dskip-properties=true" });
+    list.last().cpu_heavy = true;
     try list.zigBuild("test-properties", &.{ "test-properties", if (mode == .full) "-Dproperty-cases=5000" else "-Dproperty-cases=2000" });
+    list.last().cpu_heavy = true;
+    if (mode != .small and builtin.os.tag == .linux) {
+        try list.step("test-tui-pty");
+        list.last().cpu_heavy = true;
+    }
+    if (mode != .small) {
+        try list.items.appendSlice(shell.arena.allocator(), try swarm_scenarios.checkList(shell));
+    }
+
     try list.step("test-tui");
+    list.last().cpu_heavy = true;
     try list.step("test-ctl-e2e");
     // Each of these fails if a daemon leaks, panics or exits with an error.
     try list.step("test-swarm");
@@ -209,22 +232,28 @@ fn checksFor(shell: *Shell, zig_exe: []const u8, mode: Mode) ![]const checks.Che
     // host architecture in the program and kqueue checks above and below.
     if (builtin.os.tag == .linux) {
         try list.zigBuild("macos-types", &.{ "check-all", "-Dtarget=aarch64-macos", "-Dtls=none" });
+        list.last().cpu_heavy = true;
     }
     if (builtin.os.tag == .linux) {
         try list.zigBuild("epoll-posix-types", &.{ "check-all", "-Dio=epoll_posix" });
+        list.last().cpu_heavy = true;
         try list.zigBuild("epoll-mmap-types", &.{ "check-all", "-Dio=epoll_mmap" });
+        list.last().cpu_heavy = true;
     } else if (builtin.os.tag == .macos) {
         try list.zigBuild("kqueue-mmap-types", &.{ "check-all", "-Dio=kqueue_mmap" });
+        list.last().cpu_heavy = true;
     }
     try list.zigBuild("options-types", &.{ "check-all", if (builtin.os.tag == .macos) "-Ddns=threadpool" else "-Ddns=linux", "-Dcrypto=stdlib", "-Dtls=none" });
+    list.last().cpu_heavy = true;
     if (builtin.os.tag == .linux) try list.zigBuild("test-dns-cares", &.{ "test-dns-cares", "-Ddns=c_ares", "-Dcares=system" });
     try list.zigBuild("threadpool-types", &.{ "check-all", "-Ddns=threadpool" });
+    list.last().cpu_heavy = true;
     try list.zigBuild("boringssl-hashes", &.{ "test", "-Dcrypto=boringssl", if (builtin.os.tag == .macos) "-Dtls=boringssl" else "-Dtls=system_boringssl", "-Dtest-filter=SHA" });
+    list.last().cpu_heavy = true;
     if (builtin.os.tag == .macos) {
         try list.step("test-kqueue-posix-io-bridge");
         try list.step("test-kqueue-mmap-io-bridge");
     }
-    if (builtin.os.tag == .linux) try list.step("test-tui-pty");
     try list.step("test-daemon-swarm");
     try list.step("test-selective-download");
     if (builtin.os.tag == .linux) {
@@ -232,30 +261,40 @@ fn checksFor(shell: *Shell, zig_exe: []const u8, mode: Mode) ![]const checks.Che
         list.last().programs = &.{"strace"};
     }
     try list.step("verify-tla");
+    list.last().cpu_heavy = true;
     list.last().programs = &.{"tlc"};
     list.last().shell_hint = "formal";
     try list.step("verify-z3");
+    list.last().cpu_heavy = true;
     list.last().programs = &.{"z3"};
     list.last().shell_hint = "formal";
     try list.step("verify-lean");
+    list.last().cpu_heavy = true;
     list.last().programs = &.{"lean"};
     list.last().shell_hint = "formal";
     try list.step("test-valgrind");
+    list.last().cpu_heavy = true;
     list.last().programs = &.{"valgrind"};
     list.last().shell_hint = "formal";
-    try list.items.appendSlice(shell.arena.allocator(), try swarm_scenarios.checkList(shell));
     if (mode == .quick) return list.items.items;
 
     // Some things happen in one seed only, so all must run. That takes a minute,
     // and longer on a busy machine. The fixed seeds in `test` prove that every kind
     // of event happens. Here the rarest, in 1 of 150 seeds, would be there by luck.
-    if (builtin.os.tag == .linux) try list.zigBuild("sim-daemon", &.{ "sim-daemon", "--", "--seeds", "1..150", "--minutes", "6", "--keep-going" });
+    if (builtin.os.tag == .linux) {
+        try list.zigBuild("sim-daemon", &.{ "sim-daemon", "--", "--seeds", "1..150", "--minutes", "6", "--keep-going" });
+        list.last().cpu_heavy = true;
+    }
     if (builtin.os.tag == .linux) try list.zigBuild("tui-load", &.{ "measure-tui", "--", "10000", "2" });
     try list.step("dist");
+    list.last().cpu_heavy = true;
     list.last().programs = &.{"zip"};
     try list.step("test-swarm-backends");
+    list.last().cpu_heavy = true;
     try list.step("test-large-transfer");
+    list.last().cpu_heavy = true;
     try list.step("soak-test");
+    list.last().cpu_heavy = true;
     try list.step("test-restart-e2e");
     try list.step("test-magnets");
     list.last().programs = &.{"qbittorrent-nox"};
