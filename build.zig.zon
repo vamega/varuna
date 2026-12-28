@@ -43,8 +43,8 @@
         },
         // SQLite 3.55.0 C amalgamation used by distribution builds.
         .sqlite = .{
-            .url = "https://www.sqlite.org/2026/sqlite-amalgamation-3550000.zip",
-            .hash = "N-V-__8AAPRWtQDJfbT6hjyj017lAo4Zfca_86N6wEKwE1RT",
+            .url = "https://www.sqlite.org/2026/sqlite-autoconf-3550000.tar.gz",
+            .hash = "N-V-__8AAO-YygBFgwRAcpxN-_iJL8tKhxAkI-a62VlS2HTE",
             .lazy = true,
         },
         // Only for the property tests; see build/properties.zig. This is v0.1.0.

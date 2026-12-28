@@ -1993,7 +1993,7 @@ fn addSqlite(b: *std.Build, module: *std.Build.Module, mode: SqliteMode) void {
             };
             break :local amalgamation;
         },
-        .amalgamation => (b.lazyDependency("sqlite", .{}) orelse return).path("sqlite-amalgamation-3550000/sqlite3.c"),
+        .amalgamation => (b.lazyDependency("sqlite", .{}) orelse return).path("sqlite3.c"),
     };
     module.addCSourceFile(.{
         .file = source,
