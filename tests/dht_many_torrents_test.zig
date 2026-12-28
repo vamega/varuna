@@ -4,6 +4,7 @@
 const std = @import("std");
 const varuna = @import("varuna");
 const net = @import("net_compat");
+const side_by_side = @import("side_by_side.zig");
 
 const Clock = varuna.runtime.Clock;
 const Random = varuna.runtime.Random;
@@ -24,6 +25,8 @@ const Network = struct {
     is_alive: [node_count]bool = undefined,
     on_their_way: std.Deque(Message) = .empty,
     searches: std.AutoHashMapUnmanaged(NodeId, Search) = .empty,
+    /// Memoized `closestTo(target)` results — `nodes` is immutable after init.
+    closest_cache: std.AutoHashMapUnmanaged(NodeId, [k]u32) = .empty,
     /// Any node gives a peer for this torrent.
     everyone_has_peers: ?NodeId = null,
     queries: u64 = 0,
@@ -74,6 +77,7 @@ const Network = struct {
         testing.allocator.destroy(self.engine);
         self.on_their_way.deinit(testing.allocator);
         self.searches.deinit(testing.allocator);
+        self.closest_cache.deinit(testing.allocator);
         testing.allocator.destroy(self);
     }
 
@@ -158,10 +162,13 @@ const Network = struct {
         for (known[0..count], 0..) |node, i| {
             compact[i * 26 ..][0..26].* = node_id.encodeCompactNode(.{ .id = self.nodes[node], .address = addressOf(node) });
         }
-        var closest: [k]u32 = undefined;
-        const closest_count = self.closestTo(message.target, &closest);
         const is_popular = if (self.everyone_has_peers) |hash| std.mem.eql(u8, &hash, &message.target) else false;
-        const holds_peers = is_popular or message.target[19] % 3 == 0 and std.mem.findScalar(u32, closest[0..closest_count], message.node) != null;
+        const holds_peers = is_popular or blk: {
+            if (message.target[19] % 3 != 0) break :blk false;
+            var closest: [k]u32 = undefined;
+            const closest_count = self.closestTo(message.target, &closest);
+            break :blk std.mem.findScalar(u32, closest[0..closest_count], message.node) != null;
+        };
         const values = [_][6]u8{.{ 10, 9, 9, 9, 1, 1 }};
         var buf: [1500]u8 = undefined;
         const len = krpc.encodeGetPeersResponseFull(&buf, &message.transaction, from, "token", compact[0 .. count * 26], null, if (holds_peers) &values else null, null) catch unreachable;
@@ -184,7 +191,11 @@ const Network = struct {
         return @intCast(std.sort.lowerBound(NodeId, &self.nodes, id, node_id.order));
     }
 
-    fn closestTo(self: *const Network, target: NodeId, buf: *[k]u32) usize {
+    fn closestTo(self: *Network, target: NodeId, buf: *[k]u32) usize {
+        if (self.closest_cache.get(target)) |cached| {
+            buf.* = cached;
+            return k;
+        }
         var bits: u8 = 16;
         var first: u32, var last: u32 = .{ 0, 0 };
         while (last - first < k) : (bits -= 1) first, last = self.nodesNear(target, bits);
@@ -196,6 +207,7 @@ const Network = struct {
             }
         }.lessThan);
         buf.* = all[0..k].*;
+        self.closest_cache.put(testing.allocator, target, buf.*) catch {};
         return k;
     }
 
@@ -389,27 +401,29 @@ test "few torrents need little memory for their searches" {
 
 test "many downloads without peers do not keep the others from their turn" {
     // Too little for one turn every 15 minutes, and enough.
-    for ([_]u32{ 20, 200 }) |max| {
-        const network = try Network.create();
-        defer network.destroy();
-        network.engine.max_packets_per_second = max;
-        const count = 320;
-        const wanting = 300;
-        for (0..count) |i| network.engine.requestPeers(Network.hashOf(@intCast(i)), null);
-        for (0..wanting) |i| network.engine.setWantsPeers(Network.hashOf(@intCast(i)), null, true);
-        try network.run(90 * 60);
-        var turns: u32 = 0;
-        for (0..count) |i| {
-            const search = network.searches.get(Network.hashOf(@intCast(i))).?;
-            if (i < wanting) turns += search.count;
-            try testing.expect(search.count >= 2);
-            if (i >= wanting and max == 200) try testing.expect(search.count >= 5);
-            // No search stops halfway for a minute. The last one may still run.
-            try testing.expect(search.announced + 1 >= search.count);
+    try side_by_side.run(u32, &.{ 20, 200 }, .computes, struct {
+        fn check(max: u32) !void {
+            const network = try Network.create();
+            defer network.destroy();
+            network.engine.max_packets_per_second = max;
+            const count = 320;
+            const wanting = 300;
+            for (0..count) |i| network.engine.requestPeers(Network.hashOf(@intCast(i)), null);
+            for (0..wanting) |i| network.engine.setWantsPeers(Network.hashOf(@intCast(i)), null, true);
+            try network.run(90 * 60);
+            var turns: u32 = 0;
+            for (0..count) |i| {
+                const search = network.searches.get(Network.hashOf(@intCast(i))).?;
+                if (i < wanting) turns += search.count;
+                try testing.expect(search.count >= 2);
+                if (i >= wanting and max == 200) try testing.expect(search.count >= 5);
+                // No search stops halfway for a minute. The last one may still run.
+                try testing.expect(search.announced + 1 >= search.count);
+            }
+            // They ask only the closest nodes while others wait.
+            try testing.expect(turns >= 5 * wanting);
         }
-        // They ask only the closest nodes while others wait.
-        try testing.expect(turns >= 5 * wanting);
-    }
+    }.check);
 }
 
 test "new torrents do not keep the others from their turn" {

@@ -558,12 +558,19 @@ test "c-ares binds its sockets before they connect, or fails" {
     var resolver = try DnsResolver.init(allocator, .{ .source = &source });
     defer resolver.deinit(allocator);
     try server.useFrom(&resolver);
-    const thread = try std.Thread.spawn(.{}, struct {
-        fn run(s: *TestDnsServer) void {
-            while (s.answerOne(2000) catch false) {}
+    const ServeCtx = struct {
+        server: *TestDnsServer,
+        done: std.atomic.Value(bool) = .init(false),
+        fn run(ctx: *@This()) void {
+            while (!ctx.done.load(.acquire)) {
+                _ = ctx.server.answerOne(5) catch false;
+            }
         }
-    }.run, .{&server});
+    };
+    var serve_ctx: ServeCtx = .{ .server = &server };
+    const thread = try std.Thread.spawn(.{}, ServeCtx.run, .{&serve_ctx});
     const answer = resolver.resolve(allocator, "name.test", 80);
+    serve_ctx.done.store(true, .release);
     thread.join();
     try std.testing.expect((try answer).eql(.initIp4(TestDnsServer.answer_ip, 80)));
     try std.testing.expectEqual([4]u8{ 127, 0, 0, 9 }, server.last_client);
@@ -592,12 +599,18 @@ test "c-ares starts a fresh channel after an interface change" {
     try server.useFrom(&resolver);
 
     const Serve = struct {
-        fn run(s: *TestDnsServer) void {
-            while (s.answerOne(500) catch false) {}
+        server: *TestDnsServer,
+        done: std.atomic.Value(bool) = .init(false),
+        fn run(ctx: *@This()) void {
+            while (!ctx.done.load(.acquire)) {
+                _ = ctx.server.answerOne(5) catch false;
+            }
         }
     };
-    const first = try std.Thread.spawn(.{}, Serve.run, .{&server});
+    var first_ctx: Serve = .{ .server = &server };
+    const first = try std.Thread.spawn(.{}, Serve.run, .{&first_ctx});
     const answer_default = resolver.resolve(allocator, "name.test", 80);
+    first_ctx.done.store(true, .release);
     first.join();
     try std.testing.expect((try answer_default).eql(.initIp4(TestDnsServer.answer_ip, 80)));
     try std.testing.expectEqual([4]u8{ 127, 0, 0, 1 }, server.last_client);
@@ -607,8 +620,10 @@ test "c-ares starts a fresh channel after an interface change" {
     try std.testing.expectEqual(null, resolver.channel);
     try server.useFrom(&resolver);
 
-    const second = try std.Thread.spawn(.{}, Serve.run, .{&server});
+    var second_ctx: Serve = .{ .server = &server };
+    const second = try std.Thread.spawn(.{}, Serve.run, .{&second_ctx});
     const answer_changed = resolver.resolve(allocator, "name.test", 80);
+    second_ctx.done.store(true, .release);
     second.join();
     try std.testing.expect((try answer_changed).eql(.initIp4(TestDnsServer.answer_ip, 80)));
     try std.testing.expectEqual([4]u8{ 127, 0, 0, 9 }, server.last_client);

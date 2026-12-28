@@ -18,6 +18,9 @@ pub fn MainLoopOf(comptime IO: type) type {
         queue_checked_ms: i64 = 0,
         /// Whether the stopped announces have been sent.
         drain_announced: bool = false,
+        /// Idle event-loop wait timeout per pass (tests may lower this to avoid
+        /// sleeping 100 ms per idle poll).
+        idle_timeout_ms: u64 = 100,
 
         /// Call before each `tick`. On the first call after draining began, it
         /// leaves the swarms, saves state and returns true.
@@ -59,7 +62,7 @@ pub fn MainLoopOf(comptime IO: type) type {
                 self.session_manager.tickMoveJobs();
                 self.session_manager.tickDeleteJobs();
                 // Torrents that come back wait for this loop, not for I/O.
-                const timeout_ms: u64 = if (self.session_manager.isBusyStarting()) 5 else 100;
+                const timeout_ms: u64 = if (self.session_manager.isBusyStarting()) @min(5, self.idle_timeout_ms) else self.idle_timeout_ms;
                 self.event_loop.submitTimeout(timeout_ms * std.time.ns_per_ms) catch {};
                 self.event_loop.tick() catch {};
             } else {

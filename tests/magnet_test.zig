@@ -24,8 +24,8 @@ const Stats = varuna.daemon.torrent_session.Stats;
 
 const testing = std.testing;
 /// Passes of the main loop to wait for something that must happen. One takes
-/// at most 100 ms.
-const patience = 300;
+/// at most 5 ms in this test harness.
+const patience = 1000;
 
 /// A daemon, a tracker and peers.
 const World = struct {
@@ -56,7 +56,7 @@ const World = struct {
         self.el.startPeriodicSync();
         self.manager = .init(allocator);
         self.manager.shared_event_loop = &self.el;
-        self.loop = .{ .event_loop = &self.el, .session_manager = &self.manager };
+        self.loop = .{ .event_loop = &self.el, .session_manager = &self.manager, .idle_timeout_ms = 5 };
         self.dir = fs.tmpDir(.{});
         self.path = try self.dir.dir.realpathAlloc(allocator, ".");
 

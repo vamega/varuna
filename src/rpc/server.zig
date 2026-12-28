@@ -1277,12 +1277,8 @@ test "api server handles request via io_uring" {
     const request_bytes = "GET /api/v2/app/webapiVersion HTTP/1.1\r\nHost: localhost\r\n\r\n";
     _ = try posix.write(client_fd, request_bytes);
 
-    // Poll the server to process accept + recv + send
-    var iterations: u32 = 0;
-    while (iterations < 100) : (iterations += 1) {
-        _ = server.poll() catch break;
-        thread.sleep(5 * std.time.ns_per_ms);
-    }
+    // Poll the server until the response arrives on `client_fd`.
+    pollServerUntilReadable(&server, client_fd);
 
     // Read response
     var response_buf: [4096]u8 = undefined;
@@ -1291,6 +1287,17 @@ test "api server handles request via io_uring" {
 
     try std.testing.expect(std.mem.startsWith(u8, response, "HTTP/1.1 200 OK"));
     try std.testing.expect(std.mem.indexOf(u8, response, "\"2.9.3\"") != null);
+}
+
+fn pollServerUntilReadable(server: *ApiServer, client_fd: posix.fd_t) void {
+    var iterations: u32 = 0;
+    while (iterations < 500) : (iterations += 1) {
+        _ = server.poll() catch break;
+        var pfd = [_]std.posix.pollfd{.{ .fd = client_fd, .events = posix.POLL.IN, .revents = 0 }};
+        const ready = std.posix.poll(&pfd, 0) catch 0;
+        if (ready > 0 and (pfd[0].revents & posix.POLL.IN) != 0) break;
+        thread.sleep(1 * std.time.ns_per_ms);
+    }
 }
 
 test "api server keeps HTTP/1.1 connection alive for sequential requests" {
@@ -1323,11 +1330,7 @@ test "api server keeps HTTP/1.1 connection alive for sequential requests" {
     const request_bytes = "GET /api/v2/app/webapiVersion HTTP/1.1\r\nHost: localhost\r\n\r\n";
     _ = try posix.write(client_fd, request_bytes);
 
-    var iterations: u32 = 0;
-    while (iterations < 100) : (iterations += 1) {
-        _ = server.poll() catch break;
-        thread.sleep(5 * std.time.ns_per_ms);
-    }
+    pollServerUntilReadable(&server, client_fd);
 
     var response_buf: [4096]u8 = undefined;
     const n1 = try posix.read(client_fd, &response_buf);
@@ -1335,11 +1338,7 @@ test "api server keeps HTTP/1.1 connection alive for sequential requests" {
     try std.testing.expect(std.mem.indexOf(u8, response1, "Connection: keep-alive") != null);
 
     _ = try posix.write(client_fd, request_bytes);
-    iterations = 0;
-    while (iterations < 100) : (iterations += 1) {
-        _ = server.poll() catch break;
-        thread.sleep(5 * std.time.ns_per_ms);
-    }
+    pollServerUntilReadable(&server, client_fd);
 
     const n2 = try posix.read(client_fd, &response_buf);
     const response2 = response_buf[0..n2];
