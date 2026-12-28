@@ -287,6 +287,9 @@ pub const EpollMmapIO = struct {
     /// at the front so later same-fd sends cannot interleave into the TCP
     /// byte stream.
     requeue_write_front: ?*Completion = null,
+    /// `tick` forwards a batch from its stack, so a callback must not call it
+    /// again (mirrors `RealIO.in_tick`).
+    in_tick: bool = false,
 
     pub fn init(allocator: std.mem.Allocator, config: Config) !EpollMmapIO {
         if (config.file_pool_workers == 0) return error.NoFilePoolWorkers;
@@ -395,6 +398,9 @@ pub const EpollMmapIO = struct {
     // ── Main loop ─────────────────────────────────────────
 
     pub fn tick(self: *EpollMmapIO, wait_at_least: u32) !void {
+        assert(!self.in_tick);
+        self.in_tick = true;
+        defer self.in_tick = false;
         self.updateNow();
 
         var fired: u32 = 0;
@@ -402,7 +408,7 @@ pub const EpollMmapIO = struct {
         while (true) {
             self.drainFailedRearms(&fired);
             try self.fireExpiredTimers(&fired);
-            try self.drainMmapCompletions(&fired);
+            self.drainMmapCompletions(&fired);
             try self.drainPool(&fired);
             if (wait_at_least != 0 and self.wakeup.take()) fired += 1;
 
@@ -438,18 +444,18 @@ pub const EpollMmapIO = struct {
         try self.pool.drainCompletedInto(&self.pool_swap);
         defer self.pool_swap.clearRetainingCapacity();
         for (self.pool_swap.items) |entry| {
-            try self.dispatchPoolEntry(entry, fired);
+            self.dispatchPoolEntry(entry, fired);
         }
     }
 
-    fn dispatchPoolEntry(self: *EpollMmapIO, entry: PoolCompleted, fired: *u32) !void {
+    fn dispatchPoolEntry(self: *EpollMmapIO, entry: PoolCompleted, fired: *u32) void {
         const c = entry.completion;
         const st = epollState(c);
         st.in_flight = false;
         self.active -|= 1;
         fired.* += 1;
         if (st.mmap_setup_phase != .none) {
-            try self.dispatchMmapSetupEntry(c);
+            self.dispatchMmapSetupEntry(c);
             return;
         }
         switch (c.op) {
@@ -465,7 +471,7 @@ pub const EpollMmapIO = struct {
         }
     }
 
-    fn dispatchMmapSetupEntry(self: *EpollMmapIO, c: *Completion) !void {
+    fn dispatchMmapSetupEntry(self: *EpollMmapIO, c: *Completion) void {
         const st = epollState(c);
         const phase = st.mmap_setup_phase;
         st.mmap_setup_phase = .none;
@@ -493,7 +499,7 @@ pub const EpollMmapIO = struct {
         }
     }
 
-    fn drainMmapCompletions(self: *EpollMmapIO, fired: *u32) !void {
+    fn drainMmapCompletions(self: *EpollMmapIO, fired: *u32) void {
         if (self.mmap_completed.items.len == 0) return;
 
         std.mem.swap(
@@ -504,11 +510,11 @@ pub const EpollMmapIO = struct {
         defer self.mmap_completed_swap.clearRetainingCapacity();
 
         for (self.mmap_completed_swap.items) |entry| {
-            try self.dispatchMmapEntry(entry, fired);
+            self.dispatchMmapEntry(entry, fired);
         }
     }
 
-    fn dispatchMmapEntry(self: *EpollMmapIO, entry: MmapCompleted, fired: *u32) !void {
+    fn dispatchMmapEntry(self: *EpollMmapIO, entry: MmapCompleted, fired: *u32) void {
         const c = entry.completion;
         const st = epollState(c);
         st.in_flight = false;

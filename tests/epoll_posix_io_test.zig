@@ -56,6 +56,10 @@ test "EpollPosixIO socket op produces a non-blocking fd" {
     try network.nonblockingSocket();
 }
 
+test "EpollPosixIO panics when a callback calls tick" {
+    try network.reentrantTickPanics();
+}
+
 test "EpollPosixIO file ops complete asynchronously via BlockingOpPool" {
     // The five file-op methods (fsync, truncate, fallocate, read, write)
     // route through the pool. Workers run the syscall, push the result,

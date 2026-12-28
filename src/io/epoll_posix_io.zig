@@ -306,6 +306,9 @@ pub const EpollPosixIO = struct {
     /// at the front so later same-fd sends cannot interleave into the TCP
     /// byte stream.
     requeue_write_front: ?*Completion = null,
+    /// `tick` forwards a batch from its stack, so a callback must not call it
+    /// again (mirrors `RealIO.in_tick`).
+    in_tick: bool = false,
 
     pub fn init(allocator: std.mem.Allocator, config: Config) !EpollPosixIO {
         if (config.file_pool_workers == 0) return error.NoFilePoolWorkers;
@@ -418,6 +421,9 @@ pub const EpollPosixIO = struct {
     /// ready fds, drain any timers that became due during the wait.
     /// Mirrors the contract's `tick` semantics.
     pub fn tick(self: *EpollPosixIO, wait_at_least: u32) !void {
+        assert(!self.in_tick);
+        self.in_tick = true;
+        defer self.in_tick = false;
         self.updateNow();
 
         var fired: u32 = 0;
@@ -463,7 +469,7 @@ pub const EpollPosixIO = struct {
         try self.pool.drainCompletedInto(&self.pool_swap);
         defer self.pool_swap.clearRetainingCapacity();
         for (self.pool_swap.items) |entry| {
-            try self.dispatchPoolEntry(entry, fired);
+            self.dispatchPoolEntry(entry, fired);
         }
     }
 
@@ -471,7 +477,7 @@ pub const EpollPosixIO = struct {
     /// `dispatchCqe` in RealIO: clear in_flight before invoking the
     /// callback so a callback that resubmits a follow-on op on the same
     /// completion doesn't trip `AlreadyInFlight` against itself.
-    fn dispatchPoolEntry(self: *EpollPosixIO, entry: PoolCompleted, fired: *u32) !void {
+    fn dispatchPoolEntry(self: *EpollPosixIO, entry: PoolCompleted, fired: *u32) void {
         const c = entry.completion;
         const cb = c.callback orelse return;
         const st = epollState(c);

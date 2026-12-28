@@ -55,6 +55,10 @@ test "EpollMmapIO socket op produces a non-blocking fd" {
     try network.nonblockingSocket();
 }
 
+test "EpollMmapIO panics when a callback calls tick" {
+    try network.reentrantTickPanics();
+}
+
 const Counter = struct {
     file_calls: u32 = 0,
     file_bytes: usize = 0,

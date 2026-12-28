@@ -434,5 +434,57 @@ pub fn Checks(comptime IO: type) type {
             const flags = try posix.fcntl(fd, posix.F.GETFL, 0);
             try testing.expect(flags & posix.SOCK.NONBLOCK != 0);
         }
+
+        /// A callback that re-enters `tick` must trip the `in_tick` guard
+        /// immediately instead of clobbering the batch on `tick`'s stack.
+        pub fn reentrantTickPanics() !void {
+            const Nested = struct {
+                io: *IO,
+
+                fn callback(ud: ?*anyopaque, _: *Completion, _: Result) CallbackAction {
+                    const self: *@This() = @ptrCast(@alignCast(ud.?));
+                    self.io.tick(0) catch {};
+                    return .disarm;
+                }
+
+                fn run() !void {
+                    var io = try IO.init(testing.allocator, .{});
+                    var c: Completion = .{};
+                    try io.timeout(.{ .ns = 1 }, &c, &io, callback);
+                    try io.tick(1);
+                }
+            };
+            try expectChildPanic(Nested.run, "reached unreachable code");
+        }
     };
+}
+
+fn expectChildPanic(comptime run: fn () anyerror!void, message: []const u8) !void {
+    const pipe = try posix.pipe();
+    const pid = std.c.fork();
+    if (pid < 0) return error.SkipZigTest;
+    if (pid == 0) {
+        _ = std.c.dup2(pipe[1], 2);
+        posix.close(pipe[0]);
+        posix.close(pipe[1]);
+        run() catch std.c._exit(2);
+        std.c._exit(0);
+    }
+    posix.close(pipe[1]);
+    defer posix.close(pipe[0]);
+    var output: [4096]u8 = undefined;
+    var len: usize = 0;
+    while (true) {
+        var chunk: [4096]u8 = undefined;
+        const n = try posix.read(pipe[0], &chunk);
+        if (n == 0) break;
+        const kept = @min(n, output.len - len);
+        @memcpy(output[len..][0..kept], chunk[0..kept]);
+        len += kept;
+    }
+    var status: c_int = 0;
+    try testing.expectEqual(pid, std.c.waitpid(pid, &status, 0));
+    if (status == 2 << 8) return error.SkipZigTest;
+    try testing.expect(status & 0x7f != 0); // ended by a signal
+    try testing.expect(std.mem.indexOf(u8, output[0..len], message) != null);
 }
