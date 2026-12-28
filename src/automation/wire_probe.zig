@@ -18,6 +18,8 @@ const Probe = struct {
     fn connect(shell: *Shell, address: []const u8, port: u16, info_hash_hex: []const u8) !Probe {
         const stream = try net.tcpConnectToHost(shell.allocator, address, port);
         errdefer stream.close();
+        const nodelay: c_int = 1;
+        try posix.setsockopt(stream.handle, posix.IPPROTO.TCP, std.posix.TCP.NODELAY, std.mem.asBytes(&nodelay));
         const timeout: posix.timeval = .{ .sec = 1, .usec = 0 };
         try posix.setsockopt(stream.handle, posix.SOL.SOCKET, posix.SO.RCVTIMEO, std.mem.asBytes(&timeout));
 
@@ -41,13 +43,17 @@ const Probe = struct {
         while (sent < bytes.len) sent += try posix.write(self.stream.handle, bytes[sent..]);
     }
 
+    fn encodeRequest(out: *[17]u8, piece: u32, offset: u32, length: u32) void {
+        std.mem.writeInt(u32, out[0..4], 13, .big);
+        out[4] = 6;
+        std.mem.writeInt(u32, out[5..9], piece, .big);
+        std.mem.writeInt(u32, out[9..13], offset, .big);
+        std.mem.writeInt(u32, out[13..17], length, .big);
+    }
+
     fn request(self: *Probe, piece: u32, offset: u32, length: u32) !void {
         var message: [17]u8 = undefined;
-        std.mem.writeInt(u32, message[0..4], 13, .big);
-        message[4] = 6;
-        std.mem.writeInt(u32, message[5..9], piece, .big);
-        std.mem.writeInt(u32, message[9..13], offset, .big);
-        std.mem.writeInt(u32, message[13..17], length, .big);
+        encodeRequest(&message, piece, offset, length);
         try self.send(&message);
     }
 
@@ -130,17 +136,48 @@ fn serves(shell: *Shell, address: []const u8, port: u16, info_hash: []const u8, 
 /// Leaves while the node reads blocks for it and connects again, many times. A
 /// new connection must begin with a handshake, not with blocks for the last one.
 pub fn expectNoLeftoverBlocks(shell: *Shell, address: []const u8, port: u16, info_hash: []const u8) !void {
+    var connect_s: f64 = 0;
+    var unchoke_s: f64 = 0;
+    var request_s: f64 = 0;
+    var close_s: f64 = 0;
     for (0..1200) |round| {
+        const t0 = Shell.nowSeconds();
         var probe = try Probe.connect(shell, address, port, info_hash);
-        defer probe.stream.close();
-        try probe.send(&.{ 0, 0, 0, 1, 2 }); // interested
-        const deadline = Shell.nowSeconds() + 40;
-        while ((try probe.receive(deadline)).id != 1) {}
-        // Each request before the piece is in the cache starts a read of its own.
-        // The first block shows that the others are on their way.
-        for (0..8) |i| try probe.request(@intCast(round % Fixture.piece_count), @intCast(i * 1024), 1024);
-        while ((try probe.receive(deadline)).id != 7) {}
+        const t1 = Shell.nowSeconds();
+        connect_s += t1 - t0;
+        {
+            defer {
+                const tc0 = Shell.nowSeconds();
+                probe.stream.close();
+                close_s += Shell.nowSeconds() - tc0;
+            }
+            try probe.send(&.{ 0, 0, 0, 1, 2 }); // interested
+            const deadline = Shell.nowSeconds() + 40;
+            while ((try probe.receive(deadline)).id != 1) {}
+            const t2 = Shell.nowSeconds();
+            unchoke_s += t2 - t1;
+            // Alternate between distinct pieces (multiple in-flight disk reads)
+            // and one piece (coalesced read followers + queued responses), all
+            // in one write so the daemon sees the full batch before we close on
+            // the first block.
+            var batch: [8 * 17]u8 = undefined;
+            for (0..8) |i| {
+                const piece: u32 = if (round % 2 == 0)
+                    @intCast((round * 8 + i) % Fixture.piece_count)
+                else
+                    @intCast((round * 8) % Fixture.piece_count);
+                const offset: u32 = if (round % 2 == 0) 0 else @intCast(i * 1024);
+                Probe.encodeRequest(batch[i * 17 ..][0..17], piece, offset, 1024);
+            }
+            try probe.send(&batch);
+            while ((try probe.receive(deadline)).id != 7) {}
+            request_s += Shell.nowSeconds() - t2;
+        }
     }
+    printReport(
+        "reused-slot phases (1200 rounds): connect={d:.3}s unchoke={d:.3}s request={d:.3}s close={d:.3}s\n",
+        .{ connect_s, unchoke_s, request_s, close_s },
+    );
 }
 
 /// Asks for many blocks at once and reads slowly, so that the node can send only
