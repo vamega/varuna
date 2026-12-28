@@ -10,6 +10,7 @@ pub const rpc = @import("rpc/root.zig");
 pub const net = @import("net/root.zig");
 pub const runtime = @import("runtime/root.zig");
 pub const sim = @import("sim/root.zig");
+pub const importer = @import("tools/importer.zig");
 pub const storage = @import("storage/root.zig");
 pub const tracker = @import("tracker/root.zig");
 pub const torrent = @import("torrent/root.zig");
@@ -32,6 +33,7 @@ test {
     _ = daemon;
     _ = dht;
     _ = @import("fuzz_corpus.zig");
+    _ = importer;
     _ = io;
     _ = net;
     _ = rpc;

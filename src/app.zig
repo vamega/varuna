@@ -2,6 +2,7 @@ const std = @import("std");
 const io_backend = @import("io/backend.zig");
 const runtime = @import("runtime/root.zig");
 const torrent = @import("torrent/root.zig");
+const importer = @import("tools/importer.zig");
 
 const fs = @import("fs_compat");
 
@@ -83,6 +84,11 @@ pub fn run(
 
     if (std.mem.eql(u8, args[1], "create")) {
         try runCreate(allocator, args[2..], writer);
+        return;
+    }
+
+    if (std.mem.eql(u8, args[1], "import")) {
+        try runImport(allocator, args[2..], writer);
         return;
     }
 
@@ -326,6 +332,95 @@ fn runVerify(
     try writer.flush();
 }
 
+fn optionValue(args: []const []const u8, index: *usize, arg: []const u8, name: []const u8) ![]const u8 {
+    if (arg.len > name.len) {
+        if (arg[name.len] != '=') return error.InvalidArguments;
+        const value = arg[name.len + 1 ..];
+        if (value.len == 0) return error.InvalidArguments;
+        return value;
+    }
+    index.* += 1;
+    if (index.* >= args.len) return error.InvalidArguments;
+    const value = args[index.*];
+    if (value.len == 0) return error.InvalidArguments;
+    return value;
+}
+
+fn runImport(
+    allocator: std.mem.Allocator,
+    sub_args: []const []const u8,
+    writer: *std.Io.Writer,
+) !void {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var from: importer.From = .auto;
+    var format: importer.Format = .human;
+    var resume_db: ?[]const u8 = null;
+    var limit: ?usize = null;
+    var source_dir: ?[]const u8 = null;
+    var path_maps: std.ArrayList(importer.PathMap) = .empty;
+
+    var i: usize = 0;
+    while (i < sub_args.len) : (i += 1) {
+        const arg = sub_args[i];
+        if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
+            try importer.writeUsage(writer);
+            return;
+        }
+        if (std.mem.eql(u8, arg, "--from") or std.mem.startsWith(u8, arg, "--from=")) {
+            const value = try optionValue(sub_args, &i, arg, "--from");
+            from = if (std.mem.eql(u8, value, "auto"))
+                .auto
+            else if (std.mem.eql(u8, value, "qbittorrent"))
+                .qbittorrent
+            else if (std.mem.eql(u8, value, "rtorrent"))
+                .rtorrent
+            else
+                return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--path-map") or std.mem.startsWith(u8, arg, "--path-map=")) {
+            const value = try optionValue(sub_args, &i, arg, "--path-map");
+            const eq = std.mem.indexOfScalar(u8, value, '=') orelse return error.InvalidArguments;
+            if (eq == 0 or eq + 1 >= value.len) return error.InvalidArguments;
+            try path_maps.append(arena, .{ .from = value[0..eq], .to = value[eq + 1 ..] });
+        } else if (std.mem.eql(u8, arg, "--resume-db") or std.mem.startsWith(u8, arg, "--resume-db=")) {
+            resume_db = try optionValue(sub_args, &i, arg, "--resume-db");
+        } else if (std.mem.eql(u8, arg, "--format") or std.mem.startsWith(u8, arg, "--format=")) {
+            const value = try optionValue(sub_args, &i, arg, "--format");
+            format = if (std.mem.eql(u8, value, "human"))
+                .human
+            else if (std.mem.eql(u8, value, "json"))
+                .json
+            else
+                return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--limit") or std.mem.startsWith(u8, arg, "--limit=")) {
+            const value = try optionValue(sub_args, &i, arg, "--limit");
+            limit = std.fmt.parseInt(usize, value, 10) catch return error.InvalidArguments;
+        } else if (arg.len > 0 and arg[0] == '-') {
+            return error.InvalidArguments;
+        } else if (source_dir == null) {
+            source_dir = arg;
+        } else {
+            return error.InvalidArguments;
+        }
+    }
+
+    const dir = source_dir orelse return error.InvalidArguments;
+    const report = try importer.inspect(arena, .{
+        .source_dir = dir,
+        .from = from,
+        .path_maps = path_maps.items,
+        .resume_db = resume_db,
+        .format = format,
+        .limit = limit,
+    });
+    switch (format) {
+        .human => try importer.writeHuman(report, writer),
+        .json => try importer.writeJson(report, writer),
+    }
+}
+
 fn writeUsage(writer: *std.Io.Writer) !void {
     try writer.writeAll(
         "usage:\n" ++
@@ -344,6 +439,13 @@ fn writeUsage(writer: *std.Io.Writer) !void {
             "\n" ++
             "  varuna-tools inspect <torrent-file>\n" ++
             "  varuna-tools verify <torrent-file> <target-root>\n" ++
+            "  varuna-tools import [options] <source-dir>\n" ++
+            "    --from <auto|qbittorrent|rtorrent>  Source format (default: auto)\n" ++
+            "    --path-map <old>=<new>             Prefix-translate save paths (repeatable)\n" ++
+            "    --resume-db <path>                 Read-only check against a Varuna resume DB\n" ++
+            "    --format <human|json>              Output format (default: human)\n" ++
+            "    --limit <n>                        Inspect at most n torrents\n" ++
+            "    -h, --help                         Show import help\n" ++
             "\n" ++
             "For downloading and seeding, use the varuna daemon with varuna-ctl.\n",
     );
@@ -385,6 +487,7 @@ test "usage shows offline commands only" {
     try std.testing.expect(std.mem.indexOf(u8, items, "inspect") != null);
     try std.testing.expect(std.mem.indexOf(u8, items, "verify") != null);
     try std.testing.expect(std.mem.indexOf(u8, items, "create") != null);
+    try std.testing.expect(std.mem.indexOf(u8, items, "import") != null);
     // download and seed should NOT appear
     try std.testing.expect(std.mem.indexOf(u8, items, "download <torrent") == null);
     try std.testing.expect(std.mem.indexOf(u8, items, "seed <torrent") == null);

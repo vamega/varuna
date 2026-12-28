@@ -23,6 +23,7 @@ test {
     _ = @import("disk_failure_test.zig");
     _ = @import("event_loop_health_test.zig");
     _ = @import("executor_lifetime_test.zig");
+    _ = @import("importer_test.zig");
     _ = @import("io_backend_parity_test.zig");
     _ = @import("io_random_test.zig");
     _ = @import("kqueue_mmap_io_test.zig");

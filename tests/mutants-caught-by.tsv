@@ -319,6 +319,10 @@ hybrid-files-not-aligned	src.root	torrent.metainfo.test.both parts of a hybrid t
 hybrid-files-not-compared	src.root	torrent.metainfo.test.both parts of a hybrid torrent must have the same files
 hybrid-recheck-checks-v1-only	tests.all	recheck_test.test.a recheck of a hybrid torrent checks both hashes
 idle-utp-peer-sent-again	src.root	rpc.sync.test.peer hash changes when peer fields change
+importer-forgets-mapped-files-warning	tests.all	importer_test.test.qbittorrent flags renames missing files size mismatch corruption duplicates and orphans
+importer-leaks-tracker-passkey	src.root	tools.importer.test.redact tracker URLs removes passkeys in paths and queries
+importer-rtorrent-keeps-own-directory	src.root	tools.importer.test.rtorrent multi file directory ending in torrent name uses parent
+importer-skips-file-size-mismatch	tests.all	importer_test.test.qbittorrent flags renames missing files size mismatch corruption duplicates and orphans
 incomplete-files-before-save	tests.all	restore_test.test.an incomplete download cannot create files before its location is saved
 incomplete-ignores-existing-seed	tests.all	restore_test.test.the incomplete download preference keeps an existing seed where it is
 incomplete-ignores-explicit-opt-out	tests.properties.all	links.test.an incomplete download path respects the per-torrent switch

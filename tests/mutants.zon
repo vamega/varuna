@@ -5355,4 +5355,28 @@
         .old = "pub const max_piece_count: u32 = 2 * 1024 * 1024;",
         .new = "pub const max_piece_count: u32 = std.math.maxInt(u32);",
     },
+    .{
+        .name = "importer-forgets-mapped-files-warning",
+        .file = "src/tools/importer.zig",
+        .old = "if (renamed > 0) {",
+        .new = "if (renamed < 0) {",
+    },
+    .{
+        .name = "importer-rtorrent-keeps-own-directory",
+        .file = "src/tools/importer.zig",
+        .old = "            const parent = std.fs.path.dirname(trimmed) orelse \".\";\n            return .{ .save_path = try arena.dupe(u8, parent), .renamed_root = false };",
+        .new = "            const parent = std.fs.path.dirname(trimmed) orelse \".\";\n            _ = parent;\n            return .{ .save_path = try arena.dupe(u8, trimmed), .renamed_root = false };",
+    },
+    .{
+        .name = "importer-leaks-tracker-passkey",
+        .file = "src/tools/importer.zig",
+        .old = "if (c == '/' or c == '?' or c == '#') {",
+        .new = "if (c == '#') {",
+    },
+    .{
+        .name = "importer-skips-file-size-mismatch",
+        .file = "src/tools/importer.zig",
+        .old = "if (stat.kind != .file or stat.size != file.length) {",
+        .new = "if (stat.kind != .file) {",
+    },
 }
