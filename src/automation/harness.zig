@@ -17,10 +17,23 @@ pub const DaemonPorts = struct {
 
 /// The IO backend that users of this system get.
 pub const default_backend = if (builtin.os.tag == .macos) "kqueue_posix" else "io_uring";
-pub const alternate_backends: []const []const u8 = if (builtin.os.tag == .linux)
-    &.{ "epoll_mmap", "epoll_posix" }
+pub const RestartCase = struct {
+    backend: []const u8,
+    signal: std.posix.SIG,
+};
+
+/// Alternate backend restarts are explicit so a new backend cannot silently
+/// change which termination paths the harness covers.
+pub const alternate_restart_cases: []const RestartCase = if (builtin.os.tag == .linux)
+    &.{
+        .{ .backend = "epoll_mmap", .signal = .TERM },
+        .{ .backend = "epoll_posix", .signal = .KILL },
+    }
 else if (builtin.os.tag == .macos)
-    &.{"kqueue_mmap"}
+    &.{
+        .{ .backend = "kqueue_mmap", .signal = .TERM },
+        .{ .backend = "kqueue_mmap", .signal = .KILL },
+    }
 else
     &.{};
 pub const matrix_backends = if (builtin.os.tag == .macos)

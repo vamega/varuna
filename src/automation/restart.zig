@@ -118,15 +118,7 @@ pub fn run(shell: *Shell) !void {
     try checkPreferences(shell);
     const both = [_]posix.SIG{ .TERM, .KILL };
     for (both) |signal| try runOne(shell, signal, harness.default_backend);
-    if (harness.alternate_backends.len == both.len) {
-        // Keep one signal per Linux alternate backend, as before.
-        for (harness.alternate_backends, both) |backend, signal| try runOne(shell, signal, backend);
-    } else {
-        // On macOS, exercise both shutdown paths for the one alternate backend.
-        for (harness.alternate_backends) |backend| {
-            for (both) |signal| try runOne(shell, signal, backend);
-        }
-    }
+    for (harness.alternate_restart_cases) |case| try runOne(shell, case.signal, case.backend);
     printReport("restart scenarios PASSED\n", .{});
 }
 
