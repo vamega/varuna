@@ -4974,7 +4974,7 @@
     .{
         .name = "dht-peers-wait-for-old-clock",
         .file = "src/dht/peer_store.zig",
-        .old = " and self.next_expiry <= latest",
+        .old = " and self.max_expiry <= latest",
         .new = "",
     },
     .{
@@ -5468,5 +5468,17 @@
         .file = "src/net/ledbat.zig",
         .old = "                const window_factor: i128 = @divTrunc(@as(i128, self.bytes_acked) * @as(i128, mss), @as(i128, self.cwnd));\n                const delay_factor: i128 = @divTrunc(@as(i128, off_target) * @as(i128, mss), @as(i128, target_delay_us));\n                const gain: i128 = @divTrunc(window_factor * delay_factor, @as(i128, mss));",
         .new = "                const window_factor: i64 = @divTrunc(@as(i64, self.bytes_acked) * @as(i64, mss), @as(i64, self.cwnd));\n                const delay_factor: i64 = @divTrunc(off_target * @as(i64, mss), @as(i64, target_delay_us));\n                const gain: i128 = @divTrunc(window_factor * delay_factor, @as(i64, mss));",
+    },
+    .{
+        .name = "dht-peer-store-backward-clock-uses-min-expiry",
+        .file = "src/dht/peer_store.zig",
+        .old = "if (now < self.next_expiry and self.max_expiry <= latest) return;",
+        .new = "if (now < self.next_expiry and self.next_expiry <= latest) return;",
+    },
+    .{
+        .name = "layout-compute-piece-count-wraps-u64",
+        .file = "src/torrent/layout.zig",
+        .old = "const piece_count = (total_size - 1) / piece_length + 1;",
+        .new = "const piece_count = (total_size + piece_length - 1) / piece_length;",
     },
 }

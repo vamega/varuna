@@ -24,6 +24,8 @@ pub const PeerStore = struct {
     entries: Entries = .empty,
     /// No peer expires before this time.
     next_expiry: i64 = std.math.maxInt(i64),
+    /// No peer expires after this time (needed to detect backward clock jumps).
+    max_expiry: i64 = std.math.minInt(i64),
     announces: u64 = 0,
 
     /// Peers announce again after about 30 minutes.
@@ -67,6 +69,7 @@ pub const PeerStore = struct {
         const expires_at = now +| ttl_secs;
         self.announces += 1;
         self.next_expiry = @min(self.next_expiry, expires_at);
+        self.max_expiry = @max(self.max_expiry, expires_at);
         var entry: Entry = .{
             .info_hash = info_hash,
             .source = source,
@@ -178,9 +181,11 @@ pub const PeerStore = struct {
     /// tick may do it.
     pub fn sweep(self: *PeerStore, now: i64) void {
         const latest = now +| ttl_secs;
-        // The second case is a clock that was set back.
-        if (now < self.next_expiry and self.next_expiry <= latest) return;
+        // The second case is a clock that was set back; check max_expiry so
+        // an older peer's smaller expiry cannot hide a newer peer past `latest`.
+        if (now < self.next_expiry and self.max_expiry <= latest) return;
         self.next_expiry = std.math.maxInt(i64);
+        self.max_expiry = std.math.minInt(i64);
         var index = self.entries.len;
         while (index > 0) {
             index -= 1;
@@ -190,6 +195,7 @@ pub const PeerStore = struct {
                 self.remove(index);
             } else {
                 self.next_expiry = @min(self.next_expiry, expires_at.*);
+                self.max_expiry = @max(self.max_expiry, expires_at.*);
             }
         }
     }
@@ -361,6 +367,19 @@ test "peers expire after a clock that is set back" {
     try testing.expectEqual(1, store.hashCount());
     store.sweep(100 + PeerStore.ttl_secs);
     try testing.expectEqual(0, store.hashCount());
+}
+
+test "a newer peer is clamped on backward clock jump even when an older peer is within ttl" {
+    var store: PeerStore = .{};
+    defer store.deinit(testing.allocator);
+    // Peer 1 expires at 1000 + 1800 = 2800; Peer 2 expires at 2000 + 1800 = 3800.
+    try store.announce(testing.allocator, testHash(1), testPeer(1, 1), 1000);
+    try store.announce(testing.allocator, testHash(2), testPeer(2, 2), 2000);
+    // Clock jumps back to 1500 (`latest = 3300`). Peer 1 is <= 3300, but Peer 2 (3800) must clamp!
+    store.sweep(1500);
+    try testing.expectEqual(2, store.entries.len);
+    store.sweep(1500 + PeerStore.ttl_secs);
+    try testing.expectEqual(0, store.entries.len);
 }
 
 test "one sweep removes all peers that expired and no others" {

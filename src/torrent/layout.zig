@@ -293,7 +293,7 @@ pub fn build(allocator: std.mem.Allocator, source: *const metainfo.Metainfo) !La
             .end_piece_exclusive = if (file.length == 0)
                 @intCast(file_start / source.piece_length)
             else
-                @intCast((file_end + source.piece_length - 1) / source.piece_length),
+                @intCast((file_end - 1) / source.piece_length + 1),
             .path = file.path,
         };
 
@@ -329,7 +329,7 @@ fn buildV2(allocator: std.mem.Allocator, source: *const metainfo.Metainfo, total
         const file_pieces: u32 = if (file.length == 0)
             0
         else
-            @intCast((file.length + source.piece_length - 1) / source.piece_length);
+            @intCast((file.length - 1) / source.piece_length + 1);
 
         files[index] = .{
             .length = file.length,
@@ -363,8 +363,12 @@ fn computePieceCount(total_size: u64, piece_length: u32) !u32 {
     if (piece_length == 0) return error.InvalidPieceLength;
     if (total_size == 0) return error.EmptyTorrentData;
 
-    const piece_count = (total_size + piece_length - 1) / piece_length;
+    const piece_count = (total_size - 1) / piece_length + 1;
     return std.math.cast(u32, piece_count) orelse error.TooManyPieces;
+}
+
+test "computePieceCount rejects maxInt(u64) without wrapping" {
+    try std.testing.expectError(error.TooManyPieces, computePieceCount(std.math.maxInt(u64), 16384));
 }
 
 test "build layout for single file torrent" {
