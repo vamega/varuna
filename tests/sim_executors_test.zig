@@ -1370,7 +1370,7 @@ test "SOCKS5 sends HTTP destination names to an authenticated proxy" {
         .username = "user",
         .password = "pass",
     } });
-    defer executor.destroy();
+    defer executor.destroyAndDrain();
     var ok: Counter = .{};
     try submitTo(executor, &ok, "tracker.test", 80);
     executor.tick();
@@ -1495,7 +1495,7 @@ test "HTTP CONNECT carries the destination name and keeps credentials on the pro
         .username = "user",
         .password = "pass",
     } });
-    defer executor.destroy();
+    defer executor.destroyAndDrain();
     var ok: Counter = .{};
     try submitTo(executor, &ok, "tracker.test", 80);
     executor.tick();
