@@ -734,6 +734,15 @@ test "transferred totals, session bytes and active time survive pauses and resta
     try testing.expectEqual(.seeding, resumed_again.state);
     try testing.expectEqual(@as(i64, 15), resumed_again.time_active);
     try testing.expectEqual(@as(i64, 13), resumed_again.seeding_time);
+
+    // The startup check of a new torrent is running time too.
+    const partial = try Content.init(world.arena.allocator(), "partial");
+    _ = try daemon.sm.addTorrent(partial.metainfo, world.path("partial"), .{});
+    daemon.el.clock.advanceSecs(2);
+    try daemon.settle();
+    const partial_stats = try daemon.sm.getStats(&partial.hex);
+    try testing.expectEqual(.downloading, partial_stats.state);
+    try testing.expectEqual(@as(i64, 2), partial_stats.time_active);
 }
 
 test "bulk queue ordering and removals survive a restart" {

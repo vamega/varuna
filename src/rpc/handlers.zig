@@ -1,5 +1,4 @@
 const std = @import("std");
-const Clock = @import("../runtime/clock.zig").Clock;
 const StatusLog = @import("../runtime/status_log.zig");
 const server = @import("server.zig");
 const metrics = @import("metrics.zig");

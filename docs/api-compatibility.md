@@ -13,7 +13,7 @@ See the [native API use cases](native-api.md) for richer workflows and
 
 - Last run against qBittorrent 5.1.4 (WebAPI 2.11.4) with `qbittorrent-api` 2025.11.1. varuna reports the same two versions.
 - The client is `scripts/api_compat_client.py`. It uses the library, plus plain requests in the form that Sonarr, Radarr and qui send. Those three programs themselves were not run.
-- No torrent has peers in this check, so it does not compare speeds, peer lists, or the change from download to seed. `zig build test-swarm` moves real data.
+- No torrent has peers in this check, so it does not compare transfer speeds, peer lists, or the change from download to seed. It does compare an existing file's `completed`, `downloaded`, `downloaded_session` and `ratio`. `zig build test-swarm` and `zig build test-qbittorrent` move real data.
 
 ### Accepted differences
 

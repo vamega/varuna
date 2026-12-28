@@ -3370,8 +3370,8 @@ pub fn SessionManagerOf(comptime IO: type) type {
             const effective_ratio = self.effectiveRatioLimit(session);
             const effective_seeding_time = self.effectiveSeedingTimeLimit(session);
 
-            // Check ratio limit
-            if (effective_ratio >= 0.0 and stats.ratio >= effective_ratio) {
+            // An unreachable qBittorrent ratio (-1) is infinite and reaches any limit.
+            if (effective_ratio >= 0.0 and (stats.ratio == -1.0 or stats.ratio >= effective_ratio)) {
                 return if (self.max_ratio_act == 1) .remove else .pause;
             }
 
@@ -4475,6 +4475,10 @@ test "checkTorrentShareLimit ratio enforcement" {
     // Ratio below limit: no action
     var stats = Stats{ .state = .seeding, .progress = 1.0, .ratio = 1.5, .seeding_time = 0 };
     try std.testing.expectEqual(SessionManager.ShareLimitAction.none, sm.checkTorrentShareLimit(&session, stats));
+
+    // The unreachable sentinel (-1) is infinite and reaches any limit.
+    stats.ratio = -1.0;
+    try std.testing.expectEqual(SessionManager.ShareLimitAction.pause, sm.checkTorrentShareLimit(&session, stats));
 
     // Ratio at limit: should pause
     stats.ratio = 2.0;

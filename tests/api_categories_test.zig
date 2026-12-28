@@ -581,6 +581,17 @@ test "torrents info filters private stalled torrents before sorting a page" {
     try expectTorrentHashes(ctx.handle("GET", "/api/v2/torrents/info?filter=moving", ""), &.{moving});
 }
 
+test "torrents info sorts by active time in either direction" {
+    var ctx = TestCtx.init();
+    defer ctx.deinit();
+    const short = try ctx.insertTorrent("short.bin");
+    const long = try ctx.insertTorrent("long.bin");
+    ctx.sm.sessions.get(&short).?.active_ms = 5 * std.time.ms_per_s;
+    ctx.sm.sessions.get(&long).?.active_ms = 50 * std.time.ms_per_s;
+    try expectTorrentHashes(ctx.handle("GET", "/api/v2/torrents/info?sort=time_active", ""), &.{ short, long });
+    try expectTorrentHashes(ctx.handle("GET", "/api/v2/torrents/info?sort=time_active&reverse=true", ""), &.{ long, short });
+}
+
 test "torrents info stops after filling a filtered page and skips deleted rows during a stream" {
     const allocator = std.testing.allocator;
     var ctx = TestCtx.init();

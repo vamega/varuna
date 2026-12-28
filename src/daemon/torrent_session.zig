@@ -1199,6 +1199,10 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         /// Start a paused torrent, or retry one that stopped with an error.
         pub fn unpause(self: *Self) void {
             self.pause_requested = false;
+            if (self.state == .checking or self.state == .metadata_fetching) {
+                self.beginActive();
+                return;
+            }
             if (self.state != .paused and self.state != .@"error") return;
             self.start_job.cancel();
             self.stopInternal();

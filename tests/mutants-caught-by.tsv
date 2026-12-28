@@ -1,3 +1,6 @@
+active-time-includes-stops	src.root	daemon.torrent_session.test.active time counts running intervals and ignores stopped time
+active-time-not-saved	tests.all	restore_test.test.transferred totals, session bytes and active time survive pauses and restarts
+active-time-skips-checking	tests.all	restore_test.test.transferred totals, session bytes and active time survive pauses and restarts
 add-ignores-deletions-of-the-last-run	tests.all	restore_test.test.a torrent added right after a start waits for the deletions of the last run
 add-trackers-splits-url-escape	tests.all	api_tracker_edits_test.test.tracker form separators preserve escapes inside URLs
 add-uses-files-being-deleted	tests.all	restore_test.test.a torrent can be added again while its old files are being deleted
@@ -221,6 +224,7 @@ dns-warning-misses-address	src.root	io.dns.test.system DNS warns only for a torr
 download-cache-exceeds-byte-limit	src.root	io.downloading_piece.test.download pool limits idle payloads in bytes and slots and matches exact lengths
 download-cache-kept-when-seeding	tests.all	peer_rules_test.test.download pool reuses a written payload then drains when seeding
 download-cache-misses-reuse	tests.all	peer_rules_test.test.download pool reuses a written payload then drains when seeding
+download-counts-verified-bytes	src.root	daemon.torrent_session.test.transfer counters preserve transferred bytes and separate session totals
 download-dials-all-over-utp-first	tests.all	magnet_test.test.a peer that gave the metadata over uTP is dialed over uTP first for the download
 download-forgets-who-has-utp	tests.all	magnet_test.test.a peer that gave the metadata over uTP is dialed over uTP first for the download
 download-keeps-cold-capacity	src.root	io.downloading_piece.test.download pool trims only capacity unused over a full interval
@@ -275,6 +279,7 @@ full-disk-not-noticed	tests.all	restore_test.test.files are deleted although the
 full-pipeline-for-one-token	tests.all	peer_rules_test.test.the download limit holds requests back
 full-ring-stops-tick	tests.all	io_backend_parity_test.test.RealIO ticks with a full submission queue
 given-up-move-repeated	tests.all	restore_test.test.the next start does not repeat a move that was given up
+global-ratio-zero-upload	src.root	rpc.sync.test.global ratio is a string and is - without downloads or uploads
 goodbye-leaves-the-announce-behind	tests.all	magnet_test.test.a tracker does not hear of a torrent that goes before it was announced
 goodbye-without-announce	tests.all	magnet_test.test.a tracker does not hear of a torrent that goes before it was announced
 half-open-counted-off-twice	tests.all	peer_rules_test.test.a failed connect is no longer half-open, but the others still are
@@ -528,6 +533,7 @@ queued-unmap-does-not-wait	tests.all	io_backend_parity_test.test.a larger mappin
 quick-start-loses-dht-turn	tests.all	restore_test.test.a restart goes on with the DHT searches where the last run ended
 ratelimit-drops-fraction	src.root	io.rate_limiter.test.frequent refills give the configured rate
 ratelimit-uncapped	src.root	io.rate_limiter.test.an idle bucket holds no more than one second of credit
+ratio-ignores-verified-fallback	src.root	daemon.torrent_session.test.qBittorrent share ratio uses the verified fallback and reports unreachable
 real-io-tick-ends-on-signal	src.root	io.real_io.test.RealIO keeps waiting when a signal interrupts the wait
 real-io-tick-inside-callback-unchecked	src.root	io.real_io.test.RealIO panics when a callback calls tick
 real-io-wakeup-ends-batch-without-memory	src.root	io.real_io.test.RealIO dispatches a whole batch when it has no memory for pool results
@@ -603,6 +609,7 @@ send-has-too-many-parts	src.root	io.seed_handler.test.one send has no more parts
 sequential-skips-for-good	src.root	torrent.piece_tracker.test.sequential mode comes back to pieces that the last peer did not have
 serve-incomplete-piece	tests.all	peer_rules_test.test.a piece we have not verified is never served
 serve-past-piece-end	src.root	io.seed_handler.test.the last block of a v2 file is served with its padding
+session-downloaded-includes-baseline	src.root	daemon.torrent_session.test.transfer counters preserve transferred bytes and separate session totals
 short-bitfield-accepted	src.root	io.utp_handler.test.uTP body delivery does not re-arm a slot removed by message processing
 short-handshake-send-not-finished	tests.all	peer_rules_test.test.the upload limit delays answers, and peers take turns
 short-unchecked-file-is-disk-error	tests.all	restore_test.test.a wrong piece of a torrent added with skip_checking is never sent and leads to a check
@@ -712,7 +719,6 @@ tracker-requests-in-one-pass	src.root	daemon.session_manager.test.torrents that 
 tracker-shares-scrape-counts	tests.all	sim_executors_test.test.public tracker rows attribute announces and scrapes to their own URLs
 tracker-shutdown-skips-http	tests.all	sim_executors_test.test.tracker shutdown drains a stalled connect after DNS without another event loop tick
 tracker-shutdown-skips-udp	tests.all	sim_executors_test.test.tracker shutdown drains a stalled connect after DNS without another event loop tick
-transfer-caps-downloaded-at-verified	src.root	daemon.torrent_session.test.transfer counters preserve verified, restored and current bytes through stop
 trust-penalty-1	src.root	io.peer_policy.test.penalizePeerTrust decrements trust_points by 2 and increments hashfails
 two-sends-per-peer	tests.all	disk_failure_test.test.a download that ends during a recheck is announced as completed
 udp-option-on-the-stack	src.root	io.event_loop.test.the option of the UDP socket outlives a tick error
