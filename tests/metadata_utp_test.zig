@@ -23,10 +23,14 @@ const info = "d6:lengthi8000e4:name1:f12:piece lengthi4e6:pieces40000:" ++ @as([
 
 /// The same for a torrent with only a v2 hash: 600 files of one piece.
 const info_v2 = "d9:file treed" ++ files: {
+    const entry_len = "3:000d0:d6:lengthi5e11:pieces root32:".len + 32 + "ee".len;
     @setEvalBranchQuota(100_000);
-    var files: []const u8 = "";
-    for (100..700) |i| files = files ++ "3:" ++ [3]u8{ '0' + i / 100, '0' + i / 10 % 10, '0' + i % 10 } ++ "d0:d6:lengthi5e11:pieces root32:" ++ @as([32]u8, @splat('r')) ++ "ee";
-    break :files files;
+    var buf: [600 * entry_len]u8 = undefined;
+    for (100..700, 0..) |i, idx| {
+        const entry = "3:" ++ [3]u8{ '0' + i / 100, '0' + i / 10 % 10, '0' + i % 10 } ++ "d0:d6:lengthi5e11:pieces root32:" ++ @as([32]u8, @splat('r')) ++ "ee";
+        buf[idx * entry_len ..][0..entry_len].* = entry.*;
+    }
+    break :files buf;
 } ++ "e12:meta versioni2e4:name1:f12:piece lengthi16384ee";
 
 const home = net.Address.initIp4(.{ 10, 0, 0, 1 }, 1000);

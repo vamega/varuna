@@ -30,6 +30,9 @@ const LeftOut = struct {
 /// Their programs are compiled by the check `programs` all the same.
 const left_out = [_]LeftOut{
     .{ .reason = "a part of `zig build test`, for focused runs", .steps = &.{
+        "test-unit",
+        "test-int",
+        "test-fast",
         "test-importer",
         "test-api",
         "test-backends",

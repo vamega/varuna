@@ -385,13 +385,20 @@ pub fn build(b: *std.Build) void {
     }
 
     // ── Tests ─────────────────────────────────────────────
+    const skip_properties = b.option(
+        bool,
+        "skip-properties",
+        "Skip property tests inside `zig build test` (used by `verify`, which runs `test-properties` separately with more cases)",
+    ) orelse false;
+    const is_filtered = test_filters.len > 0;
+
     const mod_tests = b.addTest(.{ .root_module = varuna_mod, .filters = test_filters });
     const run_mod_tests = b.addRunArtifact(mod_tests);
 
-    const daemon_tests = b.addTest(.{ .root_module = daemon_exe.root_module });
-    const run_daemon_tests = b.addRunArtifact(daemon_tests);
+    const test_unit_step = b.step("test-unit", "Run inline unit tests in src/ only (supports -Dtest-filter)");
+    test_unit_step.dependOn(&run_mod_tests.step);
 
-    const test_step = b.step("test", "Run the full test suite");
+    const test_step = b.step("test", "Run the full test suite (or filtered src/ + tests/ when -Dtest-filter is set)");
     test_step.dependOn(&run_mod_tests.step);
 
     // Every file in `tests/`, in one program. The per-file steps below exist for
@@ -433,6 +440,11 @@ pub fn build(b: *std.Build) void {
 
     const run_combined_tests = b.addRunArtifact(combined_tests);
     run_combined_tests.setCwd(b.path("."));
+    const test_int_step = b.step("test-int", "Run combined integration tests in tests/all.zig only (supports -Dtest-filter)");
+    test_int_step.dependOn(&run_combined_tests.step);
+    const test_fast_step = b.step("test-fast", "Run src/ unit tests and tests/all.zig without property tests or whole-daemon simulation");
+    test_fast_step.dependOn(&run_mod_tests.step);
+    test_fast_step.dependOn(&run_combined_tests.step);
     test_step.dependOn(&run_combined_tests.step);
 
     // Phase 2 importer tests use synthetic files and SQLite only. Keeping a
@@ -451,13 +463,12 @@ pub fn build(b: *std.Build) void {
     importer_tests.root_module.addOptions("sim_options", few_seeds);
     const test_importer_step = b.step("test-importer", "Run synthetic offline collection importer tests only");
     test_importer_step.dependOn(&b.addRunArtifact(importer_tests).step);
-    test_step.dependOn(&run_daemon_tests.step);
     properties.add(b, .{
         .target = target,
         .optimize = optimize,
         .varuna_import = &varuna_import,
         .test_filters = test_filters,
-        .test_step = test_step,
+        .test_step = if (is_filtered or skip_properties) null else test_step,
     });
 
     // The SHA-1 assembly and its CPU detection depend on the optimize mode, on
@@ -502,11 +513,11 @@ pub fn build(b: *std.Build) void {
     const test_delete_job_step = b.step("test-delete-job", "Run focused DeleteJob data-removal tests");
     test_delete_job_step.dependOn(&run_delete_job_tests.step);
 
-    const automation_tests = b.addTest(.{ .root_module = automation_exe.root_module });
+    const automation_tests = b.addTest(.{ .root_module = automation_exe.root_module, .filters = test_filters });
     const run_automation_tests = b.addRunArtifact(automation_tests);
     const test_automation_step = b.step("test-automation", "Run automation harness unit tests");
     test_automation_step.dependOn(&run_automation_tests.step);
-    test_step.dependOn(&run_automation_tests.step);
+    if (!is_filtered) test_step.dependOn(&run_automation_tests.step);
 
     // Runs every time. As a unit test it would come from the cache after a change
     // to one of the files that the mutants edit.
@@ -514,7 +525,7 @@ pub fn build(b: *std.Build) void {
     check_mutants.addArgs(&.{ "mutants", "--check" });
     check_mutants.setCwd(b.path("."));
     check_mutants.has_side_effects = true;
-    test_step.dependOn(&check_mutants.step);
+    if (!is_filtered) test_step.dependOn(&check_mutants.step);
 
     const ctl_tests = b.addTest(.{
         .root_module = b.createModule(.{
@@ -523,11 +534,12 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .imports = &varuna_import,
         }),
+        .filters = test_filters,
     });
     const run_ctl_tests = b.addRunArtifact(ctl_tests);
     const test_ctl_step = b.step("test-ctl", "Run varuna-ctl focused tests");
     test_ctl_step.dependOn(&run_ctl_tests.step);
-    test_step.dependOn(&run_ctl_tests.step);
+    if (!is_filtered) test_step.dependOn(&run_ctl_tests.step);
 
     const dht_source_tests = b.addTest(.{
         .root_module = varuna_mod,
@@ -954,7 +966,7 @@ pub fn build(b: *std.Build) void {
     if (can_exec_kqueue_posix_io_tests) {
         const run_kqueue_posix_io_inline_tests = b.addRunArtifact(kqueue_posix_io_inline_tests);
         test_kqueue_posix_io_step.dependOn(&run_kqueue_posix_io_inline_tests.step);
-        test_step.dependOn(&run_kqueue_posix_io_inline_tests.step);
+        if (!is_filtered) test_step.dependOn(&run_kqueue_posix_io_inline_tests.step);
     } else {
         test_kqueue_posix_io_step.dependOn(&kqueue_posix_io_inline_tests.step);
     }
@@ -1006,7 +1018,7 @@ pub fn build(b: *std.Build) void {
     if (can_exec_kqueue_mmap_io_tests) {
         const run_kqueue_mmap_io_inline_tests = b.addRunArtifact(kqueue_mmap_io_inline_tests);
         test_kqueue_mmap_io_step.dependOn(&run_kqueue_mmap_io_inline_tests.step);
-        test_step.dependOn(&run_kqueue_mmap_io_inline_tests.step);
+        if (!is_filtered) test_step.dependOn(&run_kqueue_mmap_io_inline_tests.step);
     } else {
         test_kqueue_mmap_io_step.dependOn(&kqueue_mmap_io_inline_tests.step);
     }
@@ -1616,7 +1628,7 @@ pub fn build(b: *std.Build) void {
         const sim_short_cmd = b.addRunArtifact(sim_daemon_exe);
         sim_short_cmd.addArgs(&.{ "--seeds", "462,634,376,110,132,16,823,892,713,957,102,3,960,38,177,9,10,66,57,2,5,19,78,100,663,1142,1938,1342,2024", "--jobs", "4", "--twice", "--require" });
         b.step("test-sim-daemon", "Simulate whole daemons with a few fixed seeds").dependOn(&sim_short_cmd.step);
-        test_step.dependOn(&sim_short_cmd.step);
+        if (!is_filtered) test_step.dependOn(&sim_short_cmd.step);
 
         const sim_long_cmd = b.addRunArtifact(sim_daemon_exe);
         sim_long_cmd.addArgs(&.{ "--seeds", "1..1000000", "--minutes", "10", "--require", "--keep-going" });

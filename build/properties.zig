@@ -10,7 +10,8 @@ pub const Options = struct {
     optimize: std.lang.Optimize,
     varuna_import: []const std.Build.Module.Import,
     test_filters: []const []const u8,
-    test_step: *std.Build.Step,
+    /// When non-null, wires property tests into the parent `test` step.
+    test_step: ?*std.Build.Step,
 };
 
 pub fn add(b: *std.Build, options: Options) void {
@@ -49,15 +50,19 @@ pub fn add(b: *std.Build, options: Options) void {
     // New inputs in each run, not the result of the last one.
     run.has_side_effects = true;
     step.dependOn(&run.step);
-    options.test_step.dependOn(&run.step);
+    if (options.test_step) |ts| ts.dependOn(&run.step);
 }
 
 fn skip(b: *std.Build, options: Options, step: *std.Build.Step, reason: []const u8) void {
     // `verify` takes a line that starts with SKIPPED for the whole step.
-    for ([_]*std.Build.Step{ step, options.test_step }, [_][]const u8{ "", "  " }) |parent, indent| {
-        const echo = b.addSystemCommand(&.{ "echo", b.fmt("{s}SKIPPED the property tests: {s}.", .{ indent, reason }) });
-        echo.stdio = .inherit;
-        echo.has_side_effects = true;
-        parent.dependOn(&echo.step);
+    const echo_step = b.addSystemCommand(&.{ "echo", b.fmt("SKIPPED the property tests: {s}.", .{reason}) });
+    echo_step.stdio = .inherit;
+    echo_step.has_side_effects = true;
+    step.dependOn(&echo_step.step);
+    if (options.test_step) |ts| {
+        const echo_test = b.addSystemCommand(&.{ "echo", b.fmt("  SKIPPED the property tests: {s}.", .{reason}) });
+        echo_test.stdio = .inherit;
+        echo_test.has_side_effects = true;
+        ts.dependOn(&echo_test.step);
     }
 }

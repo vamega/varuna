@@ -1364,24 +1364,30 @@ fn runSetupWorktree(shell: *Shell, args: []const []const u8) !void {
     const worktree_abs = try fs.cwd().realpathAlloc(shell.arena.allocator(), args[0]);
     if (std.mem.eql(u8, worktree_abs, shell.root)) return error.RefusingMainCheckout;
 
-    try shell.exec(&.{ "git", "submodule", "update", "--init", "--depth", "1", "vendor/boringssl", "vendor/c-ares" }, .{ .cwd = worktree_abs });
+    for ([_][]const u8{ "vendor/boringssl", "vendor/c-ares" }) |submod| {
+        const main_submod = try shell.path(&.{ shell.root, submod });
+        const main_modules_dir = try shell.path(&.{ shell.root, ".git", "modules", submod });
+        const main_shallow = try shell.path(&.{ main_modules_dir, "shallow" });
+        // Borrow objects locally from the primary checkout when it has a
+        // non-shallow submodule clone (git refuses --reference on shallow repos).
+        if (pathExists(main_submod) and pathExists(main_modules_dir) and !pathExists(main_shallow)) {
+            try shell.exec(&.{ "git", "submodule", "update", "--init", "--depth", "1", "--reference", main_submod, submod }, .{ .cwd = worktree_abs });
+        } else {
+            try shell.exec(&.{ "git", "submodule", "update", "--init", "--depth", "1", submod }, .{ .cwd = worktree_abs });
+        }
+    }
 
     const ref_path = try shell.path(&.{ worktree_abs, "reference-codebases" });
     if (pathExists(ref_path) and !isSymlink(ref_path)) shell.removeTree(ref_path);
     if (!isSymlink(ref_path)) try fs.cwd().symLink(try shell.path(&.{ shell.root, "reference-codebases" }), ref_path, .{});
 
-    try shell.makePath(try shell.path(&.{ shell.root, ".zig-cache" }));
+    // Keep `.zig-cache` per-worktree (never symlinked to main): parallel
+    // worktrees otherwise contend on Zig cache locks and collide on `.zig-cache/tmp`.
     const cache_path = try shell.path(&.{ worktree_abs, ".zig-cache" });
     if (isSymlink(cache_path)) {
-        var buf: [fs.max_path_bytes]u8 = undefined;
-        const target = fs.cwd().readLink(cache_path, &buf) catch "";
-        if (!std.mem.eql(u8, target, try shell.path(&.{ shell.root, ".zig-cache" }))) {
-            try fs.cwd().deleteFile(cache_path);
-        }
-    } else if (pathExists(cache_path)) {
-        shell.removeTree(cache_path);
+        try fs.cwd().deleteFile(cache_path);
     }
-    if (!isSymlink(cache_path)) try fs.cwd().symLink(try shell.path(&.{ shell.root, ".zig-cache" }), cache_path, .{});
+    try shell.makePath(cache_path);
 
     const ls = try shell.execCapture(&.{ "git", "ls-files", "-s", "reference-codebases" }, .{ .cwd = worktree_abs });
     defer ls.deinit(shell.allocator);
@@ -1408,7 +1414,6 @@ fn runSetupWorktree(shell: *Shell, args: []const []const u8) !void {
     const exclude_path = std.mem.trim(u8, exclude.stdout, " \t\r\n");
     try ensureParentDir(shell, exclude_path);
     try ensureFileContainsLine(shell, exclude_path, "/reference-codebases");
-    try ensureFileContainsLine(shell, exclude_path, "/.zig-cache");
 
     printReport("worktree ready: {s}\n", .{worktree_abs});
 }
