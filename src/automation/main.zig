@@ -763,14 +763,33 @@ fn runSwarm(shell: *Shell, config: SwarmConfig) !SwarmResult {
 /// The torrent is complete. Nothing was downloaded twice; only with several
 /// sources, the endgame may waste a little.
 fn expectReceivedOnce(shell: *Shell, port: u16, sid: []const u8, label: []const u8, sources: usize) !void {
-    thread.sleep(std.time.ns_per_s); // for what is still on its way
-    const snapshots = try apiTorrentSnapshots(shell, port, sid);
-    defer freeSnapshots(shell.allocator, snapshots);
-    if (snapshots.len != 1) return error.UnexpectedJson;
-    const got = snapshots[0];
-    printReport("{s}: downloaded {d} + wasted {d} of {d} bytes\n", .{ label, got.downloaded, got.wasted, got.total_size });
-    const allowed = if (sources > 1) got.total_size / 10 else 0;
-    if (got.downloaded != got.total_size or got.wasted > allowed) return error.WrongByteCount;
+    const deadline_ms = harness.wallMilliTimestamp() + 5 * std.time.ms_per_s;
+    var poll_ms: u64 = 25;
+    var downloaded: u64 = 0;
+    var wasted: u64 = 0;
+    var total_size: u64 = 0;
+    while (true) {
+        const snapshots = try apiTorrentSnapshots(shell, port, sid);
+        defer freeSnapshots(shell.allocator, snapshots);
+        if (snapshots.len != 1) return error.UnexpectedJson;
+        const got = snapshots[0];
+        downloaded = got.downloaded;
+        wasted = got.wasted;
+        total_size = got.total_size;
+        const settled = std.mem.eql(u8, got.state, "stalledUP") or
+            std.mem.eql(u8, got.state, "uploading") or
+            std.mem.eql(u8, got.state, "forcedUP") or
+            std.mem.eql(u8, got.state, "stoppedUP");
+        if (settled and downloaded >= total_size) break;
+        const now_ms = harness.wallMilliTimestamp();
+        if (now_ms >= deadline_ms) break;
+        const left_ms: u64 = @intCast(deadline_ms - now_ms);
+        thread.sleep(@min(poll_ms, left_ms) * std.time.ns_per_ms);
+        poll_ms = @min(poll_ms * 2, 100);
+    }
+    printReport("{s}: downloaded {d} + wasted {d} of {d} bytes\n", .{ label, downloaded, wasted, total_size });
+    const allowed = if (sources > 1) total_size / 10 else 0;
+    if (downloaded != total_size or wasted > allowed) return error.WrongByteCount;
 }
 
 fn parseRealConfig(shell: *Shell, args: []const []const u8) !ParsedRealConfig {
@@ -1847,7 +1866,12 @@ fn runWebSeed(shell: *Shell, args: []const []const u8) !void {
         defer tracker.stop();
 
         try apiPostForm(shell, api_port, sid, "/api/v2/app/setPreferences", try shell.fmt("json={{\"web_seed_max_request_bytes\":{d}}}", .{scenario.max_request}));
-        shell.exec(&.{ "curl", "-s", try shell.fmt("http://127.0.0.1:{d}/_reset", .{web_seed_port}) }, .{}) catch {};
+        const reset_reply = try shell.execCapture(&.{ "curl", "-fsS", try shell.fmt("http://127.0.0.1:{d}/_reset", .{web_seed_port}) }, .{});
+        defer reset_reply.deinit(shell.allocator);
+        if (std.mem.indexOf(u8, reset_reply.stdout, "\"reset\"") == null) {
+            printReport("unexpected web-seed /_reset response: {s}\n", .{reset_reply.stdout});
+            return error.UnexpectedJson;
+        }
         try apiPostTorrent(shell, api_port, sid, torrent, try urlEncode(shell, download_root));
         try waitForFirstTorrentComplete(shell, api_port, sid, 120);
         try expectReceivedOnce(shell, api_port, sid, scenario.name, 1);

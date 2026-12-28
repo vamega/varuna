@@ -439,16 +439,21 @@ pub fn apiPostTorrentMultipart(shell: *Shell, host: []const u8, port: u16, sid: 
 }
 
 pub fn waitForFirstTorrentComplete(shell: *Shell, port: u16, sid: []const u8, timeout_seconds: u64) !void {
-    const deadline = wallTimestamp() + @as(i64, @intCast(timeout_seconds));
+    const deadline_ms = wallMilliTimestamp() + @as(i64, @intCast(timeout_seconds)) * std.time.ms_per_s;
+    var poll_ms: u64 = 50;
     var progress: f64 = 0;
-    while (wallTimestamp() < deadline) {
+    while (true) {
         const snapshots = try apiTorrentSnapshots(shell, port, sid);
         defer freeSnapshots(shell.allocator, snapshots);
         if (snapshots.len > 0) {
             progress = snapshots[0].progress;
             if (progress >= 1.0) return;
         }
-        thread.sleep(std.time.ns_per_s);
+        const now_ms = wallMilliTimestamp();
+        if (now_ms >= deadline_ms) break;
+        const remaining_ms: u64 = @intCast(deadline_ms - now_ms);
+        thread.sleep(@min(poll_ms, remaining_ms) * std.time.ns_per_ms);
+        poll_ms = @min(poll_ms * 2, 250);
     }
     printReport("timed out waiting for seeder to become complete (progress={d:.4})\n", .{progress});
     return error.Timeout;
@@ -597,6 +602,22 @@ pub fn deleteAllTorrents(shell: *Shell, port: u16, sid: []const u8) !void {
     defer freeSnapshots(shell.allocator, snapshots);
     for (snapshots) |snapshot| {
         try apiPostForm(shell, port, sid, "/api/v2/torrents/delete", try shell.fmt("hashes={s}&deleteFiles=true", .{snapshot.hash}));
+    }
+    if (snapshots.len == 0) return;
+    const deadline_ms = wallMilliTimestamp() + 20 * std.time.ms_per_s;
+    var poll_ms: u64 = 25;
+    while (true) {
+        const remaining = try apiTorrentSnapshots(shell, port, sid);
+        defer freeSnapshots(shell.allocator, remaining);
+        if (remaining.len == 0) return;
+        const now_ms = wallMilliTimestamp();
+        if (now_ms >= deadline_ms) {
+            printReport("timed out waiting for {d} deleted torrent(s) to clear\n", .{remaining.len});
+            return error.Timeout;
+        }
+        const left_ms: u64 = @intCast(deadline_ms - now_ms);
+        thread.sleep(@min(poll_ms, left_ms) * std.time.ns_per_ms);
+        poll_ms = @min(poll_ms * 2, 200);
     }
 }
 
