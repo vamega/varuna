@@ -220,6 +220,7 @@ When adding daemon I/O, use the ring or event loop and run `zig build test-sysca
 See [docs/io_uring_static_violation_analysis.md](docs/io_uring_static_violation_analysis.md) for the static analysis of current and historical violations.
 
 ## Key Docs
+- [Transfer accounting](progress-reports/2026-12-28-transfer-accounting.md) - wire bytes vs verified bytes, daemon-run session totals, qBittorrent share ratios and persisted monotonic active time
 - [Adversarial review fixes and piece-count caps](progress-reports/2026-12-27-astra-review-fixes.md) - torrent creator double-free/double-join, `max_piece_count` cap, overflow-safe bitfields, refcounted abandoned storage waits, and IPv6 DHT reply budgeting
 - [Event loop pools and refcounted seed cache](progress-reports/2026-12-27-event-loop-pools-lifetimes.md) - TLC-verified refcounted queued seed responses, deferred UDP listener start, off-stack `SO_RCVBUF`, typed `MessageBufferPool` handles, and Z3-verified pool guards
 - [I/O backend and storage wait safety](progress-reports/2026-12-27-io-backend-safety.md) - `RealIO.tick` `EINTR`/CQE fixes, ticket-ordered mmap unmaps, epoll OOM rollback, threadpool DNS job refs, and typed file owners

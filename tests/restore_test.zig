@@ -90,7 +90,7 @@ const World = struct {
         defer _ = sqlite.sqlite3_close(db);
         const lists = [_][]const u8{
             "info_hash, added_on, magnet, name, save_path, move_target, run_state, error_message, needs_recheck, unverified_pieces, " ++
-                "files_created, sequential_download, first_last_piece_prio, super_seeding, file_priorities, seeding_time, last_activity FROM torrents",
+                "files_created, sequential_download, first_last_piece_prio, super_seeding, file_priorities, seeding_time, active_time, last_activity FROM torrents",
             "info_hash, bytes FROM torrent_metainfo",
             "info_hash, category FROM torrent_categories",
             "info_hash, tag FROM torrent_tags",
@@ -638,6 +638,102 @@ test "seeding time checkpoints idle seeds before a crash" {
     daemon.el.clock = .simAtSecs(varuna.runtime.Clock.realClock().now() + 86400);
     try daemon.settle();
     try testing.expectEqual(300, (try daemon.sm.getStats(&content.hex)).seeding_time);
+}
+
+test "transferred totals, session bytes and active time survive pauses and restarts" {
+    var world = try World.init();
+    defer world.deinit();
+    const content = try Content.init(world.arena.allocator(), "accounting");
+    const hash = &content.hex;
+    const total_size = files_per_torrent * file_size;
+    const start = varuna.runtime.Clock.realClock().now();
+    var daemon = try Daemon.start(&world);
+    daemon.el.clock = .simAtSecs(start);
+    try daemon.addSeed(&world, content, "data", .{});
+
+    // The files were on disk already: they count as completed, not transferred.
+    const imported = try daemon.sm.getStats(hash);
+    try testing.expectEqual(.seeding, imported.state);
+    try testing.expectEqual(@as(u64, total_size), imported.bytes_downloaded);
+    try testing.expectEqual(@as(u64, 0), imported.total_downloaded);
+    try testing.expectEqual(@as(u64, 0), imported.session_downloaded);
+    try testing.expectEqual(@as(u64, 0), imported.total_uploaded);
+    try testing.expectEqual(@as(u64, 0), imported.session_uploaded);
+    try testing.expectEqual(@as(f64, 0), imported.ratio);
+    try testing.expectEqual(@as(i64, 0), imported.time_active);
+
+    // A live check is running time but not seeding time.
+    try daemon.sm.forceRecheck(hash);
+    daemon.el.clock.advanceSecs(2);
+    try daemon.settle();
+    const checked = try daemon.sm.getStats(hash);
+    try testing.expectEqual(@as(i64, 2), checked.time_active);
+    try testing.expectEqual(@as(i64, 0), checked.seeding_time);
+
+    daemon.el.clock.advanceSecs(5);
+    const session = try daemon.get(content);
+    const tid = session.torrent_id_in_shared orelse return error.TorrentNotAttached;
+    daemon.el.accountTorrentBytes(tid, 1000, 2000);
+    const active = try daemon.sm.getStats(hash);
+    try testing.expectEqual(@as(u64, 1000), active.total_downloaded);
+    try testing.expectEqual(@as(u64, 2000), active.total_uploaded);
+    try testing.expectEqual(@as(u64, 1000), active.session_downloaded);
+    try testing.expectEqual(@as(u64, 2000), active.session_uploaded);
+    try testing.expectApproxEqAbs(@as(f64, 2.0), active.ratio, 0.0001);
+    try testing.expectEqual(@as(i64, 7), active.time_active);
+    try testing.expectEqual(@as(i64, 5), active.seeding_time);
+
+    try daemon.sm.pauseTorrent(hash);
+    try daemon.settle();
+    daemon.el.clock.advanceSecs(60);
+    try daemon.settle();
+    const paused = try daemon.sm.getStats(hash);
+    try testing.expectEqual(.paused, paused.state);
+    try testing.expectEqual(@as(i64, 7), paused.time_active);
+    try testing.expectEqual(@as(u64, 1000), paused.total_downloaded);
+    try testing.expectEqual(@as(u64, 1000), paused.session_downloaded);
+
+    try daemon.sm.resumeTorrent(hash);
+    try daemon.settle();
+    daemon.el.clock.advanceSecs(5);
+    const resumed = try daemon.get(content);
+    const resumed_tid = resumed.torrent_id_in_shared orelse return error.TorrentNotAttached;
+    daemon.el.accountTorrentBytes(resumed_tid, 300, 400);
+    try daemon.sm.pauseTorrent(hash);
+    try daemon.settle();
+    const after_resume = try daemon.sm.getStats(hash);
+    try testing.expectEqual(@as(i64, 12), after_resume.time_active);
+    try testing.expectEqual(@as(i64, 10), after_resume.seeding_time);
+    try testing.expectEqual(@as(u64, 1300), after_resume.total_downloaded);
+    try testing.expectEqual(@as(u64, 2400), after_resume.total_uploaded);
+    // Session bytes accumulate within a daemon run, across pause/resume.
+    try testing.expectEqual(@as(u64, 1300), after_resume.session_downloaded);
+    try testing.expectEqual(@as(u64, 2400), after_resume.session_uploaded);
+    daemon.stop();
+
+    daemon = try Daemon.start(&world);
+    defer daemon.stop();
+    daemon.el.clock = .simAtSecs(start + 86400);
+    try daemon.settle();
+    const restored = try daemon.sm.getStats(hash);
+    try testing.expectEqual(.paused, restored.state);
+    try testing.expectEqual(@as(u64, total_size), restored.bytes_downloaded);
+    try testing.expectEqual(@as(u64, 1300), restored.total_downloaded);
+    try testing.expectEqual(@as(u64, 2400), restored.total_uploaded);
+    // A new daemon run starts its session counters at zero again.
+    try testing.expectEqual(@as(u64, 0), restored.session_downloaded);
+    try testing.expectEqual(@as(u64, 0), restored.session_uploaded);
+    try testing.expectApproxEqAbs(@as(f64, 2400.0 / 1300.0), restored.ratio, 0.0001);
+    // Downtime does not count as active time, and active time is kept whole.
+    try testing.expectEqual(@as(i64, 12), restored.time_active);
+    try testing.expectEqual(@as(i64, 10), restored.seeding_time);
+    try daemon.sm.resumeTorrent(hash);
+    try daemon.settle();
+    daemon.el.clock.advanceSecs(3);
+    const resumed_again = try daemon.sm.getStats(hash);
+    try testing.expectEqual(.seeding, resumed_again.state);
+    try testing.expectEqual(@as(i64, 15), resumed_again.time_active);
+    try testing.expectEqual(@as(i64, 13), resumed_again.seeding_time);
 }
 
 test "bulk queue ordering and removals survive a restart" {

@@ -2076,6 +2076,9 @@ pub fn SessionManagerOf(comptime IO: type) type {
             ul_speed: u64 = 0,
             dl_data: u64 = 0,
             ul_data: u64 = 0,
+            /// Bytes transferred this daemon run (the session totals).
+            dl_session: u64 = 0,
+            ul_session: u64 = 0,
             dl_limit: u64 = 0,
             ul_limit: u64 = 0,
             dht_nodes: usize = 0,
@@ -2087,6 +2090,8 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 self.ul_speed += counters.upload_speed;
                 self.dl_data += counters.total_downloaded;
                 self.ul_data += counters.total_uploaded;
+                self.dl_session += counters.session_downloaded;
+                self.ul_session += counters.session_uploaded;
             }
         };
 
@@ -2337,6 +2342,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             });
             session.start();
             session.pause_requested = stopped;
+            if (stopped) session.dropActiveInterval();
         }
 
         // ── Queue management ─────────────────────────────────
@@ -3454,6 +3460,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 const session = self.active_scan.next(&self.sessions) orelse break;
                 // Also a magnet link that nobody has the metadata for.
                 session.noteDhtSearch(self.allocator, &self.unsaved_dht_searches);
+                session.saveActiveTime(.periodic);
                 if (session.state != .downloading and session.state != .seeding) continue;
                 session.noteActivity();
                 if (session.state == .seeding) session.saveSeedingTime(.periodic);
@@ -3486,6 +3493,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             while (iter.next()) |entry| {
                 const session = entry.*;
                 session.noteDhtSearch(self.allocator, &self.unsaved_dht_searches);
+                session.saveActiveTime(.now);
                 if (session.state != .downloading and session.state != .seeding) continue;
                 if (session.state == .seeding) session.saveSeedingTime(.now);
                 session.persistNewCompletions();
@@ -3781,6 +3789,11 @@ pub fn SessionManagerOf(comptime IO: type) type {
             bytes_uploaded: u64,
             total_downloaded: u64,
             total_uploaded: u64,
+            /// Transferred bytes this daemon run.
+            session_downloaded: u64 = 0,
+            session_uploaded: u64 = 0,
+            /// Monotonic active seconds (not stopped/paused/offline).
+            time_active: i64 = 0,
             total_wasted: u64,
             sequential_download: bool,
             is_private: bool,
@@ -3862,6 +3875,9 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 .bytes_uploaded = stats.bytes_uploaded,
                 .total_downloaded = stats.total_downloaded,
                 .total_uploaded = stats.total_uploaded,
+                .session_downloaded = stats.session_downloaded,
+                .session_uploaded = stats.session_uploaded,
+                .time_active = stats.time_active,
                 .total_wasted = stats.total_wasted,
                 .sequential_download = stats.sequential_download,
                 .is_private = stats.is_private,

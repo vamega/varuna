@@ -5,6 +5,8 @@ Update it whenever a milestone lands, the near-term backlog changes, or a new op
 
 ## Done
 
+- [WebAPI transfer accounting](progress-reports/2026-12-28-transfer-accounting.md). `downloaded` counts payload bytes transferred over the wire, `completed` counts wanted verified bytes, session totals start at zero on each daemon run and accumulate across pause/resume, share ratios follow qBittorrent's verified-size fallback, and monotonic `time_active` persists in resume schema v7 while stopped, queued, errored and offline time are excluded.
+
 - [Memory safety audit, formal verification, and hardening](progress-reports/2026-12-27-astra-review-fixes.md) across seven worktree batches (backed by TLA+/TLC model checking, Z3 SMT proofs, Valgrind C FFI memcheck, and 100+ new/updated mutation checks):
   - [Event loop pools and refcounted seed cache](progress-reports/2026-12-27-event-loop-pools-lifetimes.md): refcounted `QueuedBlockResponse` (replacing `deferred_piece_buffers` and fixing the `removeTorrent` upload deadlock), deferred UDP listener startup, off-stack `SO_RCVBUF`, shutdown Phase 1 `fd == -1` peer teardown, `EventLoop` partial-init rollback, typed `MessageBufferPool` class handles, `u64` generational `UtpPacketHandle`, 512-block `IOV_MAX` send batching, and `HugePageCache` / `SmallSendPool` / `PendingSendPool` guards.
   - [I/O backend and storage wait safety](progress-reports/2026-12-27-io-backend-safety.md): `RealIO.tick` `EINTR` retry + CQE-batch preservation + re-entrancy assert, refcounted abandoned `PieceStore` descriptor retirement, ticket-ordered mmap `msync`/`munmap` serialization, epoll failed-submit rollback, threadpool `DnsJob` refcount fix, and typed file owners.

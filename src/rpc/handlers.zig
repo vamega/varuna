@@ -1001,17 +1001,15 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             };
             defer SessionManager.freePropertiesInfo(allocator, info);
 
-            // Time active since added
-            const now = Clock.realClock().now();
-            const time_active: i64 = now - info.added_on;
+            // Monotonic active time, excluding stopped time and daemon downtime.
+            const time_active: i64 = info.time_active;
             var v1_buffer: [40]u8 = undefined;
             const v2_hex = compat.formatInfoHashV2(info.info_hash_v2);
             const v2_str: []const u8 = if (v2_hex) |*hex| hex else "";
             const completion_date: i64 = if (info.completion_on > 0) info.completion_on else if (info.state == .seeding) info.added_on else -1;
-            const download_duration: i64 = if (info.completion_on > info.added_on)
-                info.completion_on - info.added_on
-            else
-                time_active;
+            // qBittorrent divides download bytes by active time minus finished
+            // (seeding) time; upload bytes by the whole active time.
+            const download_duration: i64 = time_active - info.seeding_time;
 
             return json_response.response(allocator, 200, TorrentPropertiesResponse{
                 .save_path = json_response.text(info.save_path),
@@ -1052,9 +1050,9 @@ pub fn ApiHandlerOf(comptime IO: type) type {
                 .addition_date = info.added_on,
                 .completion_date = completion_date,
                 .total_downloaded = info.total_downloaded,
-                .total_downloaded_session = info.total_downloaded,
+                .total_downloaded_session = info.session_downloaded,
                 .total_uploaded = info.total_uploaded,
-                .total_uploaded_session = info.total_uploaded,
+                .total_uploaded_session = info.session_uploaded,
                 .total_wasted = info.total_wasted,
                 .is_private = info.is_private,
                 .seq_dl = info.sequential_download,

@@ -276,7 +276,9 @@ test "maindata clients replay tracker memberships and torrent changes after lost
     try testing.expect(!fast.torrents.contains(&magnet));
     try fast.expect_tracker(shared, &.{files});
     try testing.expectEqual(1024, (try fast.field(&files, "size")).integer);
-    try testing.expectEqual(1024, fast.server_state.get("dl_info_data").?.integer);
+    // Pieces found on disk are not bytes transferred in this daemon run.
+    try testing.expectEqual(0, fast.server_state.get("dl_info_data").?.integer);
+    try testing.expectEqual(0, fast.server_state.get("alltime_dl").?.integer);
     try w.expect_current(a, &.{&fast});
 
     try testing.expectEqual(magnet, try w.magnet(1));
@@ -310,11 +312,12 @@ test "maindata clients replay tracker memberships and torrent changes after lost
     }
     try w.expect_current(a, &.{ &fast, &slow, &late });
 
-    // A piece completion changes both the cached row and aggregate transfer data.
+    // A piece completion changes the cached row without inventing transferred bytes.
     try testing.expect(session.piece_tracker.?.completePiece(1, 1024));
     _ = try w.poll(a, &fast);
     try testing.expectEqual(2, (try fast.field(&files, "pieces_have")).integer);
-    try testing.expectEqual(2048, fast.server_state.get("dl_info_data").?.integer);
+    try testing.expectEqual(0, fast.server_state.get("dl_info_data").?.integer);
+    try testing.expectEqual(0, fast.server_state.get("alltime_dl").?.integer);
     try w.expect_current(a, &.{&fast});
 
     const idle = try w.poll(a, &fast);

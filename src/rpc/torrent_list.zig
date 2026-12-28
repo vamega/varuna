@@ -282,8 +282,8 @@ pub fn TransferWalk(comptime Manager: type) type {
                 .dht_nodes = total.dht_nodes,
                 .dl_info_speed = total.dl_speed,
                 .up_info_speed = total.ul_speed,
-                .dl_info_data = total.dl_data,
-                .up_info_data = total.ul_data,
+                .dl_info_data = total.dl_session,
+                .up_info_data = total.ul_session,
                 .dl_rate_limit = total.dl_limit,
                 .up_rate_limit = total.ul_limit,
             }, .{}, out);
@@ -326,7 +326,7 @@ test "transfer info streams counters and skips a torrent removed between parts" 
 
         fn getTransferCounters(self: *@This(), hash: []const u8) error{TorrentNotFound}!TransferCounters {
             if (self.removed and std.mem.eql(u8, hash, last_hash)) return error.TorrentNotFound;
-            return .{ .download_speed = 1, .upload_speed = 2, .total_downloaded = 3, .total_uploaded = 4 };
+            return .{ .download_speed = 1, .upload_speed = 2, .total_downloaded = 3, .total_uploaded = 4, .session_downloaded = 3, .session_uploaded = 4 };
         }
 
         fn withLoopInfo(_: *@This(), sum: TransferInfo) TransferInfo {
@@ -666,7 +666,7 @@ fn sortListKey(key: SortKey, fields: ListFields, allocator: std.mem.Allocator) !
         .private => .{ .number = toF64(@intFromBool(fields.is_private)) },
         .has_metadata => .{ .number = toF64(@intFromBool(fields.has_metadata)) },
         .added_on => .{ .number = toF64(fields.added_on) },
-        .time_active => .{ .number = -toF64(fields.added_on) },
+        .time_active => .{ .number = toF64(fields.time_active) },
         else => null,
     };
 }
@@ -703,8 +703,10 @@ fn sortNumber(key: SortKey, stat: *const Stats) f64 {
         .trackers_count => toF64(stat.trackers.len),
         .dl_limit => toF64(stat.dl_limit),
         .up_limit => toF64(stat.ul_limit),
-        .downloaded, .downloaded_session => toF64(stat.total_downloaded),
-        .uploaded, .uploaded_session => toF64(stat.total_uploaded),
+        .downloaded => toF64(stat.total_downloaded),
+        .downloaded_session => toF64(stat.session_downloaded),
+        .uploaded => toF64(stat.total_uploaded),
+        .uploaded_session => toF64(stat.session_uploaded),
         .amount_left => toF64(compat.wantedSize(stat.*) -| stat.bytes_downloaded),
         .completed => toF64(stat.bytes_downloaded),
         .piece_size => toF64(stat.piece_size),

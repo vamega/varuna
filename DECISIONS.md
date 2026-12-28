@@ -308,6 +308,28 @@ An in-flight operation pins its descriptor. Dirty data must cross a sync
 barrier before eviction can count as a successful flush. Bulk queue changes
 apply each torrent's persistence rules and reconcile the ordered queue once.
 
+### 2026-12-28 Report wire bytes, daemon-run session bytes and active time
+
+Keep bytes transferred over the network separate from verified bytes already on
+disk. `downloaded` follows the wire counters; `completed` follows the verified
+wanted pieces. The share ratio uses qBittorrent 5.1.4's verified-size fallback
+when the transferred denominator is under 1% of the verified bytes, and reports
+`-1` for an unreachable ratio. `global_ratio` follows the same rule and prints
+`-` when either side is zero.
+
+Count `downloaded_session` and `uploaded_session` for the current daemon run:
+zero on startup or restore, excluding the SQLite lifetime baseline, and
+accumulating across pause/resume while the daemon stays up. This follows the
+WebAPI description "since program open"; libtorrent's per-torrent payload
+counters reset on pause, which varuna does not do.
+
+Count `time_active` with the monotonic clock while a torrent is running
+(checking, fetching metadata, downloading or seeding), excluding stopped,
+queued, errored and daemon downtime. Save whole seconds with the existing
+resume DB at transitions, staggered five-minute checkpoints and shutdown. A
+schema v7 migration adds the column and keeps the stored seeding time as the
+active time lower bound for old rows.
+
 ### 2026-12-25 Count finished intervals for seeding limits
 
 Follow [qBittorrent 5.1.4](https://github.com/qbittorrent/qBittorrent/blob/release-5.1.4/src/base/bittorrent/torrentimpl.cpp#L913-L916)

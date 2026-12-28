@@ -426,6 +426,11 @@ pub fn TorrentRestorerOf(comptime IO: type) type {
             session.completion_on = saved.completed_on;
             session.seeded_ms = @max(0, saved.seeding_time) *| std.time.ms_per_s;
             session.saved_seeding_time = saved.seeding_time;
+            // Seeding is a subset of active time; an old database has no active
+            // time, so the stored seeding time is the best known lower bound.
+            const active_time = @max(@max(0, saved.active_time), @max(0, saved.seeding_time));
+            session.active_ms = active_time *| std.time.ms_per_s;
+            session.saved_active_time = active_time;
             try applyLabels(session, saved.category, saved.tags);
             session.restoreTrackerOverrides(try TrackerOverrides.fromList(allocator, saved.trackers));
 

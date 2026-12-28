@@ -315,6 +315,8 @@ test "properties surfaces qBittorrent-compatible derived counters" {
         session.state = .seeding;
         session.added_on = now - 1024;
         session.completion_on = now - 512;
+        session.active_ms = 1024 * std.time.ms_per_s;
+        session.seeded_ms = 512 * std.time.ms_per_s;
         session.baseline_downloaded = 512 * 1024;
         session.baseline_uploaded = 1024 * 1024;
         session.baseline_wasted = 4096;
@@ -453,6 +455,8 @@ fn expectNewSyncRevision(sm: anytype, hash: []const u8, previous: ?u64) !u64 {
     expected.popularity = 0;
     actual.seeding_time = 0;
     expected.seeding_time = 0;
+    actual.time_active = 0;
+    expected.time_active = 0;
     actual.reannounce_in = 0;
     expected.reannounce_in = 0;
     try std.testing.expectEqualDeep(expected, actual);

@@ -421,8 +421,8 @@ pub fn SyncWalk(comptime Manager: type) type {
                 .dht_nodes = transfer.dht_nodes,
                 .dl_info_speed = transfer.dl_speed,
                 .up_info_speed = transfer.ul_speed,
-                .dl_info_data = transfer.dl_data,
-                .up_info_data = transfer.ul_data,
+                .dl_info_data = transfer.dl_session,
+                .up_info_data = transfer.ul_session,
                 .dl_rate_limit = transfer.dl_limit,
                 .up_rate_limit = transfer.ul_limit,
                 .alltime_dl = transfer.dl_data,
@@ -476,7 +476,7 @@ const ServerState = struct {
         downloaded: u64,
 
         pub fn jsonStringify(self: Ratio, writer: anytype) !void {
-            if (self.downloaded == 0) return writer.write("-");
+            if (self.downloaded == 0 or self.uploaded == 0) return writer.write("-");
             const ratio = @as(f64, @floatFromInt(self.uploaded)) / @as(f64, @floatFromInt(self.downloaded));
             try writer.print("\"{d:.2}\"", .{ratio});
         }
@@ -641,6 +641,7 @@ fn statsHash(stat: TorrentStats) u64 {
     var hasher = std.hash.Wyhash.init(0);
     inline for (comptime std.meta.fieldNames(TorrentStats)) |name| {
         if (comptime std.mem.eql(u8, name, "seeding_time") or
+            std.mem.eql(u8, name, "time_active") or
             std.mem.eql(u8, name, "popularity") or
             std.mem.eql(u8, name, "reannounce_in")) continue;
         const value = @field(stat, name);
@@ -890,8 +891,9 @@ test "maindata sends what was added, changed and removed" {
     try std.testing.expectEqual(2, full.trackers.map.count());
     try std.testing.expectEqual(1, full.tags.len);
 
-    // The time spent seeding changes every second and does not count.
+    // The time spent seeding and active changes every second and does not count.
     two.seeding_time = 5;
+    two.time_active = 7;
     manager.stats = &.{ one, two };
     const same = try Sync.get(&state, &manager, a, full.rid);
     try std.testing.expect(!same.full_update);
@@ -1210,6 +1212,21 @@ fn peerSnapshotAllocationFailure(a: std.mem.Allocator) !void {
 
 test "peer sync publishes only complete snapshots on allocation failure" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, peerSnapshotAllocationFailure, .{});
+}
+
+test "global ratio is a string and is - without downloads or uploads" {
+    const cases = [_]struct { u64, u64, []const u8 }{
+        .{ 0, 0, "\"-\"" },
+        .{ 10, 0, "\"-\"" },
+        .{ 0, 10, "\"-\"" },
+        .{ 3, 2, "\"1.50\"" },
+    };
+    for (cases) |case| {
+        var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer out.deinit();
+        try std.json.Stringify.value(ServerState.Ratio{ .uploaded = case[0], .downloaded = case[1] }, .{}, &out.writer);
+        try std.testing.expectEqualStrings(case[2], out.written());
+    }
 }
 
 test "peer hash changes when peer fields change" {

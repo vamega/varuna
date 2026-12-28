@@ -153,6 +153,11 @@ pub const TransferCounters = struct {
     upload_speed: u64,
     total_downloaded: u64,
     total_uploaded: u64,
+    /// Bytes transferred in this daemon run. Unlike the lifetime totals, these
+    /// do not include `baseline_*` loaded from the resume DB and they survive a
+    /// pause/resume within the run.
+    session_downloaded: u64 = 0,
+    session_uploaded: u64 = 0,
 };
 
 pub const SyncTorrent = struct {
@@ -169,6 +174,7 @@ pub const ListFields = struct {
     has_metadata: bool,
     is_private: bool,
     added_on: i64,
+    time_active: i64 = 0,
     total_size: u64,
     force_start: bool,
     state: State = .stopped,
@@ -199,6 +205,14 @@ pub const Stats = struct {
     bytes_uploaded: u64 = 0,
     total_downloaded: u64 = 0,
     total_uploaded: u64 = 0,
+    /// Transferred bytes in this daemon run, excluding data that was already on
+    /// disk and excluding `baseline_*` restored from the resume DB.
+    session_downloaded: u64 = 0,
+    session_uploaded: u64 = 0,
+    /// Monotonic seconds while running (checking, fetching metadata,
+    /// downloading or seeding), excluding stopped, queued, errored and offline
+    /// time. Kept across restarts.
+    time_active: i64 = 0,
     total_wasted: u64 = 0,
     peers_connected: u16 = 0,
     name: []const u8 = "",
@@ -215,7 +229,8 @@ pub const Stats = struct {
     ul_limit: u64 = 0,
     /// Estimated seconds remaining. null if unknown or not downloading.
     eta: ?u64 = null,
-    /// Share ratio: bytes_uploaded / bytes_downloaded. 0.0 if no downloads yet.
+    /// Share ratio as qBittorrent reports it (upload / downloaded, with the
+    /// verified-size fallback); -1 for an unreachable ratio.
     ratio: f64 = 0.0,
     /// Whether sequential download mode is enabled.
     sequential_download: bool = false,
@@ -309,6 +324,20 @@ fn qbtPopularity(ratio: f64, active_seconds: i64) f64 {
     const active_months = @as(f64, @floatFromInt(active_seconds)) / @as(f64, @floatFromInt(qbt_seconds_per_month));
     if (active_months <= 0) return 0;
     return ratio / active_months;
+}
+
+/// qBittorrent 5.1.4 pairs `all_time_upload` with a download denominator that
+/// carries a "seeder who lost their stats" fallback: when lifetime transferred
+/// download is under 1% of the data done, the verified size stands in instead.
+/// With no download at all, an upload gives an unreachable ratio (-1), and no
+/// upload gives 0.
+fn qbtRatio(total_uploaded: u64, total_downloaded: u64, total_done: u64) f64 {
+    const download = if (@as(f64, @floatFromInt(total_downloaded)) < @as(f64, @floatFromInt(total_done)) * 0.01)
+        total_done
+    else
+        total_downloaded;
+    if (download == 0) return if (total_uploaded == 0) 0.0 else -1.0;
+    return @as(f64, @floatFromInt(total_uploaded)) / @as(f64, @floatFromInt(download));
 }
 
 const SettingName = std.meta.FieldEnum(torrent_store.Patch);
@@ -547,6 +576,21 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         seeded_ms: i64 = 0,
         seeding_since_ms: ?i64 = null,
         saved_seeding_time: i64 = 0,
+
+        /// Bytes transferred this daemon run that were already folded into the
+        /// lifetime baselines by a pause/detach. They reset on restart and are
+        /// never written to the resume DB, so `downloaded_session` /
+        /// `uploaded_session` report this run only.
+        session_flushed_downloaded: u64 = 0,
+        session_flushed_uploaded: u64 = 0,
+
+        /// Active intervals, mirroring `seeded_ms`. Whole seconds go to the
+        /// resume DB; the monotonic start belongs to this process. Counts while
+        /// running: checking, fetching metadata, downloading or seeding. Not
+        /// while stopped, queued, errored or offline.
+        active_ms: i64 = 0,
+        active_since_ms: ?i64 = null,
+        saved_active_time: i64 = 0,
 
         // BEP 16: super-seeding mode (initial seed optimization)
         super_seeding: bool = false,
@@ -813,6 +857,8 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 return;
             }
 
+            self.beginActive();
+
             // A magnet link has nothing to load. See `advanceMagnet`.
             if (self.is_magnet and self.torrent_bytes.len == 0) {
                 self.state = .metadata_fetching;
@@ -833,6 +879,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             self.state = .checking;
             self.start_failure = null;
             self.copyPriorities() catch {
+                self.endActive();
                 self.state = .@"error";
                 return;
             };
@@ -850,10 +897,12 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             self.waits_for_old_files = false;
             if (self.areFilesSuspect()) self.bypass_page_cache = true;
             const workers = self.shared_event_loop.?.getStartWorkers() catch {
+                self.endActive();
                 self.state = .@"error";
                 return;
             };
             workers.submit(&self.start_job, runStartJob) catch {
+                self.endActive();
                 self.state = .@"error";
             };
         }
@@ -984,16 +1033,22 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             switch (self.state) {
                 .downloading, .seeding, .metadata_fetching => {},
                 .queued => {
+                    self.endActive();
                     self.state = .paused;
                     return;
                 },
                 .checking => {
+                    self.endActive();
                     if (self.waits_for_old_files) self.state = .paused else self.pause_requested = true;
                     return;
                 },
-                .paused, .stopped, .@"error" => return,
+                .paused, .stopped, .@"error" => {
+                    self.endActive();
+                    return;
+                },
             }
             self.endSeeding();
+            self.endActive();
             self.state = .paused;
             self.leaveTrackers();
             self.detachFromSharedEventLoop(.sync_pieces);
@@ -1053,6 +1108,58 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             }
             const update = torrent_store.Change{ .update = .{ .info_hash = self.info_hash, .patch = .{ .seeding_time = seconds } } };
             if (self.save(update)) self.saved_seeding_time = seconds;
+        }
+
+        // ── Active time (monotonic, excluding stopped/paused/offline time) ────
+
+        fn activeClock(self: *const Self) Clock {
+            return if (self.shared_event_loop) |el| el.clock else .real;
+        }
+
+        fn activeMs(self: *const Self) i64 {
+            const since = self.active_since_ms orelse return self.active_ms;
+            return self.active_ms +| @max(0, self.activeClock().monotonicMs() -| since);
+        }
+
+        pub fn activeSeconds(self: *const Self) i64 {
+            return @divTrunc(self.activeMs(), std.time.ms_per_s);
+        }
+
+        /// Start an active interval. Called when the torrent starts running,
+        /// including the startup check and metadata fetch.
+        fn beginActive(self: *Self) void {
+            if (self.pause_requested) return;
+            if (self.active_since_ms == null) self.active_since_ms = self.activeClock().monotonicMs();
+        }
+
+        /// End the current active interval and save the accrued whole seconds.
+        fn endActive(self: *Self) void {
+            if (self.active_since_ms == null) return;
+            self.active_ms = self.activeMs();
+            self.active_since_ms = null;
+            self.saveActiveTime(.now);
+        }
+
+        /// End the current interval without a database write. Used when a
+        /// stopped torrent is checked and must stay inactive.
+        pub fn dropActiveInterval(self: *Self) void {
+            if (self.active_since_ms == null) return;
+            self.active_ms = self.activeMs();
+            self.active_since_ms = null;
+        }
+
+        /// Spread checkpoints over five minutes like `saveSeedingTime`. A clean
+        /// stop always saves the final whole seconds.
+        pub fn saveActiveTime(self: *Self, when: enum { periodic, now }) void {
+            const seconds = self.activeSeconds();
+            if (seconds == self.saved_active_time) return;
+            if (when == .periodic) {
+                const interval = 5 * std.time.s_per_min;
+                const offset = std.mem.readInt(u16, self.info_hash[0..2], .little) % interval;
+                if (@divTrunc(seconds + offset, interval) == @divTrunc(self.saved_active_time + offset, interval)) return;
+            }
+            const update = torrent_store.Change{ .update = .{ .info_hash = self.info_hash, .patch = .{ .active_time = seconds } } };
+            if (self.save(update)) self.saved_active_time = seconds;
         }
 
         /// Record that data moved. The main loop calls this every few seconds.
@@ -1122,6 +1229,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
 
         fn setErrorLocked(self: *Self, comptime format: []const u8, args: anytype) void {
             self.endSeeding();
+            self.endActive();
             self.clearErrorMessage();
             self.error_message = std.fmt.allocPrint(self.allocator, format, args) catch null;
             self.state = .@"error";
@@ -1191,6 +1299,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         /// hold `self.mutex` and detach the torrent if it is attached.
         fn enterDiskError(self: *Self, failure: disk_failure.Failure) void {
             self.endSeeding();
+            self.endActive();
             const path = if (failure.file_index) |file_index|
                 if (self.session) |*s| s.manifest.files[file_index].full_path else self.save_path
             else
@@ -1227,6 +1336,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
 
         pub fn stop(self: *Self) void {
             self.endSeeding();
+            self.endActive();
             self.start_job.cancel();
             self.detachFromSharedEventLoop(.drop_pieces);
             self.stopInternal();
@@ -1306,6 +1416,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                     ) catch {
                         self.mutex.lock();
                         defer self.mutex.unlock();
+                        self.endActive();
                         self.state = .@"error";
                         self.error_message = std.fmt.allocPrint(self.allocator, "failed to start async recheck", .{}) catch null;
                         return false;
@@ -1390,6 +1501,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 session.freePieces();
             } else {
                 self.state = .downloading;
+                self.beginActive();
             }
 
             if (self.pending_peers == null) {
@@ -1538,6 +1650,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 &recheck.complete_pieces,
                 recheck_bytes_complete,
             ) catch {
+                self.endActive();
                 self.state = .@"error";
                 self.error_message = std.fmt.allocPrint(self.allocator, "failed to create piece tracker", .{}) catch null;
                 // Still clean up the recheck
@@ -1573,6 +1686,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 log.info("recheck complete: all pieces valid, entering seed mode", .{ .info_hash = self.info_hash_hex });
             } else {
                 self.state = .downloading;
+                self.beginActive();
                 log.info("recheck complete, entering download mode", .{
                     .valid_pieces = recheck_pieces_count,
                     .pieces = session.pieceCount(),
@@ -1700,12 +1814,14 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                     // The download ended during the recheck. The next
                     // `checkSeedTransition` tells the tracker.
                     self.state = .downloading;
+                    self.beginActive();
                     return;
                 }
                 self.beginSeeding();
                 log.info("force-recheck (live): all pieces valid, entering seed mode", .{ .info_hash = self.info_hash_hex });
             } else {
                 self.state = .downloading;
+                self.beginActive();
                 log.info("live recheck complete, entering download mode", .{
                     .valid_pieces = recheck_pieces_count,
                     .pieces = session.pieceCount(),
@@ -1992,22 +2108,26 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             return loop.getSpeedStats(id);
         }
 
-        fn transferCounters(self: *const Self, speed: event_loop_mod.SpeedStats, verified: u64) TransferCounters {
-            // Peer and web-seed bytes contribute to the lifetime total. It must
-            // also cover all verified bytes, including pieces found on disk.
+        fn transferCounters(self: *const Self, speed: event_loop_mod.SpeedStats) TransferCounters {
+            // Peer and web-seed bytes are the lifetime download total. Bytes
+            // found already on disk count toward `completed`, not `downloaded`:
+            // reporting an imported or cross-seeded file as transferred would
+            // claim data that never crossed the wire. The tracker announces and
+            // the share ratio already separate the two, and so must the WebAPI.
             return .{
                 .download_speed = speed.dl_speed,
                 .upload_speed = speed.ul_speed,
-                .total_downloaded = @max(self.baseline_downloaded + speed.dl_total, verified),
+                .total_downloaded = self.baseline_downloaded + speed.dl_total,
                 .total_uploaded = self.baseline_uploaded + speed.ul_total,
+                .session_downloaded = self.session_flushed_downloaded + speed.dl_total,
+                .session_uploaded = self.session_flushed_uploaded + speed.ul_total,
             };
         }
 
         pub fn getTransferCounters(self: *Self) TransferCounters {
             self.mutex.lock();
             defer self.mutex.unlock();
-            const verified = if (self.piece_tracker) |*pt| pt.bytesComplete() else 0;
-            return self.transferCounters(self.speedStats(), verified);
+            return self.transferCounters(self.speedStats());
         }
 
         /// The caller holds the session mutex while using the borrowed strings.
@@ -2019,6 +2139,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 .has_metadata = self.torrent_bytes.len > 0,
                 .is_private = self.is_private,
                 .added_on = self.added_on,
+                .time_active = self.activeSeconds(),
                 .total_size = self.total_size,
                 .force_start = self.force_start,
             };
@@ -2073,7 +2194,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             const sel = self.shared_event_loop;
             return .{
                 .pieces = pieces,
-                .counters = self.transferCounters(speed, pieces.verified),
+                .counters = self.transferCounters(speed),
                 .state = self.statsState(pieces.pieces_have, pieces.partial_seed),
                 .total_wasted = self.baseline_wasted + speed.wasted_total,
                 .peers_connected = if (sel) |el| if (self.torrent_id_in_shared) |tid| el.peerCountForTorrent(tid) else 0 else 0,
@@ -2101,7 +2222,8 @@ pub fn TorrentSessionOf(comptime IO: type) type {
 
         /// Fingerprint the inputs to renderStats for a torrent with metainfo
         /// and no sampled traffic. Activity is then independent of wall time.
-        /// seeding_time, reannounce_in and popularity don't trigger RPC deltas.
+        /// seeding_time, time_active, reannounce_in and popularity don't trigger
+        /// RPC deltas.
         fn syncRevisionLocked(self: *Self, sample: StatsSample, manager_seed: u64) u64 {
             const tracker_source = self.effectiveTrackerSourceHash() orelse return 0;
             const loaded = if (self.session) |*session| session else null;
@@ -2192,14 +2314,13 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             else
                 null;
 
-            // Compute share ratio: uploaded / downloaded (lifetime)
-            const ratio: f64 = if (counters.total_downloaded > 0)
-                @as(f64, @floatFromInt(counters.total_uploaded)) / @as(f64, @floatFromInt(counters.total_downloaded))
-            else
-                0.0;
-            const now = Clock.realClock().now();
-            const active_time: i64 = if (now > self.added_on) now - self.added_on else 0;
+            // Compute share ratio: uploaded / downloaded, with qBittorrent's
+            // "seeder who lost stats" fallback to the verified bytes. The
+            // denominator is transferred bytes, never bytes found on disk.
+            const ratio: f64 = qbtRatio(counters.total_uploaded, counters.total_downloaded, sample.pieces.verified);
+            const active_time: i64 = self.activeSeconds();
             const torrent_popularity = qbtPopularity(ratio, active_time);
+            const now = Clock.realClock().now();
 
             // Extract tracker and file metadata from parsed session (if available)
             const meta_opt = if (self.session) |*s| s.metainfo else null;
@@ -2224,6 +2345,9 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 .bytes_uploaded = counters.total_uploaded,
                 .total_downloaded = counters.total_downloaded,
                 .total_uploaded = counters.total_uploaded,
+                .session_downloaded = counters.session_downloaded,
+                .session_uploaded = counters.session_uploaded,
+                .time_active = active_time,
                 .total_wasted = sample.total_wasted,
                 .name = self.name,
                 .info_hash_hex = self.info_hash_hex,
@@ -3998,6 +4122,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 .super_seeding = self.super_seeding,
                 .file_priorities = self.file_priorities orelse "",
                 .seeding_time = self.seedingSeconds(),
+                .active_time = self.activeSeconds(),
                 .last_activity = self.last_activity,
                 .dht_searched_on = self.dht_searched_on,
                 .category = self.category orelse "",
@@ -4045,6 +4170,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
 
         fn beginSeeding(self: *Self) void {
             self.state = .seeding;
+            self.beginActive();
             if (self.seeding_since_ms == null and !self.pause_requested) self.seeding_since_ms = self.seedingClock().monotonicMs();
             if (self.completion_on != 0) return;
             self.completion_on = self.seedingClock().now();
@@ -4248,6 +4374,8 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 self.baseline_uploaded += totals.ul_total;
                 self.baseline_downloaded += totals.dl_total;
                 self.baseline_wasted += totals.wasted_total;
+                self.session_flushed_uploaded +%= totals.ul_total;
+                self.session_flushed_downloaded +%= totals.dl_total;
                 if (mode == .sync_pieces) sel.startLastSync(tid, self, noteSynced) catch |err| {
                     log.warn("last torrent sync failed", .{ .info_hash = self.info_hash_hex, .reason = err });
                 };
@@ -4507,7 +4635,7 @@ test "getStats uses wanted progress for partial seeds" {
     try std.testing.expectEqual(@as(u64, 16), stats.total_size);
 }
 
-test "transfer counters preserve verified, restored and current bytes through stop" {
+test "transfer counters preserve transferred bytes and separate session totals" {
     const a = std.testing.allocator;
     const SimIO = @import("../io/sim_io.zig").SimIO;
     const SimLoop = event_loop_mod.EventLoopOf(SimIO);
@@ -4538,17 +4666,20 @@ test "transfer counters preserve verified, restored and current bytes through st
     defer session.piece_tracker.?.deinit(a);
 
     // The four verified bytes are in a piece outside the current selection.
+    // They count as completed, never as data transferred over the network.
     var wanted = try Bitfield.init(a, 2);
     try wanted.set(0);
     session.piece_tracker.?.setWanted(wanted);
     try std.testing.expectEqualDeep(TransferCounters{
         .download_speed = 0,
         .upload_speed = 0,
-        .total_downloaded = 4,
+        .total_downloaded = 3,
         .total_uploaded = 7,
+        .session_downloaded = 0,
+        .session_uploaded = 0,
     }, session.getTransferCounters());
     try std.testing.expectEqual(0, session.getStats().bytes_downloaded);
-    try std.testing.expectEqual(4, session.getStats().total_downloaded);
+    try std.testing.expectEqual(3, session.getStats().total_downloaded);
 
     const id = try loop.addTorrentContext(.{
         .shared_fds = &.{},
@@ -4568,6 +4699,8 @@ test "transfer counters preserve verified, restored and current bytes through st
         .upload_speed = 5,
         .total_downloaded = 14,
         .total_uploaded = 20,
+        .session_downloaded = 11,
+        .session_uploaded = 13,
     }, active);
 
     const stats = session.getStats();
@@ -4575,6 +4708,8 @@ test "transfer counters preserve verified, restored and current bytes through st
     try std.testing.expectEqual(active.upload_speed, stats.upload_speed);
     try std.testing.expectEqual(active.total_downloaded, stats.total_downloaded);
     try std.testing.expectEqual(active.total_uploaded, stats.total_uploaded);
+    try std.testing.expectEqual(active.session_downloaded, stats.session_downloaded);
+    try std.testing.expectEqual(active.session_uploaded, stats.session_uploaded);
 
     session.detachFromSharedEventLoop(.drop_pieces);
     session.state = .stopped;
@@ -4583,7 +4718,89 @@ test "transfer counters preserve verified, restored and current bytes through st
         .upload_speed = 0,
         .total_downloaded = 14,
         .total_uploaded = 20,
+        .session_downloaded = 11,
+        .session_uploaded = 13,
     }, session.getTransferCounters());
+}
+
+test "qBittorrent share ratio uses the verified fallback and reports unreachable" {
+    try std.testing.expectEqual(@as(f64, 0), qbtRatio(0, 0, 0));
+    try std.testing.expectEqual(@as(f64, -1), qbtRatio(10, 0, 0));
+    try std.testing.expectApproxEqAbs(@as(f64, 0.5), qbtRatio(10, 20, 40), 1e-9);
+    // Under 1% downloaded of the verified data, the verified size is the denominator.
+    try std.testing.expectApproxEqAbs(@as(f64, 1.0), qbtRatio(10, 0, 10), 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.2), qbtRatio(10, 0, 50), 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.5), qbtRatio(10, 20, 2000), 1e-9);
+}
+
+test "imported data has a ratio from verified bytes but no downloaded bytes" {
+    var complete = try Bitfield.init(std.testing.allocator, 1);
+    defer complete.deinit(std.testing.allocator);
+    try complete.set(0);
+    var session = TorrentSession{
+        .allocator = std.testing.allocator,
+        .torrent_bytes = "",
+        .save_path = "",
+        .info_hash = @splat(0),
+        .info_hash_hex = @splat('0'),
+        .name = "imported",
+        .total_size = 1024,
+        .piece_count = 1,
+        .added_on = 0,
+        .peer_id = @splat(0),
+        .tracker_key = @splat(0),
+        .piece_tracker = try PieceTracker.init(std.testing.allocator, 1, 1024, 1024, &complete, 1024),
+        .baseline_downloaded = 0,
+        .baseline_uploaded = 512,
+    };
+    defer session.piece_tracker.?.deinit(std.testing.allocator);
+    const stats = session.getStats();
+    try std.testing.expectEqual(@as(u64, 1024), stats.bytes_downloaded);
+    try std.testing.expectEqual(@as(u64, 0), stats.total_downloaded);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.5), stats.ratio, 1e-9);
+}
+
+test "active time counts running intervals and ignores stopped time" {
+    const a = std.testing.allocator;
+    const SimIO = @import("../io/sim_io.zig").SimIO;
+    const SimLoop = event_loop_mod.EventLoopOf(SimIO);
+    const SimSession = TorrentSessionOf(SimIO);
+    var loop = try SimLoop.initBareWithIO(a, try SimIO.init(a, .{}), 0);
+    defer loop.deinit();
+    loop.clock = .simAtSecs(1000);
+    var session = SimSession{
+        .allocator = a,
+        .torrent_bytes = "",
+        .save_path = "",
+        .info_hash = @splat(3),
+        .info_hash_hex = @splat('3'),
+        .name = "",
+        .total_size = 0,
+        .piece_count = 0,
+        .added_on = 1000,
+        .peer_id = @splat(2),
+        .tracker_key = @splat(0),
+        .shared_event_loop = &loop,
+    };
+    session.beginActive();
+    loop.clock.advanceMs(5000);
+    try std.testing.expectEqual(@as(i64, 5), session.activeSeconds());
+    session.endActive();
+    loop.clock.advanceSecs(3600);
+    try std.testing.expectEqual(@as(i64, 5), session.activeSeconds());
+    session.beginActive();
+    loop.clock.advanceMs(4500);
+    try std.testing.expectEqual(@as(i64, 9), session.activeSeconds());
+    // A pending stop cancels an interval started by a stopped-torrent check.
+    session.pause_requested = true;
+    session.dropActiveInterval();
+    loop.clock.advanceSecs(30);
+    session.beginActive();
+    try std.testing.expectEqual(@as(i64, 9), session.activeSeconds());
+    session.pause_requested = false;
+    session.beginActive();
+    loop.clock.advanceSecs(2);
+    try std.testing.expectEqual(@as(i64, 11), session.activeSeconds());
 }
 
 test "getStats does not mutate completion state" {

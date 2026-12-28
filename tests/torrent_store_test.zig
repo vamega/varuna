@@ -96,6 +96,7 @@ const full: Torrent = .{
     .super_seeding = true,
     .file_priorities = &.{ 0, 1, 6, 7 },
     .seeding_time = 77,
+    .active_time = 88,
     .last_activity = 1_700_000_050,
     .dht_searched_on = 1_700_000_060,
     .category = "films \xff",
@@ -429,7 +430,7 @@ test "a database from before torrents were kept opens with its data" {
     );
     var store = try TorrentStore.open(fixture.path);
     defer store.close();
-    try testing.expectEqual(6, try fixture.number("PRAGMA user_version"));
+    try testing.expectEqual(7, try fixture.number("PRAGMA user_version"));
     try testing.expectEqual(0, (try store.list(arena)).len);
 
     // That version forgot the torrents, so the user adds them again. Their
@@ -483,6 +484,7 @@ test "DHT searches are saved, also in a database from before that" {
         \\ALTER TABLE torrents DROP COLUMN unchecked_pieces;
         \\ALTER TABLE torrents DROP COLUMN download_path;
         \\ALTER TABLE torrents DROP COLUMN final_path;
+        \\ALTER TABLE torrents DROP COLUMN active_time;
         \\ALTER TABLE pending_deletions DROP COLUMN exclusive_paths;
         \\DROP TABLE suspect_files;
         \\DROP TABLE daemon_preferences;
@@ -496,6 +498,30 @@ test "DHT searches are saved, also in a database from before that" {
     try testing.expectEqual(50, (try store.load(arena, hash(1))).dht_searched_on);
     try testing.expectEqual(0, (try store.load(arena, hash(2))).dht_searched_on);
     try testing.expectError(error.TorrentNotFound, store.load(arena, hash(3)));
+}
+
+test "an older database keeps its seeding time as the active time lower bound" {
+    var fixture = try Fixture.init();
+    defer fixture.deinit();
+    {
+        var store = try TorrentStore.open(fixture.path);
+        defer store.close();
+        try store.apply(&.{add(simple(1))});
+    }
+    try fixture.sql(
+        \\ALTER TABLE torrents DROP COLUMN active_time;
+        \\UPDATE torrents SET seeding_time = 77;
+        \\PRAGMA user_version = 6;
+    );
+    var store = try TorrentStore.open(fixture.path);
+    defer store.close();
+    const arena = fixture.arena.allocator();
+    var loaded = try store.load(arena, hash(1));
+    try testing.expectEqual(77, loaded.active_time);
+    try testing.expectEqual(77, loaded.seeding_time);
+    try store.apply(&.{.{ .update = .{ .info_hash = hash(1), .patch = .{ .active_time = 90 } } }});
+    loaded = try store.load(arena, hash(1));
+    try testing.expectEqual(90, loaded.active_time);
 }
 
 test "a database from a newer varuna is refused and left alone" {

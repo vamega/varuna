@@ -3,7 +3,6 @@
 /// Maps Varuna internal types and values to the qBittorrent v2 API format
 /// expected by WebUI clients such as qui (autobrr/qui) and Flood.
 const std = @import("std");
-const Clock = @import("../runtime/clock.zig").Clock;
 const TorrentState = @import("../daemon/torrent_session.zig").State;
 const TorrentStats = @import("../daemon/torrent_session.zig").Stats;
 const json_body = @import("json_body.zig");
@@ -175,9 +174,9 @@ const TorrentJsonBody = struct {
         try writeField(writer, "amount_left", self.amount_left);
         try writeField(writer, "completed", stat.bytes_downloaded);
         try writeField(writer, "downloaded", stat.total_downloaded);
-        try writeField(writer, "downloaded_session", stat.total_downloaded);
+        try writeField(writer, "downloaded_session", stat.session_downloaded);
         try writeField(writer, "uploaded", stat.total_uploaded);
-        try writeField(writer, "uploaded_session", stat.total_uploaded);
+        try writeField(writer, "uploaded_session", stat.session_uploaded);
         try writeField(writer, "time_active", self.time_active);
         try writeField(writer, "seeding_time", stat.seeding_time);
         try writeField(writer, "last_activity", stat.last_activity);
@@ -209,8 +208,7 @@ pub fn wantedSize(stat: TorrentStats) u64 {
 /// When `include_partial_seed` is true, the "partial_seed" field is included
 /// in the output (required by /torrents/info but not by /sync/maindata).
 pub fn serializeTorrentJson(allocator: std.mem.Allocator, json: *std.ArrayList(u8), stat: TorrentStats, include_partial_seed: bool) !void {
-    const now = Clock.realClock().now();
-    const time_active: i64 = now - stat.added_on;
+    const time_active: i64 = stat.time_active;
     const size = wantedSize(stat);
     const amount_left: u64 = if (size > stat.bytes_downloaded) size - stat.bytes_downloaded else 0;
     const completion_on: i64 = if (stat.completion_on > 0) stat.completion_on else if (stat.progress >= 1.0) stat.added_on else -1;

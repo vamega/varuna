@@ -82,6 +82,8 @@ pub const Torrent = struct {
     file_priorities: []const u8 = "",
     /// Seconds, at the last stop.
     seeding_time: i64 = 0,
+    /// Monotonic seconds while running, at the last stop.
+    active_time: i64 = 0,
     last_activity: i64 = 0,
     /// Wall-clock seconds, or 0 for never.
     dht_searched_on: i64 = 0,
@@ -122,6 +124,7 @@ pub const Patch = struct {
     super_seeding: ?bool = null,
     file_priorities: ?[]const u8 = null,
     seeding_time: ?i64 = null,
+    active_time: ?i64 = null,
     last_activity: ?i64 = null,
     dht_searched_on: ?i64 = null,
 
@@ -140,11 +143,11 @@ pub const Patch = struct {
 /// The fields that are columns of `torrents` and can change. They have the same
 /// name in the table, in `Torrent` and in `Patch`.
 const columns = [_][:0]const u8{
-    "name",                "save_path",             "move_target",     "run_state",
-    "error_message",       "needs_recheck",         "files_created",   "unverified_pieces",
-    "sequential_download", "first_last_piece_prio", "super_seeding",   "file_priorities",
-    "seeding_time",        "last_activity",         "dht_searched_on", "unchecked_pieces",
-    "download_path",       "final_path",
+    "name",                "save_path",             "move_target",   "run_state",
+    "error_message",       "needs_recheck",         "files_created", "unverified_pieces",
+    "sequential_download", "first_last_piece_prio", "super_seeding", "file_priorities",
+    "seeding_time",        "active_time",           "last_activity", "dht_searched_on",
+    "unchecked_pieces",    "download_path",         "final_path",
 };
 
 fn isBlob(comptime column: []const u8) bool {
