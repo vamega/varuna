@@ -43,7 +43,8 @@ pub fn formBody(arena: std.mem.Allocator, fields: []const Field) ![]u8 {
     return out.toOwnedSlice();
 }
 
-pub const Scheme = enum { http, https };
+pub const target = @import("target.zig");
+pub const Scheme = target.Scheme;
 
 pub const Client = struct {
     /// Replies stay valid until the arena is freed.

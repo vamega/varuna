@@ -9,13 +9,11 @@ pub const model = @import("model.zig");
 pub const render = @import("render.zig");
 pub const session = @import("session.zig");
 pub const store = @import("store.zig");
-pub const target = @import("target.zig");
 pub const text = @import("text.zig");
 pub const theme = @import("theme.zig");
 
 test {
     @import("std").testing.refAllDecls(@This());
-    _ = target;
     _ = @import("model_test.zig");
     _ = @import("snapshot_test.zig");
 }

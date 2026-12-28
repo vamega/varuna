@@ -6,6 +6,7 @@ const log = logging.scoped(.tui);
 const vaxis = @import("vaxis");
 const varuna = @import("varuna");
 const tui = @import("tui");
+const target = @import("ctl_api").target;
 const Net = @import("net.zig").Net;
 const terminal = @import("terminal.zig");
 
@@ -79,7 +80,7 @@ const usage =
 ;
 
 const Options = struct {
-    target: tui.target.Target,
+    target: target.Target,
     username: []const u8,
     password: ?[]const u8,
     ca_file: ?[]const u8 = null,
@@ -312,10 +313,10 @@ fn parseArgs(arena: std.mem.Allocator, io: std.Io, init: std.process.Init) !Opti
     }
 
     if (address) |given| {
-        const target = tui.target.parse(given) catch |err| return complain(tui.target.describe(err), given);
+        const parsed = target.parse(given) catch |err| return complain(target.describe(err), given);
         // The login in the config file belongs to another daemon.
         return .{
-            .target = target,
+            .target = parsed,
             .username = username orelse "admin",
             .password = password,
             .ca_file = ca_file,

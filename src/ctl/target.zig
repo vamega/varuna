@@ -1,4 +1,4 @@
-//! Parses the address of the daemon that `varuna-tui` connects to.
+//! Parses the address that `varuna-tui` and `varuna-ctl` connect to.
 //!
 //! A bare `host:port` keeps the old HTTP default and port 8080. A URL with a
 //! scheme uses that scheme's default port (80 or 443) and may carry a path
@@ -121,7 +121,7 @@ pub fn describe(err: Error) []const u8 {
         error.EmptyTarget => "the address is empty",
         error.InvalidCharacter => "the address contains a space or control character",
         error.UnsupportedScheme => "only http:// and https:// addresses are supported",
-        error.UserInfoNotAllowed => "credentials in the address are not supported; use --username and --password-file",
+        error.UserInfoNotAllowed => "credentials in the address are not supported; use the login options instead",
         error.QueryOrFragmentNotAllowed => "the address must not contain a query or fragment",
         error.MissingHost => "the address has no host",
         error.InvalidHost => "the host name is not valid",
