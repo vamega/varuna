@@ -349,7 +349,7 @@ const Side = struct {
 };
 
 test "an encryption handshake works in any pieces" {
-    try harness.checkSlow(@src(), struct {
+    try harness.checkVerySlow(@src(), struct {
         fn property(tc: *TestCase) !void {
             const Mode = mse.EncryptionMode;
             const modes = [2]Mode{

@@ -22,10 +22,17 @@ pub fn check(src: std.builtin.SourceLocation, comptime property: anytype) !void 
     return checkCases(src, options.cases, property);
 }
 
-/// For a property that takes more than a millisecond for each input. Above 100 it
-/// gets a fiftieth of the inputs, or a long run would take hours.
+/// For a property that takes more than a millisecond for each input. It runs
+/// every input up to 100, or a fiftieth of the inputs if that is more, so a
+/// long run does not take hours.
 pub fn checkSlow(src: std.builtin.SourceLocation, comptime property: anytype) !void {
     return checkCases(src, @max(@min(options.cases, 100), options.cases / 50), property);
+}
+
+/// For a property that takes far longer than a millisecond for each input. It
+/// runs 20 inputs at 100 cases, 40 at 2000, and 100 at 5000.
+pub fn checkVerySlow(src: std.builtin.SourceLocation, comptime property: anytype) !void {
+    return checkCases(src, @min(options.cases, @max(20, options.cases / 50)), property);
 }
 
 fn checkCases(src: std.builtin.SourceLocation, cases: u64, comptime property: anytype) !void {
