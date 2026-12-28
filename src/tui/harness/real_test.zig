@@ -51,8 +51,8 @@ const Test = struct {
     tools: []const u8,
     pictures: ?[]const u8,
     dir: []const u8,
-    /// Tracker, seeding daemon, downloading daemon.
-    processes: [3]?Shell.ManagedProcess = @splat(null),
+    /// Tracker, seeding daemon, downloading daemon, HTTPS proxy.
+    processes: [4]?Shell.ManagedProcess = @splat(null),
     p: ?*Program = null,
     doing: []const u8 = "",
     steps: usize = 0,
@@ -119,6 +119,7 @@ const Test = struct {
         try self.sizes();
         try self.remove(torrents[0], daemon);
         try self.slowDaemon();
+        try self.https(daemon);
         try self.restart(daemon);
         try self.endings(daemon);
         for (&self.processes) |*slot| if (slot.*) |*x| x.stop();
@@ -214,16 +215,31 @@ const Test = struct {
     }
 
     fn client_(self: *Test, d: Daemon, with_password: bool) !*Program {
+        const p = try self.spawnClient(try self.shell.fmt("127.0.0.1:{d}", .{d.api}), null, with_password);
+        self.p = p;
+        return p;
+    }
+
+    fn spawnClient(self: *Test, target: []const u8, ca_file: ?[]const u8, with_password: bool) !*Program {
         const sh = self.shell;
-        const p = try Program.start(self.gpa, sh.io, .{
-            .argv = &.{ self.client, try sh.fmt("127.0.0.1:{d}", .{d.api}) },
+        var argv_buf: [4][]const u8 = undefined;
+        var n: usize = 0;
+        argv_buf[n] = self.client;
+        n += 1;
+        argv_buf[n] = target;
+        n += 1;
+        if (ca_file) |ca| {
+            argv_buf[n] = "--ca-file";
+            argv_buf[n + 1] = ca;
+            n += 2;
+        }
+        return Program.start(self.gpa, sh.io, .{
+            .argv = argv_buf[0..n],
             .env = &.{
                 "TERM=xterm-256color",               "COLORTERM=truecolor",
                 try sh.fmt("HOME={s}", .{self.dir}), if (with_password) "VARUNA_PASSWORD=" ++ password else "UNUSED=",
             },
         });
-        self.p = p;
-        return p;
     }
 
     /// The program writes no text that a stranger chose into the title, and so
@@ -467,6 +483,89 @@ const Test = struct {
         try p.run("wait:\"waiting for an answer\" ? wait:\"change the pane\" esc / \"zzz\" wait:\"Nothing matches\" esc");
         _ = linux.kill(pid, .CONT);
         try p.run("wait:\"online\"");
+    }
+
+    fn https(self: *Test, d: Daemon) !void {
+        const sh = self.shell;
+        const port = try sh.portOrFree(null);
+        const dir = try sh.path(&.{ self.dir, "https" });
+        try sh.makePath(dir);
+        const request_log = try sh.path(&.{ dir, "requests.log" });
+        try sh.writeFile(request_log, "");
+        self.processes[3] = try sh.spawnLogged(&.{
+            "python3",
+            try sh.absPath("scripts/tui_https_proxy.py"),
+            "--port",
+            try sh.fmt("{d}", .{port}),
+            "--bind",
+            "127.0.0.1",
+            "--bind",
+            "127.0.0.2",
+            "--backend",
+            try sh.fmt("127.0.0.1:{d}", .{d.api}),
+            "--prefix",
+            "/varuna",
+            "--cert",
+            try sh.absPath("testdata/tls/test-leaf.pem"),
+            "--key",
+            try sh.absPath("testdata/tls/test-leaf-key.pem"),
+            "--request-log",
+            request_log,
+        }, .{
+            .stdout_log = try sh.path(&.{ dir, "proxy.out" }),
+            .stderr_log = try sh.path(&.{ dir, "proxy.err" }),
+        });
+        try sh.waitForService(&self.processes[3].?, port, 10_000);
+        const ca = try sh.absPath("testdata/tls/test-ca.pem");
+        const target = try sh.fmt("https://127.0.0.1:{d}/varuna", .{port});
+
+        self.step("connect over HTTPS through a path-prefixed reverse proxy");
+        {
+            const p = try self.spawnClient(target, ca, true);
+            defer p.deinit();
+            try p.run(try sh.fmt(
+                "wait:\"● online\" wait:\"https://127.0.0.1:{d}/varuna\" wait:\"album\"",
+                .{port},
+            ));
+            self.step("pause and resume a torrent over HTTPS");
+            try p.run("/ \"album\" enter space wait:\"Paused: album\" wait:\"Finished  ━\" space wait:\"Resumed: album\"");
+            try expectEnd(p, "q", null);
+        }
+
+        // Everything after this point must fail before an HTTP request is sent.
+        try sh.writeFile(request_log, "");
+        self.step("an untrusted HTTPS certificate is refused before login");
+        {
+            const p = try self.spawnClient(target, null, true);
+            defer p.deinit();
+            try p.run("wait:\"the daemon's TLS certificate could not be verified\"");
+            try expectEnd(p, "q", null);
+        }
+        self.step("a certificate for another address is refused");
+        {
+            const wrong = try sh.fmt("https://127.0.0.2:{d}/varuna", .{port});
+            const p = try self.spawnClient(wrong, ca, true);
+            defer p.deinit();
+            try p.run("wait:\"the daemon's TLS certificate could not be verified\"");
+            try expectEnd(p, "q", null);
+        }
+        self.step("a missing CA bundle file is reported clearly");
+        {
+            const missing = try sh.absPath("testdata/tls/missing-ca.pem");
+            const p = try self.spawnClient(target, missing, true);
+            defer p.deinit();
+            try p.run("wait:\"the CA certificate file could not be loaded\"");
+            try expectEnd(p, "q", null);
+        }
+
+        self.processes[3].?.stop();
+        self.processes[3] = null;
+        const log = try std.Io.Dir.cwd().readFileAlloc(sh.io, request_log, self.gpa, .limited(1 << 20));
+        defer self.gpa.free(log);
+        if (log.len != 0) {
+            printReport("refused HTTPS clients reached the proxy:\n{s}\n", .{log});
+            return error.RequestAfterRefusedTls;
+        }
     }
 
     fn restart(self: *Test, d: Daemon) !void {
