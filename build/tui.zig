@@ -28,6 +28,8 @@ pub const Options = struct {
     daemon: *std.Build.Step.Compile,
     tools: *std.Build.Step.Compile,
     test_filters: []const []const u8,
+    /// Build flags that the nested `-Dtui=...` invocation must inherit.
+    forward_args: []const []const u8 = &.{},
 };
 
 pub fn add(b: *std.Build, options: Options) void {
@@ -39,6 +41,7 @@ pub fn add(b: *std.Build, options: Options) void {
             if (!options.target.query.isNative())
                 again.addArg(b.fmt("-Dtarget={s}", .{options.target.query.zigTriple(b.allocator) catch @panic("OOM")}));
             for (options.test_filters) |f| again.addArg(b.fmt("-Dtest-filter={s}", .{f}));
+            for (options.forward_args) |arg| again.addArg(arg);
             again.setCwd(b.path("."));
             again.stdio = .inherit;
             again.addArg("--");

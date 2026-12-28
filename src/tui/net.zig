@@ -15,8 +15,11 @@ const max_answer_mib = 256;
 pub const Net = struct {
     gpa: Allocator,
     io: std.Io,
+    scheme: api_client.Scheme = .http,
     host: []const u8,
     port: u16,
+    base_path: []const u8 = "",
+    ca_file: ?[]const u8 = null,
     home: []const u8,
     context: *anyopaque,
     /// Takes ownership of the response. Called on a worker thread.
@@ -120,7 +123,15 @@ pub const Net = struct {
     }
 
     fn exchange(self: *Net, arena: Allocator, request: api.Request, path: []const u8, body: []const u8, content_type: []const u8) !api_client.Response {
-        var client: api_client.Client = .{ .arena = arena, .host = self.host, .port = self.port, .max_response_size = max_answer_mib << 20 };
+        var client: api_client.Client = .{
+            .arena = arena,
+            .scheme = self.scheme,
+            .host = self.host,
+            .port = self.port,
+            .base_path = self.base_path,
+            .ca_file = self.ca_file,
+            .max_response_size = max_answer_mib << 20,
+        };
         if (request.kind != .login) {
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
@@ -145,6 +156,13 @@ fn reason(err: anyerror) []const u8 {
         error.RequestTimedOut => "no answer within 30 seconds",
         error.DnsResolutionFailed => "the host name is unknown",
         error.SocketCreateFailed => "the host cannot be reached",
+        error.TlsCertVerifyFailed => "the daemon's TLS certificate could not be verified",
+        error.TlsHandshakeFailed => "the TLS handshake with the daemon failed",
+        error.TlsInitFailed, error.TlsSslFailed => "TLS could not be started",
+        error.CertificateLoadFailed => "the CA certificate file could not be loaded",
+        error.HttpsNotSupported, error.TlsNotAvailable => "this build does not support HTTPS",
+        error.TlsReadFailed, error.TlsWriteFailed => "the encrypted connection failed",
+        error.InvalidUrl, error.UrlTooLong => "the address is not valid",
         error.ResponseTooLarge => std.fmt.comptimePrint("the answer is larger than {d} MiB", .{max_answer_mib}),
         error.OutOfMemory => "out of memory",
         else => @errorName(err),

@@ -294,6 +294,15 @@ pub fn build(b: *std.Build) void {
     ) orelse &.{};
 
     // ── varuna-tui (terminal client) ──────────────────────
+    // The nested `-Dtui=...` build must use the same backends, especially TLS.
+    const tui_forward_args = [_][]const u8{
+        b.fmt("-Dtls={t}", .{tls_backend}),
+        b.fmt("-Dcrypto={t}", .{crypto_backend}),
+        b.fmt("-Dio={t}", .{io_backend}),
+        b.fmt("-Dsqlite={t}", .{sqlite_mode}),
+        b.fmt("-Dcares={t}", .{cares_mode}),
+        b.fmt("-Ddns={s}", .{if (selection) |s| @tagName(s) else if (target.result.os.tag == .linux) "linux" else "threadpool"}),
+    };
     tui.add(b, .{
         .target = target,
         .optimize = optimize,
@@ -302,6 +311,7 @@ pub fn build(b: *std.Build) void {
         .daemon = daemon_exe,
         .tools = tools_exe,
         .test_filters = test_filters,
+        .forward_args = &tui_forward_args,
     });
 
     if (dist_build) return;

@@ -58,26 +58,31 @@ const ScreenLog = struct {
 var screen_log: ScreenLog = undefined;
 
 const usage =
-    \\Usage: varuna-tui [options] [host:port]
+    \\Usage: varuna-tui [options] [target]
     \\
-    \\Without host:port it uses the address and login from varuna's config file.
+    \\Without a target it uses the address and login from varuna's config file.
+    \\A target may be host:port, http://host[:port][/prefix], or
+    \\https://host[:port][/prefix]. A bare host uses HTTP and port 8080;
+    \\http:// uses port 80 and https:// uses port 443.
     \\
     \\  --username NAME        user name of the WebAPI
     \\  --password-file FILE   read the password from the first line of FILE
+    \\  --ca-file FILE         trust certificates signed by the CAs in FILE
     \\  --colour MODE          rgb, 256, none, or auto (the default)
     \\  -h, --help             show this text
     \\  -V, --version          show the version
     \\
-    \\The password can also be in the environment variable VARUNA_PASSWORD.
+    \\HTTPS verifies the server certificate and host name; SSL_CERT_FILE is read
+    \\too. The password can also be in the environment variable VARUNA_PASSWORD.
     \\Without a password the program asks. Press ? inside for the keys.
     \\
 ;
 
 const Options = struct {
-    host: []const u8,
-    port: u16,
+    target: tui.target.Target,
     username: []const u8,
     password: ?[]const u8,
+    ca_file: ?[]const u8 = null,
     depth: ?tui.theme.Depth = null,
     logs: logging.Options = .{},
 };
@@ -143,14 +148,20 @@ fn run(init: std.process.Init, options: Options) !void {
     try w.flush();
 
     var state: tui.model.State = .init(gpa);
-    state.address = try std.fmt.allocPrint(init.arena.allocator(), "{s}:{d}", .{ options.host, options.port });
+    state.address = try options.target.display(init.arena.allocator());
     if (options.password) |p| state.setLogin(options.username, p) else state.user.set(options.username);
 
     var net: Net = .{
         .gpa = gpa,
         .io = io,
-        .host = options.host,
-        .port = options.port,
+        .scheme = switch (options.target.scheme) {
+            .http => .http,
+            .https => .https,
+        },
+        .host = options.target.host,
+        .port = options.target.port,
+        .base_path = options.target.base_path,
+        .ca_file = options.ca_file,
         .home = init.environ_map.get("HOME") orelse "/",
         .context = &loop,
         .deliver = deliver,
@@ -262,6 +273,7 @@ fn parseArgs(arena: std.mem.Allocator, io: std.Io, init: std.process.Init) !Opti
     var address: ?[]const u8 = null;
     var username: ?[]const u8 = null;
     var password: ?[]const u8 = init.environ_map.get("VARUNA_PASSWORD");
+    var ca_file: ?[]const u8 = null;
     var depth: ?tui.theme.Depth = null;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
@@ -288,6 +300,9 @@ fn parseArgs(arena: std.mem.Allocator, io: std.Io, init: std.process.Init) !Opti
             const bytes = std.Io.Dir.cwd().readFileAlloc(io, value, arena, .limited(4096)) catch |err|
                 return complain(@errorName(err), value);
             password = bytes[0 .. std.mem.indexOfAny(u8, bytes, "\r\n") orelse bytes.len];
+        } else if (std.mem.eql(u8, arg, "--ca-file")) {
+            if (value.len == 0) return complain("the CA file path is empty", value);
+            ca_file = value;
         } else if (std.mem.eql(u8, arg, "--colour") or std.mem.eql(u8, arg, "--color")) {
             const modes = std.StaticStringMap(?tui.theme.Depth).initComptime(.{
                 .{ "rgb", .rgb }, .{ "256", .indexed }, .{ "none", .mono }, .{ "auto", null },
@@ -297,24 +312,24 @@ fn parseArgs(arena: std.mem.Allocator, io: std.Io, init: std.process.Init) !Opti
     }
 
     if (address) |given| {
-        const text = if (std.mem.startsWith(u8, given, "http://")) given[7..] else given;
-        if (std.mem.startsWith(u8, text, "https:")) return complain("https is not supported; use a tunnel or http", given);
-        const host_port = std.mem.trimEnd(u8, text, "/");
-        const colon = std.mem.lastIndexOfScalar(u8, host_port, ':');
-        const host = host_port[0 .. colon orelse host_port.len];
-        const port = if (colon) |c| std.fmt.parseInt(u16, host_port[c + 1 ..], 10) catch return complain("bad port", given) else 8080;
-        if (host.len == 0) return complain("bad address", given);
+        const target = tui.target.parse(given) catch |err| return complain(tui.target.describe(err), given);
         // The login in the config file belongs to another daemon.
-        return .{ .host = host, .port = port, .username = username orelse "admin", .password = password, .depth = depth };
+        return .{
+            .target = target,
+            .username = username orelse "admin",
+            .password = password,
+            .ca_file = ca_file,
+            .depth = depth,
+        };
     }
     const config = varuna.config.loadDefault(arena) catch |err| return complain("cannot read the config file", @errorName(err));
     const d = config.value.daemon;
     return .{
         .logs = try config.value.logging.options(),
-        .host = d.apiHost(),
-        .port = d.api_port,
+        .target = .{ .host = d.apiHost(), .port = d.api_port },
         .username = username orelse d.api_username,
         .password = password orelse d.api_password,
+        .ca_file = ca_file,
         .depth = depth,
     };
 }
