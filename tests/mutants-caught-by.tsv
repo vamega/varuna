@@ -256,6 +256,7 @@ existing-files-not-checked	tests.all	restore_test.test.a torrent added again at 
 exit-asks-for-more-pieces	tests.all	disk_failure_test.test.an exit finishes the pieces that are on their way, and asks for no others
 exit-drops-late-pieces	tests.all	disk_failure_test.test.an exit finishes the pieces that are on their way, and asks for no others
 exit-waits-for-dead-checks	src.root	io.seed_handler.test.the end of the event loop does not wait for a check that ended with the hasher
+extensions-bep10-client-stale	src.root	net.extensions.test.client version advertises the canonical Varuna identity
 failed-event-loop-keeps-io	src.root	io.event_loop.test.an event loop that cannot be made leaves nothing behind
 failed-event-loop-keeps-send-pool	src.root	io.event_loop.test.an event loop whose first torrent fails leaves nothing behind
 failed-first-torrent-keeps-event-loop	src.root	io.event_loop.test.an event loop whose first torrent fails leaves nothing behind
@@ -316,6 +317,7 @@ http-body-start-in-last-piece	tests.properties.all	fragments.test.an HTTP answer
 http-consumes-next-message	tests.properties.all	fragments.test.HTTP chunked messages end exactly after the trailers in any pieces
 http-pools-surplus	tests.all	executor_lifetime_test.test.response bodies are decoded, bounded and checked
 http-trailers-without-limit	src.root	io.http_parser.test.HTTP chunk extensions and trailers are bounded across reads
+http-user-agent-stale	src.root	io.http_parse.test.default request advertises the canonical User-Agent
 huge-page-cache-forgets-holes	src.root	storage.huge_page_cache.test.huge page cache alloc and reset
 huge-page-cache-size-overflows	src.root	storage.huge_page_cache.test.huge page cache of more bytes than there are addresses is empty
 hybrid-added-twice	tests.all	restore_test.test.a link with only a v2 hash becomes a torrent that keeps this hash
@@ -326,14 +328,14 @@ hybrid-files-not-aligned	src.root	torrent.metainfo.test.both parts of a hybrid t
 hybrid-files-not-compared	src.root	torrent.metainfo.test.both parts of a hybrid torrent must have the same files
 hybrid-recheck-checks-v1-only	tests.all	recheck_test.test.a recheck of a hybrid torrent checks both hashes
 idle-utp-peer-sent-again	src.root	rpc.sync.test.peer hash changes when peer fields change
+importer-defaults-applied-torrents-to-stopped	tests.all	importer_test.test.offline apply imports safe qBittorrent rows idempotently and restores them
+importer-drops-lifetime-transfer-totals	tests.all	importer_test.test.offline apply imports safe qBittorrent rows idempotently and restores them
 importer-forgets-mapped-files-warning	tests.all	importer_test.test.qbittorrent flags renames missing files size mismatch corruption duplicates and orphans
 importer-leaks-tracker-passkey	src.root	tools.importer.test.redact tracker URLs removes passkeys in paths and queries
-importer-rtorrent-keeps-own-directory	src.root	tools.importer.test.rtorrent multi file directory ending in torrent name uses parent
-importer-skips-file-size-mismatch	tests.all	importer_test.test.qbittorrent flags renames missing files size mismatch corruption duplicates and orphans
-importer-defaults-applied-torrents-to-stopped	tests.all	importer_test.test.offline apply imports safe qBittorrent rows idempotently and restores them
 importer-never-imports-renamed-conflict	tests.all	importer_test.test.offline apply imports safe qBittorrent rows idempotently and restores them
 importer-reimport-replaces-existing-row	tests.all	importer_test.test.offline apply imports safe qBittorrent rows idempotently and restores them
-importer-drops-lifetime-transfer-totals	tests.all	importer_test.test.offline apply imports safe qBittorrent rows idempotently and restores them
+importer-rtorrent-keeps-own-directory	src.root	tools.importer.test.rtorrent multi file directory ending in torrent name uses parent
+importer-skips-file-size-mismatch	tests.all	importer_test.test.qbittorrent flags renames missing files size mismatch corruption duplicates and orphans
 importer-skips-unchecked-piece-bitfield	tests.all	importer_test.test.offline apply imports safe qBittorrent rows idempotently and restores them
 inactive-seeding-limit-ignored	src.root	daemon.session_manager.test.checkTorrentShareLimit inactive seeding time and per-torrent actions
 inactive-time-counts-pauses	src.root	daemon.torrent_session.test.inactive seeding time counts seeding intervals and resets on upload
@@ -852,6 +854,7 @@ varlink-outage-follows-vpn	tests.properties.all	dns.test.DNS recovery retries Va
 varlink-recovery-late	tests.properties.all	dns.test.DNS recovery retries Varlink at five seconds or immediately on a new VPN
 varlink-uses-down-link	src.root	io.dns_varlink.test.c-ares Varlink checks link state even when a down device still has an index
 varlink-uses-macos-af-inet6	src.root	io.dns_varlink.test.c-ares Varlink rejects malformed frames and picks the requested interface
+version-peer-id-prefix-swaps-minor-and-patch	src.root	version.test.canonical version identity is 0.1.0
 waiting-candidate-forgotten	src.root	io.event_loop.test.peer candidates persist when connection capacity is exhausted
 waiting-peers-not-woken	tests.all	peer_rules_test.test.blocks whose request could not be sent are requested again
 waiting-recheck-never-reads	tests.all	recheck_test.test.the rechecks of many torrents share a limit of pieces for each pass

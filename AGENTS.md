@@ -16,6 +16,7 @@ Keep implementation under `src/`. The current major subsystems are:
 - `src/ctl/` - `varuna-ctl` daemon control CLI
 - `src/tui/` - `varuna-tui` terminal client: state (`model.zig`), drawing (`render.zig`), network (`net.zig`), and the harness that shows and tests its screens (`harness/`)
 - `src/tools/` - `varuna-tools` (torrent create / inspect / verify, offline qBittorrent and rTorrent collection import dry-run and explicit resume DB apply)
+- `src/version.zig` - canonical version from `build.zig.zon` (peer ID prefix, HTTP `User-Agent`, BEP 10 client string, and CLI `--version`)
 - `src/bench/` - CPU microbenchmarks (parser, bencode, SHA-1, metainfo) wired through `zig build bench`
 - `src/perf/` - benchmarks and profiling helpers exposed through `build.zig`
 - `src/automation/` - Zig-based repository automation and harnesses that replace ad hoc shell scripting; intentionally isolated from daemon/core modules
@@ -224,6 +225,7 @@ When adding daemon I/O, use the ring or event loop and run `zig build test-sysca
 See [docs/io_uring_static_violation_analysis.md](docs/io_uring_static_violation_analysis.md) for the static analysis of current and historical violations.
 
 ## Key Docs
+- [Canonical version identity](progress-reports/2026-12-28-version-identity.md) - `build.zig.zon` as the single version source for binaries, peer IDs, HTTP `User-Agent` and BEP 10 client identification
 - [Lean 4 formal verification suite and audit fixes](progress-reports/2026-12-28-formal-lean-and-audit-fixes.md) - 18 std-only Lean 4 modules (unified `io_uring` `LoanHolder`, BEP 52 Merkle, layout bijection, file ownership, uTP seq/SACK, DHT `PeerStore`, allocators), `BlockingOpPool.tla`, sharpened `QF_BV` Z3 suite, and real fixes in `peer_store`, `file_owners`, `ledbat`, `layout`, and `mutants`
 - [Share limits](progress-reports/2026-12-28-share-limits.md) - inactive seeding limits, per-torrent share-limit actions and schema v8 persistence
 - [Transfer accounting](progress-reports/2026-12-28-transfer-accounting.md) - wire bytes vs verified bytes, daemon-run session totals, qBittorrent share ratios and persisted monotonic active time

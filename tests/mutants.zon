@@ -5517,4 +5517,28 @@
         .old = "const piece_count = (total_size - 1) / piece_length + 1;",
         .new = "const piece_count = (total_size + piece_length - 1) / piece_length;",
     },
+    .{
+        .name = "version-peer-id-prefix-swaps-minor-and-patch",
+        .file = "src/version.zig",
+        .old = "const prefix_value = formatPeerIdPrefix(major, minor, patch);",
+        .new = "const prefix_value = formatPeerIdPrefix(major, patch, minor);",
+    },
+    .{
+        .name = "http-user-agent-stale",
+        .file = "src/io/http_parse.zig",
+        .old = "user_agent: []const u8 = version.user_agent,",
+        .new = "user_agent: []const u8 = \"varuna/0.1\",",
+    },
+    .{
+        .name = "http-user-agent-stale",
+        .file = "src/io/http_executor.zig",
+        .old = ".user_agent = version.user_agent,",
+        .new = ".user_agent = \"varuna/0.1\",",
+    },
+    .{
+        .name = "extensions-bep10-client-stale",
+        .file = "src/net/extensions.zig",
+        .old = "pub const client_version = version.bep10_client;",
+        .new = "pub const client_version = \"varuna\";",
+    },
 }
