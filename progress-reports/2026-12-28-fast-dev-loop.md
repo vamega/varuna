@@ -61,3 +61,40 @@ An audit of 46 historical Varuna agent sessions (5,011 tool calls, 10.7 hours of
 - `src/automation/formal.zig:79-245` — concurrent `runTla` and `runZ3`
 - `tui-harness/build.zig`, `tui-harness/build.zig.zon`, `build/tui.zig` — isolated Ghostty PTY harness package
 - `AGENTS.md` — 5-tier test hierarchy and change-scope matrix
+
+## Wave 2 Follow-Up (`821e9525..bfe0efa4`)
+
+After a 2-round adversarial review and trace-replay analysis of the 189 s `verify` run, a second wave landed 13 scoped commits across unit/integration/property tests, the `verify` scheduler, cache normalization, and live-daemon E2E harnesses:
+
+1. **Unit, integration, and property test speedups**:
+   - `src/io/utp_handler.zig`, `src/storage/move_job.zig`, `src/io/event_loop.zig`, `src/io/peer_handler.zig`: pinned MSE seed (`90` + `0x13` assertion), parallelized `move_job` 16-case fault matrix with per-case leak-checking `SafeAllocator` + small `SimIO`, and added `EventLoop.initBareWithIOCapacity` + parallelized 268-cut handshake test. `test-unit` dropped **5.9–6.8 s → 3.7–4.0 s**.
+   - `tests/sim_mse_handshake_test.zig`, `tests/magnet_test.zig`, `tests/dht_many_torrents_test.zig`: pinned MSE prefix seed (`97`), lowered secondary uTP seed `submitTimeout` waits (100 ms → 5 ms with preserved elapsed budget), precomputed immutable 3,000 × 26-byte DHT compact nodes, and replaced bit-by-bit `nodesNear` with byte-oriented `prefixBounds` (verified bit-equivalent across `0..=160` bits).
+   - `tests/properties/harness.zig`, `tests/properties/fragments.zig`: kept `checkSlow` unchanged across all 9 other call sites (which catch mutants) and added encryption-only `checkVerySlow` (`@min(options.cases, @max(20, options.cases / 50))` → 20/40/100 cases for `test`/`quick`/`full`). `test-properties` dropped **17.1 s → 5.9 s** (100 cases) and **24.6 s → 12.9 s** (2,000 cases in `verify`).
+
+2. **Scheduler, telemetry, composable escalation, and cache normalization**:
+   - `src/automation/run_tests.zig`: monotonic `.awake` per-test timing into contention-free `durations_ms`, `--slowest N` (default 5 on unfiltered runs), optional `--warn-slow-ms` / `VARUNA_WARN_SLOW_MS` (warnings only, never hard-failing on wall time), and `arch`/`jobs`/`seed` summary line.
+   - `src/automation/checks.zig`, `src/automation/verify.zig`: two-class mutex+condvar scheduler (`jobs = @min(6, @max(2, cores / 2))`, `max_cpu_heavy = @min(3, @max(1, cores / 4))`, zero head-of-line blocking for lightweight checks) + LPT ordering starting `bind-*` scenarios at `t = 0` alongside `test`.
+   - `build.zig`, `src/automation/verify.zig`, `AGENTS.md`: added `test-extra` (`test = test-fast + test-extra` when unfiltered, same 7 `test-binaries`), orthogonal positive `verify -- --group core|types|e2e|formal` (`--group types` runs in **19 s** warm), stricter `verify -- --check-steps` (`Check.covers`, duplicate/stale checks, `.ghostty` guard), and top-of-`AGENTS.md` Quick Verification Ladder.
+   - `build.zig`, `flake.nix`, `src/automation/swarm_scenarios.zig`: content-addressed `translateHeader` via `b.addWriteFiles()` (`varuna-<name>.h` + `@embedFile`), exact `-rpath $out/lib` strip from `NIX_LDFLAGS` (keeping per-worktree `.zig-cache` default with `VARUNA_SHARED_ZIG_CACHE=1` opt-in), and `limits` split into parallel `limits-upload` + `limits-download` subprocesses (preserving `limits` alias; **32 s → 15 s** wall).
+
+3. **Live-daemon E2E harnesses**:
+   - `src/automation/wire_probe.zig`: phase timing showed 35.7 s of 37.7 s in `reused-slot` was Nagle + delayed ACK across 8×17-byte writes; enabling `TCP_NODELAY` + a single 136-byte write while alternating 8-distinct-piece and same-piece rounds (repairing stale-read coverage around `seed_handler.zig:297-319` coalescing) cut `reused-slot` **38.5–43.9 s → 1.3–3.3 s**.
+   - `src/automation/harness.zig`, `src/automation/main.zig`: adaptive completion polling (50–250 ms), explicit `deleteAllTorrents` completion barrier before `clearDir`, checked `/_reset` response, and poll-based accounting check cut `test-web-seed-e2e` **25.8 s → 9.6–9.8 s** solo (**14.2 s** under full `verify` load).
+   - `src/automation/api_compat.zig`, `scripts/api_compat_client.py`: precomputed test PBKDF2 hash (-1.6 s), 30 ms `wait_for` polling, `HarnessTimeout` (aborting instead of comparing identical timeouts), per-hash tracker announce counts, exact `synced()` field predicates (fixing a silent `KeyError` bug in `change ratio, in sync`), and replaced redundant `settled()` waits. `test-api-compat` dropped **53.8 s → 38.0–40.4 s** with 0 new `accepted` entries.
+
+### Wave 2 Measured Summary (x86_64-linux, 12 cores)
+
+| Check / Loop | Pre-Wave 1 | Post-Wave 1 | Post-Wave 2 | Total Speedup |
+|---|---:|---:|---:|---:|
+| `zig build test-unit` (1,558 tests) | 35.9 s | 5.9–6.8 s | **3.7–4.0 s** | **~9×** |
+| `zig build test-fast` (2,622 tests) | ~298 s | ~42 s | **41–45 s** (37.1 s `tests.all`) | **~6.9×** |
+| `zig build test-properties` (100 / 2,000 cases) | 40.4 s / 63.5 s | 12.9 s / 22.5 s | **5.9 s / 12.9 s** | **5.0–6.8×** |
+| `test-scenarios -- reused-slot` | 43.9 s | 43.9 s | **1.3–3.3 s** | **13–33×** |
+| `test-scenarios -- limits` | 32.1 s | 32.1 s | **15.0 s** (14.5 + 14.7 s parallel) | **2.1×** |
+| `zig build test-web-seed-e2e` | 25.8 s | 25.8 s | **9.6–9.8 s** solo (14.2 s loaded) | **2.7×** |
+| `zig build test-api-compat` | 53.8 s | 48.8–53.8 s | **38.0–40.4 s** | **1.4×** |
+| `zig build verify -- --group types` (warm) | — | — | **19 s** (6 checks) | new |
+| `zig build verify` (`.#performance-tools`, 38 checks) | 495–576 s | 189–245 s | **140 s** (93 s parallel + 38 s `api-compat`) | **3.5–4.1×** |
+
+### Remaining Follow-Up
+- **Keeping `test-api-compat` `.alone = true`**: under the 5× loaded overlap gate, 4/5 runs passed and 1/5 hit `HarnessTimeout` (20 s) on Varuna's `files are gone` step because `/tmp` SQLite `fsync` contention delayed `resume.db`'s `saved_first` delete ticket to 21.79 s. Keep `.alone = true` until `store_writer` / `saved_first` delete latency under concurrent disk `fsync` load is improved (at which point `verify` drops to ~102 s).
