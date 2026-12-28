@@ -76,11 +76,18 @@ test "skipped files come from a web seed only where they share a piece" {
 }
 
 test "a web seed gives a file whose URL is long" {
-    // 255 bytes that need three characters each.
+    // Three 255-byte components encode to 2,295 bytes, beyond the HTTP
+    // executor URL limit while fitting the native path limit.
     const name: [255]u8 = @splat(0xe4);
     var d: Download = undefined;
-    try d.initFiles(1024, &.{ .{ .size = 1500 }, .{ .size = 100 } }, &@as([8][]const u8, @splat(&name)));
+    try d.initFiles(1024, &.{ .{ .size = 1500 }, .{ .size = 100 } }, &@as([3][]const u8, @splat(&name)));
     defer d.deinit();
+
+    const manager = d.el.getTorrentContext(d.tid).?.web_seed_manager.?;
+    const url = try manager.buildFileUrl(testing.allocator, 0, 0);
+    defer testing.allocator.free(url);
+    try testing.expect(url.len > 2048);
+
     try d.finish();
 }
 

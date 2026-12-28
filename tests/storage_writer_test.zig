@@ -178,13 +178,22 @@ test "PieceStoreOf(SimIO): init leaves its operations alone when the backend fai
     while (sim.loans.items.len > 0) try sim.tick(1);
     try std.testing.expectEqual(files_before, try openFileCount());
 
-    // Also those of a batch for the pool.
-    sim.fail_all_ticks = true;
-    try std.testing.expectError(error.InjectedTickFailure, PieceStoreOfSim.initPooled(allocator, &session, &sim, null, false, 2));
-    try std.testing.expectEqual(files_before + 2, try openFileCount());
-    sim.fail_all_ticks = false;
-    while (sim.loans.items.len > 0) try sim.tick(1);
-    try std.testing.expectEqual(files_before, try openFileCount());
+    // Pooled identity checks only exist on Linux. Keep its injected failure
+    // coverage there, and assert the documented unsupported path elsewhere.
+    if (comptime @import("builtin").os.tag == .linux) {
+        sim.fail_all_ticks = true;
+        try std.testing.expectError(error.InjectedTickFailure, PieceStoreOfSim.initPooled(allocator, &session, &sim, null, false, 2));
+        try std.testing.expectEqual(files_before + 2, try openFileCount());
+        sim.fail_all_ticks = false;
+        while (sim.loans.items.len > 0) try sim.tick(1);
+        try std.testing.expectEqual(files_before, try openFileCount());
+    } else {
+        try std.testing.expectError(error.OperationNotSupported, PieceStoreOfSim.initPooled(allocator, &session, &sim, null, false, 2));
+        try std.testing.expectEqual(files_before, try openFileCount());
+        try std.testing.expectEqual(0, sim.loans.items.len);
+        try std.testing.expectError(error.FileNotFound, tmp.dir.access("download/root/alpha", .{}));
+        try std.testing.expectError(error.FileNotFound, tmp.dir.access("download/root/beta/gamma", .{}));
+    }
 
     // One failure is not the end of the backend.
     sim.fail_next_tick = true;
