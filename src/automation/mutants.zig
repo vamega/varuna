@@ -43,21 +43,46 @@ const caught_by_file = "tests/mutants-caught-by.tsv";
 /// `unsure`: a test failed, but not each time, or some tests could not run.
 const Verdict = enum { caught, survived, unsure, stale, failed_to_run };
 
+/// Worktree-local scratch root so parallel worktrees never collide on locks.
+const scratch_root = "zig-out/.mutants";
+
+/// Known binaries of `zig build test-binaries`, ordered smallest-first so lazy
+/// builds and full scans try cheap binaries before `tests.all`.
+const candidate_binaries = [_][]const u8{
+    "src.io.kqueue_posix_io",
+    "src.io.kqueue_mmap_io",
+    "src.ctl.root",
+    "src.automation.main",
+    property_binary,
+    "src.root",
+    "tests.all",
+};
+
 /// The names of the tests in one binary of the unmodified copy.
-const Tests = struct { binary: []const u8, names: []const []const u8, size: u64 };
+const Tests = struct {
+    binary: []const u8,
+    names: []const []const u8 = &.{},
+    size: u64 = 0,
+    state: enum { unloaded, ready, absent } = .unloaded,
+};
 const Place = struct { binary: usize, index: u32 };
 const Guess = struct { why: []const u8, binary: usize, tests: []const u32 };
 
 const Queue = struct {
     shell: *Shell,
-    /// For the copies with a bug. Each has its own cache: builds that share one
-    /// wait for each other, and the cache can be removed afterwards.
+    /// For the copies with a bug. Each worker keeps its own warm `.zig-cache`
+    /// inside its scratch directory so parallel builds never contend on locks.
     env: *const std.process.Environ.Map,
     zig_exe: []const u8,
     seed: u32,
+    /// Optional `--hint <substr>` patterns prioritizing matching tests first.
+    hints: []const []const u8,
     /// The unmodified copy.
     base: []const u8,
-    binaries: []const Tests,
+    /// Lazily populated test binaries (guarded by `base_mutex`).
+    binaries: []Tests,
+    all_base_built: bool = false,
+    base_mutex: sync.Mutex = .{},
     /// Runs of edits with the same name.
     mutants: []const []const Edit,
     /// All of the list, also if only some are wanted.
@@ -83,6 +108,62 @@ const Queue = struct {
         }
     }
 
+    /// Lazily compiles and indexes one unmodified test binary in `self.base`.
+    fn ensureBaseBinary(self: *Queue, binary: usize) !bool {
+        self.base_mutex.lock();
+        defer self.base_mutex.unlock();
+        if (self.binaries[binary].state == .ready) return true;
+        if (self.binaries[binary].state == .absent) return false;
+
+        const name = self.binaries[binary].binary;
+        if (std.mem.eql(u8, name, property_binary) and self.shell.env.get("VARUNA_LIBHEGEL") == null) {
+            self.binaries[binary].state = .absent;
+            return false;
+        }
+        const arena = self.shell.arena.allocator();
+        const option = try std.fmt.allocPrint(arena, "-Dtest-binary={s}", .{name});
+        const built = try self.zigBuild(arena, self.base, &.{ "test-binaries", option });
+        const bin_rel = try fs.path.join(arena, &.{ self.base, "zig-out/tests", name });
+        const st = fs.cwd().statFile(bin_rel) catch {
+            self.binaries[binary].state = .absent;
+            return false;
+        };
+        if (!built.passed) {
+            self.binaries[binary].state = .absent;
+            return false;
+        }
+        const loaded = try (try openBinary(arena, self, self.base, name, self.base)).names(arena, self.shell.io);
+        self.binaries[binary].names = loaded;
+        self.binaries[binary].size = st.size;
+        self.binaries[binary].state = .ready;
+        return true;
+    }
+
+    /// Builds every unmodified test binary in `self.base` (fallback when lazy
+    /// targeted guesses did not catch a mutant).
+    fn ensureAllBaseBinaries(self: *Queue) !void {
+        self.base_mutex.lock();
+        defer self.base_mutex.unlock();
+        if (self.all_base_built) return;
+        const arena = self.shell.arena.allocator();
+        const built = try self.zigBuild(arena, self.base, &.{"test-binaries"});
+        if (!built.passed) return error.BaseBuildFailed;
+        var dir = try fs.cwd().openDir(try fs.path.join(arena, &.{ self.base, "zig-out/tests" }), .{ .iterate = true });
+        defer dir.close();
+        var entries = dir.iterate();
+        while (try entries.next()) |entry| {
+            const idx = binaryIn(self.binaries, entry.name) orelse continue;
+            if (self.binaries[idx].state == .ready) continue;
+            self.binaries[idx].names = try (try openBinary(arena, self, self.base, self.binaries[idx].binary, self.base)).names(arena, self.shell.io);
+            self.binaries[idx].size = (try dir.statFile(entry.name)).size;
+            self.binaries[idx].state = .ready;
+        }
+        for (self.binaries) |*b| if (b.state == .unloaded) {
+            b.state = .absent;
+        };
+        self.all_base_built = true;
+    }
+
     fn run(self: *Queue, arena: std.mem.Allocator, dir: []const u8, mutant: []const Edit) !Verdict {
         const name = mutant[0].name;
         const started = std.Io.Timestamp.now(self.shell.io, .awake);
@@ -98,11 +179,6 @@ const Queue = struct {
             });
         }
 
-        const guesses = blk: {
-            self.mutex.lock();
-            defer self.mutex.unlock();
-            break :blk try guess(arena, self.binaries, self.known, self.caught_by, mutant);
-        };
         var attempt: Attempt = .{
             .queue = self,
             .arena = arena,
@@ -113,14 +189,82 @@ const Queue = struct {
         };
         @memset(attempt.builds, null);
         @memset(attempt.mutated_names, null);
-        for (guesses) |g| {
-            const place = try attempt.find(g.binary, g.tests) orelse continue;
-            return self.caught(name, place, g.why, started);
+
+        // Phase 1: explicit `--hint` patterns (builds only the hinted binary).
+        if (self.hints.len > 0) {
+            for (hintBinaryOrder(self.binaries, self.hints)) |binary_opt| {
+                const binary = binary_opt orelse continue;
+                if (!try self.ensureBaseBinary(binary)) continue;
+                const matched = try matchingTests(arena, self.binaries[binary].names, self.hints);
+                if (matched.len == 0) continue;
+                if (try attempt.find(binary, matched)) |place| {
+                    return self.caught(name, place, "hint", started);
+                }
+            }
+        }
+
+        // Phase 2: exact test that caught this mutant last time (1 binary only).
+        const last_catch: ?CaughtBy.Test = blk: {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            break :blk self.caught_by.map.get(name);
+        };
+        if (last_catch) |by| {
+            if (binaryIn(self.binaries, by.binary)) |binary| {
+                if (try self.ensureBaseBinary(binary)) {
+                    if (indexOf(self.binaries[binary].names, by.name)) |idx| {
+                        if (try attempt.find(binary, &.{idx})) |place| {
+                            return self.caught(name, place, "as last time", started);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Phase 3: same-file unit tests and tests that caught other mutants in
+        // the same file (only builds the binaries relevant to `mutant`'s files).
+        const near_bins = try relevantBinariesForFile(arena, self.binaries, self.known, &self.mutex, self.caught_by, mutant);
+        for (near_bins) |binary| {
+            if (!try self.ensureBaseBinary(binary)) continue;
+            const tests = blk: {
+                self.mutex.lock();
+                defer self.mutex.unlock();
+                break :blk try sameFileTests(arena, self.binaries, binary, self.known, self.caught_by, mutant);
+            };
+            if (tests.len == 0) continue;
+            if (try attempt.find(binary, tests)) |place| {
+                return self.caught(name, place, "same file", started);
+            }
+        }
+
+        // Phase 4: file-stem heuristic in `tests.all` (e.g. `src/tools/importer.zig`
+        // -> tests containing `importer` before scanning all 1,000+ tests).
+        if (binaryIn(self.binaries, "tests.all")) |all_bin| {
+            const stems = try fileStems(arena, mutant);
+            if (stems.len > 0 and try self.ensureBaseBinary(all_bin)) {
+                const matched = try matchingTests(arena, self.binaries[all_bin].names, stems);
+                if (matched.len > 0) {
+                    if (try attempt.find(all_bin, matched)) |place| {
+                        return self.caught(name, place, "file stem", started);
+                    }
+                }
+            }
+        }
+
+        // Phase 5: full fallback across all binaries (small first), then full suite.
+        try self.ensureAllBaseBinaries();
+        for (self.binaries, 0..) |tests, binary| {
+            if (tests.state != .ready or tests.names.len == 0) continue;
+            const all = try arena.alloc(u32, tests.names.len);
+            for (all, 0..) |*index, i| index.* = @intCast(i);
+            if (try attempt.find(binary, all)) |place| {
+                return self.caught(name, place, "all tests", started);
+            }
         }
 
         const suite = try self.runSuite(arena, dir);
         if (suite.passed) {
-            if (self.binaryNamed(property_binary) == null) {
+            if (self.binaryNamed(property_binary) == null or self.binaries[self.binaryNamed(property_binary).?].state != .ready) {
                 printReport("UNSURE    {s}: the property tests did not run, and no other test caught it\n", .{name});
                 return .unsure;
             }
@@ -142,6 +286,7 @@ const Queue = struct {
             return .failed_to_run;
         }
         for (failed) |test_name| for (self.binaries, 0..) |tests, binary| {
+            if (tests.state != .ready) continue;
             const index = indexOf(tests.names, test_name) orelse continue;
             // It may have failed before, and only then not each time.
             attempt.doubtful.clearRetainingCapacity();
@@ -449,6 +594,128 @@ fn sameWithDots(path: []const u8, dotted: []const u8) bool {
     return true;
 }
 
+/// Orders candidate binaries for `--hint`: if any hint looks like an
+/// integration test (`_test`), try `tests.all` before `src.root`.
+fn hintBinaryOrder(binaries: []const Tests, hints: []const []const u8) [candidate_binaries.len]?usize {
+    var order: [candidate_binaries.len]?usize = @splat(null);
+    var prefers_integration = false;
+    for (hints) |h| {
+        if (std.mem.indexOf(u8, h, "_test") != null) {
+            prefers_integration = true;
+            break;
+        }
+    }
+    var n: usize = 0;
+    const preferred = if (prefers_integration) [_][]const u8{ "tests.all", "src.root", property_binary } else [_][]const u8{ "src.root", "tests.all", property_binary };
+    for (preferred) |name| {
+        if (binaryIn(binaries, name)) |idx| {
+            if (n < order.len) {
+                order[n] = idx;
+                n += 1;
+            }
+        }
+    }
+    for (binaries, 0..) |_, idx| {
+        var already = false;
+        for (order[0..n]) |existing| if (existing == idx) {
+            already = true;
+            break;
+        };
+        if (!already and n < order.len) {
+            order[n] = idx;
+            n += 1;
+        }
+    }
+    return order;
+}
+
+fn matchingTests(arena: std.mem.Allocator, names: []const []const u8, needles: []const []const u8) ![]const u32 {
+    var list: std.ArrayList(u32) = .empty;
+    for (names, 0..) |name, i| {
+        for (needles) |needle| {
+            if (needle.len > 0 and std.mem.indexOf(u8, name, needle) != null) {
+                try list.append(arena, @intCast(i));
+                break;
+            }
+        }
+    }
+    return list.items;
+}
+
+fn relevantBinariesForFile(
+    arena: std.mem.Allocator,
+    binaries: []const Tests,
+    known: []const []const Edit,
+    mutex: *sync.Mutex,
+    caught_by: *const CaughtBy,
+    mutant: []const Edit,
+) ![]const usize {
+    var result: std.ArrayList(usize) = .empty;
+    {
+        mutex.lock();
+        defer mutex.unlock();
+        for (known) |other| {
+            if (std.mem.eql(u8, other[0].name, mutant[0].name) or !shareFile(other, mutant)) continue;
+            const by = caught_by.map.get(other[0].name) orelse continue;
+            const idx = binaryIn(binaries, by.binary) orelse continue;
+            if (std.mem.indexOfScalar(usize, result.items, idx) == null) try result.append(arena, idx);
+        }
+    }
+    for (mutant) |edit| {
+        const target_bin: []const u8 = if (std.mem.startsWith(u8, edit.file, "src/ctl/"))
+            "src.ctl.root"
+        else if (std.mem.startsWith(u8, edit.file, "src/automation/"))
+            "src.automation.main"
+        else if (std.mem.eql(u8, edit.file, "src/io/kqueue_posix_io.zig"))
+            "src.io.kqueue_posix_io"
+        else if (std.mem.eql(u8, edit.file, "src/io/kqueue_mmap_io.zig"))
+            "src.io.kqueue_mmap_io"
+        else
+            "src.root";
+        if (binaryIn(binaries, target_bin)) |idx| {
+            if (std.mem.indexOfScalar(usize, result.items, idx) == null) try result.append(arena, idx);
+        }
+    }
+    return result.items;
+}
+
+fn sameFileTests(
+    arena: std.mem.Allocator,
+    binaries: []const Tests,
+    binary: usize,
+    known: []const []const Edit,
+    caught_by: *const CaughtBy,
+    mutant: []const Edit,
+) ![]const u32 {
+    var list: std.ArrayList(u32) = .empty;
+    for (known) |other| {
+        if (std.mem.eql(u8, other[0].name, mutant[0].name) or !shareFile(other, mutant)) continue;
+        const place = find(binaries, caught_by, other[0].name) orelse continue;
+        if (place.binary != binary) continue;
+        if (std.mem.indexOfScalar(u32, list.items, place.index) == null) try list.append(arena, place.index);
+    }
+    const tests = binaries[binary];
+    for (tests.names, 0..) |name, i| {
+        const index: u32 = @intCast(i);
+        for (mutant) |edit| if (isInFile(tests.binary, name, edit.file)) {
+            if (std.mem.indexOfScalar(u32, list.items, index) == null) try list.append(arena, index);
+        };
+    }
+    return list.items;
+}
+
+/// Extracts non-generic filename stems (e.g. `src/tools/importer.zig` -> `"importer"`).
+fn fileStems(arena: std.mem.Allocator, mutant: []const Edit) ![]const []const u8 {
+    var stems: std.ArrayList([]const u8) = .empty;
+    for (mutant) |edit| {
+        const base = fs.path.basename(edit.file);
+        const stem = std.mem.cutSuffix(u8, base, ".zig") orelse continue;
+        if (stem.len < 4 or std.mem.eql(u8, stem, "root") or std.mem.eql(u8, stem, "main") or std.mem.eql(u8, stem, "types")) continue;
+        if (!contains(stems.items, stem)) try stems.append(arena, stem);
+    }
+    return stems.items;
+}
+
 test "the likely tests come first, and every test comes last" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -612,19 +879,23 @@ test "a broken or stale list of mutants is an error" {
     try std.testing.expectError(error.ParseZon, check(arena, dir, ".{" ++ first[0 .. first.len - 1] ++ "," ++ other[2..] ++ "}"));
 }
 
-/// Usage: `mutants [--check] [--zig-exe PATH] [--jobs N] [--seed N] [NAME...]`
+/// Usage: `mutants [--check] [--clean] [--zig-exe PATH] [--jobs N] [--seed N] [--hint SUBSTR]... [NAME...]`
 pub fn run(shell: *Shell, args: []const []const u8) !void {
     const arena = shell.arena.allocator();
     var zig_exe: []const u8 = "zig";
     var jobs: usize = 3;
+    var clean_after = false;
     // New random inputs in each run, as in `zig build test`.
     var seed: u32 = @truncate(@as(u96, @bitCast(std.Io.Timestamp.now(shell.io, .real).toNanoseconds())));
     var wanted: std.ArrayList([]const u8) = .empty;
+    var hints: std.ArrayList([]const u8) = .empty;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         if (std.mem.eql(u8, args[i], "--check")) {
             if (shell.env.get(mutant_run_env) != null) return;
             return try check(arena, fs.cwd(), try fs.cwd().readFileAlloc(arena, "tests/mutants.zon", max_file_bytes));
+        } else if (std.mem.eql(u8, args[i], "--clean")) {
+            clean_after = true;
         } else if (std.mem.eql(u8, args[i], "--zig-exe") and i + 1 < args.len) {
             i += 1;
             zig_exe = args[i];
@@ -634,14 +905,23 @@ pub fn run(shell: *Shell, args: []const []const u8) !void {
         } else if (std.mem.eql(u8, args[i], "--seed") and i + 1 < args.len) {
             i += 1;
             seed = try std.fmt.parseInt(u32, args[i], 0);
+        } else if (std.mem.eql(u8, args[i], "--hint") and i + 1 < args.len) {
+            i += 1;
+            if (args[i].len > 0) try hints.append(arena, args[i]);
         } else if (std.mem.startsWith(u8, args[i], "--")) {
             return error.InvalidArgument;
         } else try wanted.append(arena, args[i]);
     }
 
-    try shell.makePath(".zig-cache/mutants");
+    if (clean_after and wanted.items.len == 0) {
+        fs.cwd().deleteTree(scratch_root) catch {};
+        printReport("cleaned {s}\n", .{scratch_root});
+        return;
+    }
+
+    try shell.makePath(scratch_root);
     // The system drops the lock when this process ends.
-    _ = fs.cwd().createFile(".zig-cache/mutants/lock", .{ .lock = .exclusive, .lock_nonblocking = true }) catch |err| {
+    _ = fs.cwd().createFile(scratch_root ++ "/lock", .{ .lock = .exclusive, .lock_nonblocking = true }) catch |err| {
         if (err == error.WouldBlock) printReport("another run of the mutants uses this worktree\n", .{});
         return err;
     };
@@ -665,38 +945,44 @@ pub fn run(shell: *Shell, args: []const []const u8) !void {
     });
     try caught_by.keepOnly(known);
 
-    const base = ".zig-cache/mutants/base";
+    const base = scratch_root ++ "/base";
     try copyTree(shell, base);
     fs.cwd().deleteTree(base ++ "/zig-out") catch {};
     try shell.env.put(mutant_run_env, "1");
-    printReport("building the unmodified tests; the seed is 0x{x}\n", .{seed});
-    try shell.exec(&.{ zig_exe, "build", "test-binaries" }, .{ .cwd = base });
+    printReport("running {d} mutant(s) with lazy base builds; the seed is 0x{x}\n", .{ mutants.items.len, seed });
+    if (shell.env.get("VARUNA_LIBHEGEL") == null) {
+        printReport("WARNING: the property tests cannot run here, because VARUNA_LIBHEGEL is not set. Use `nix develop`.\n", .{});
+    }
 
     var env = try shell.env.clone(arena);
     _ = env.swapRemove("ZIG_LOCAL_CACHE_DIR");
+
+    const binaries = try arena.alloc(Tests, candidate_binaries.len);
+    for (binaries, candidate_binaries) |*dst, bin_name| {
+        dst.* = .{ .binary = bin_name };
+    }
     var queue = Queue{
         .shell = shell,
         .env = &env,
         .zig_exe = zig_exe,
         .seed = seed,
+        .hints = hints.items,
         .base = base,
-        .binaries = &.{},
+        .binaries = binaries,
         .mutants = mutants.items,
         .known = known,
         .caught_by = &caught_by,
     };
-    queue.binaries = try listTests(arena, &queue);
-    if (queue.binaryNamed(property_binary) == null) {
-        printReport("WARNING: the property tests cannot run here, because VARUNA_LIBHEGEL is not set. Use `nix develop`.\n", .{});
-    }
 
     const dirs = try arena.alloc([]const u8, @max(1, @min(jobs, mutants.items.len)));
     for (dirs, 0..) |*dir, n| {
-        dir.* = try shell.fmt(".zig-cache/mutants/{d}", .{n});
+        dir.* = try shell.fmt("{s}/{d}", .{ scratch_root, n });
         try copyTree(shell, dir.*);
     }
-    // Each mutant adds up to 500 MB.
-    defer for (dirs) |dir| fs.cwd().deleteTree(dir) catch {};
+    // Keep worker caches warm for focused runs (`wanted.len > 0`); clean up on
+    // full sweeps (where 895 mutants grow worker caches to ~25 GB) or `--clean`.
+    const drop_workers = wanted.items.len == 0 or clean_after;
+    defer if (drop_workers) for (dirs) |dir| fs.cwd().deleteTree(dir) catch {};
     var threads: std.ArrayList(std.Thread) = .empty;
     for (dirs) |dir| try threads.append(arena, try std.Thread.spawn(.{}, Queue.work, .{ &queue, dir }));
     for (threads.items) |thread| thread.join();
@@ -712,29 +998,6 @@ fn copyTree(shell: *Shell, dir: []const u8) !void {
     try shell.makePath(dir);
     try shell.exec(&(.{ "cp", "-a" } ++ copied ++ .{dir}), .{});
     try shell.exec(&.{ "ln", "-sfn", try shell.absPath("vendor"), try shell.path(&.{ dir, "vendor" }) }, .{});
-}
-
-/// The tests of the unmodified copy, small binaries first: they compile and run
-/// faster.
-fn listTests(arena: std.mem.Allocator, queue: *const Queue) ![]const Tests {
-    var binaries: std.ArrayList(Tests) = .empty;
-    var dir = try fs.cwd().openDir(try fs.path.join(arena, &.{ queue.base, "zig-out/tests" }), .{ .iterate = true });
-    defer dir.close();
-    var entries = dir.iterate();
-    while (try entries.next()) |entry| {
-        const name = try arena.dupe(u8, entry.name);
-        try binaries.append(arena, .{
-            .binary = name,
-            .names = try (try openBinary(arena, queue, queue.base, name, queue.base)).names(arena, queue.shell.io),
-            .size = (try dir.statFile(name)).size,
-        });
-    }
-    std.mem.sort(Tests, binaries.items, {}, struct {
-        fn lessThan(_: void, a: Tests, b: Tests) bool {
-            return a.size < b.size;
-        }
-    }.lessThan);
-    return binaries.items;
 }
 
 fn contains(haystack: []const []const u8, needle: []const u8) bool {
@@ -784,4 +1047,29 @@ test "mapIndicesByName translates shifted test indices across binaries" {
     const mapped = try mapIndicesByName(arena.allocator(), &orig, &mut, &.{ 0, 1, 2 }, &.{.{ .binary = 0, .index = 2 }}, 0);
     try std.testing.expectEqual(@as(usize, 1), mapped.items.len);
     try std.testing.expectEqual(MappedIndex{ .original = 0, .mutated = 1 }, mapped.items[0]);
+}
+
+test "hintBinaryOrder prioritizes tests.all for _test hints and fileStems skips generic names" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const binaries = [_]Tests{
+        .{ .binary = "src.ctl.root" },
+        .{ .binary = "src.root" },
+        .{ .binary = "tests.all" },
+    };
+    const int_order = hintBinaryOrder(&binaries, &.{"importer_test"});
+    try std.testing.expectEqual(@as(?usize, 2), int_order[0]);
+    try std.testing.expectEqual(@as(?usize, 1), int_order[1]);
+
+    const unit_order = hintBinaryOrder(&binaries, &.{"peer_store"});
+    try std.testing.expectEqual(@as(?usize, 1), unit_order[0]);
+    try std.testing.expectEqual(@as(?usize, 2), unit_order[1]);
+
+    const stems = try fileStems(arena.allocator(), &.{
+        .{ .name = "m", .file = "src/tools/importer.zig", .old = "", .new = "" },
+        .{ .name = "m", .file = "src/root.zig", .old = "", .new = "" },
+        .{ .name = "m", .file = "src/io/types.zig", .old = "", .new = "" },
+    });
+    try std.testing.expectEqual(@as(usize, 1), stems.len);
+    try std.testing.expectEqualStrings("importer", stems[0]);
 }
