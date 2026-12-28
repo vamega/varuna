@@ -184,9 +184,10 @@ test "share limits prefill current values and accept global and unlimited sentin
     try s.run("Q l");
     try expectText(&s, "2.5");
     try expectText(&s, "90");
+    try expectText(&s, "30");
     try s.run("ctrl-u \"-2\" tab ctrl-u \"-1\" enter");
     try testing.expectEqualStrings(
-        "torrents/setShareLimits hashes=" ++ first ++ "&ratioLimit=-2&seedingTimeLimit=-1\n",
+        "torrents/setShareLimits hashes=" ++ first ++ "&ratioLimit=-2&seedingTimeLimit=-1&inactiveSeedingTimeLimit=30\n",
         s.daemon.log.items,
     );
 }
@@ -201,9 +202,12 @@ test "mixed share limits require explicit values and reject invalid limits" {
     try s.run("ctrl-u \"3.75\" tab \"-3\" enter");
     try expectText(&s, "Seeding time must be");
     try testing.expectEqualStrings("", s.daemon.log.items);
-    try s.run("ctrl-u \"60\" enter");
+    try s.run("ctrl-u \"60\" tab \"-4\" enter");
+    try expectText(&s, "Inactive seeding time must be");
+    try testing.expectEqualStrings("", s.daemon.log.items);
+    try s.run("ctrl-u \"-1\" enter");
     try testing.expectEqualStrings(
-        "torrents/setShareLimits hashes=" ++ first ++ "%7C" ++ second ++ "&ratioLimit=3.75&seedingTimeLimit=60\n",
+        "torrents/setShareLimits hashes=" ++ first ++ "%7C" ++ second ++ "&ratioLimit=3.75&seedingTimeLimit=60&inactiveSeedingTimeLimit=-1\n",
         s.daemon.log.items,
     );
 }

@@ -193,7 +193,7 @@ pub const QueueControls = struct {
     pub const Action = queue_actions.Action;
 
     pub const ShareLimits = struct {
-        fields: [2]Field = @splat(.{}),
+        fields: [3]Field = @splat(.{}),
         focus: usize = 0,
     };
 };
@@ -1321,7 +1321,8 @@ pub const State = struct {
                     m.share = null;
                     m.problem = "";
                 },
-                .tab, .backtab, .up, .down => share.focus = 1 - share.focus,
+                .tab, .down => share.focus = (share.focus + 1) % share.fields.len,
+                .backtab, .up => share.focus = (share.focus + share.fields.len - 1) % share.fields.len,
                 .enter => try self.save_share_limits(),
                 else => if (share.fields[share.focus].key(key_)) {
                     m.problem = "";
@@ -1385,6 +1386,8 @@ pub const State = struct {
                 }
                 if (m.common.seeding_time_limit) |v|
                     m.share.?.fields[1].set(std.fmt.bufPrint(&buf, "{d}", .{v}) catch unreachable);
+                if (m.common.inactive_seeding_time_limit) |v|
+                    m.share.?.fields[2].set(std.fmt.bufPrint(&buf, "{d}", .{v}) catch unreachable);
                 return;
             },
             .up, .down, .top, .bottom => unreachable,
@@ -1397,6 +1400,7 @@ pub const State = struct {
         const share = &m.share.?;
         const ratio_text = std.mem.trim(u8, share.fields[0].text(), " \t");
         const time_text = std.mem.trim(u8, share.fields[1].text(), " \t");
+        const inactive_text = std.mem.trim(u8, share.fields[2].text(), " \t");
         const ratio = std.fmt.parseFloat(f64, ratio_text) catch std.math.nan(f64);
         if (!std.math.isFinite(ratio) or (ratio < 0 and ratio != -1 and ratio != -2)) {
             m.problem = "Ratio must be -2, -1, or a non-negative number.";
@@ -1409,10 +1413,17 @@ pub const State = struct {
             share.focus = 1;
             return;
         }
+        const inactive_minutes = std.fmt.parseInt(i64, inactive_text, 10) catch -3;
+        if (inactive_minutes < -2) {
+            m.problem = "Inactive seeding time must be -2, -1, or whole minutes.";
+            share.focus = 2;
+            return;
+        }
         try self.action("torrents/setShareLimits", null, "Share limits updated.", &.{
             .{ .name = "hashes", .value = m.targets.hashes },
             .{ .name = "ratioLimit", .value = ratio_text },
             .{ .name = "seedingTimeLimit", .value = time_text },
+            .{ .name = "inactiveSeedingTimeLimit", .value = inactive_text },
         });
         self.closeModal();
     }

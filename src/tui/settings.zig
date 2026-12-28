@@ -91,7 +91,9 @@ pub const Group = enum {
                 edit(.max_ratio, "Maximum ratio", "Upload-to-download ratio, for example 2.5."),
                 edit(.max_seeding_time_enabled, "Limit seeding time", "Apply the selected action when a torrent reaches the time limit."),
                 edit(.max_seeding_time, "Maximum seeding time", "Minutes spent seeding. -1 is unlimited."),
-                edit(.max_ratio_act, "Action at either limit", "0 = Pause, 1 = Remove torrent and keep its files."),
+                edit(.max_inactive_seeding_time_enabled, "Limit inactive seeding", "Apply the selected action when a torrent has seeded without uploads for the limit."),
+                edit(.max_inactive_seeding_time, "Maximum inactive seeding time", "Minutes spent seeding without uploads. -1 is unlimited."),
+                edit(.max_ratio_act, "Action at any limit", "0 = Stop, 1 = Remove torrent, 2 = Enable super-seeding, 3 = Remove torrent and its files."),
             },
             .network => comptime &.{
                 edit(.listen_port, "Peer listen port", "TCP and UDP peer port on the server (1–65535)."),
@@ -242,12 +244,12 @@ pub const Screen = struct {
             .edit => |field| switch (field) {
                 inline else => |f| if (self.value(f)) |v| switch (f) {
                     .banned_IPs => if (v.len == 0) "None" else format(arena, "{d} entries", .{1 + std.mem.countScalar(u8, v, '\n')}),
-                    .max_ratio_act => choice(&.{ "Pause", "Remove torrent" }, v),
+                    .max_ratio_act => choice(&.{ "Stop", "Remove torrent", "Enable super-seeding", "Remove with content" }, v),
                     .encryption => choice(&.{ "Prefer", "Require", "Disable" }, v),
                     .enable_utp => if (v) "uTP active" else "uTP off",
                     .dl_limit, .up_limit => if (v == 0) "Unlimited" else format(arena, "{d} B/s", .{v}),
                     .web_seed_max_request_bytes => format(arena, "{d} B", .{v}),
-                    .max_seeding_time => if (v < 0) "Unlimited" else format(arena, "{d} min", .{v}),
+                    .max_seeding_time, .max_inactive_seeding_time => if (v < 0) "Unlimited" else format(arena, "{d} min", .{v}),
                     .max_active_downloads, .max_active_uploads, .max_active_torrents, .max_connec => if (v < 0) "Unlimited" else format(arena, "{d}", .{v}),
                     else => switch (@TypeOf(v)) {
                         bool => onOff(v),
@@ -417,7 +419,7 @@ fn parseInput(comptime field: Field, text: []const u8, arena: Allocator) InputEr
     const number = try std.fmt.parseInt(T, trimmed, 10);
     switch (field) {
         .listen_port => if (number == 0) return error.InvalidValue,
-        .max_ratio_act => if (number > 1) return error.InvalidValue,
+        .max_ratio_act => if (number > 3) return error.InvalidValue,
         .encryption => if (number > 2) return error.InvalidValue,
         .transport_disposition => if (number > 15) return error.InvalidValue,
         .max_connec => {

@@ -28,6 +28,7 @@ pub const TorrentPatch = struct {
     super_seeding: ?bool = null,
     ratio_limit: ?f64 = null,
     seeding_time_limit: ?i64 = null,
+    inactive_seeding_time_limit: ?i64 = null,
     added_on: ?i64 = null,
     amount_left: ?i64 = null,
     downloaded: ?i64 = null,

@@ -1045,13 +1045,13 @@ const Context = struct {
     fn queue_controls(self: *Context, win: Window, m: *model.QueueControls) void {
         const t = self.theme;
         if (m.share) |*share| {
-            const in = self.dialog(win, "Share limits", 76, 11, false);
+            const in = self.dialog(win, "Share limits", 76, 12, false);
             self.targetName(in, m.targets);
             _ = put(in, 3, 1, "-2 uses the server default. -1 means unlimited.", t.dim(), in.width -| 5);
-            for ([_][]const u8{ "Ratio", "Seeding time (min)" }, &share.fields, 0..) |label, *field_, i|
+            for ([_][]const u8{ "Ratio", "Seeding time (min)", "Inactive time (min)" }, &share.fields, 0..) |label, *field_, i|
                 _ = self.field(self.labelled(in, 3 + i, label, share.focus == i), field_, share.focus == i, "Mixed or unavailable");
-            if (m.problem.len != 0) _ = put(in, 3, 6, m.problem, t.bad(), in.width -| 5);
-            self.keys(in, 8, &.{ .{ "enter", "set" }, .{ "tab", "next field" }, .{ "esc", "back" } });
+            if (m.problem.len != 0) _ = put(in, 3, 7, m.problem, t.bad(), in.width -| 5);
+            self.keys(in, 9, &.{ .{ "enter", "set" }, .{ "tab", "next field" }, .{ "esc", "back" } });
             return;
         }
 

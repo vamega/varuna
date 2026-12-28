@@ -82,6 +82,7 @@ pub const Torrent = struct {
     super_seeding: ?bool = null,
     ratio_limit: ?f64 = null,
     seeding_time_limit: ?i64 = null,
+    inactive_seeding_time_limit: ?i64 = null,
     added_on: i64 = 0,
     amount_left: i64 = 0,
     downloaded: i64 = 0,
@@ -116,7 +117,7 @@ pub const Torrent = struct {
         inline for (.{ "progress", "ratio", "ratio_limit" }) |f| if (@field(patch, f)) |new| {
             if (std.math.isFinite(new)) @field(self, f) = new;
         };
-        inline for (.{ "force_start", "super_seeding", "seeding_time_limit" }) |f| {
+        inline for (.{ "force_start", "super_seeding", "seeding_time_limit", "inactive_seeding_time_limit" }) |f| {
             if (@field(patch, f)) |new| @field(self, f) = new;
         }
     }

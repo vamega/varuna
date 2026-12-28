@@ -13,12 +13,12 @@ cursor 30,10
 │ │                                                                          │ ┃
 │ │ › Ratio                2.5                                               │ ┃
 │ │   Seeding time (min)   90                                                │ ┃
-│ │                                                                          │ ┃
+│ │   Inactive time (min)  30                                                │ ┃
 │ │                                                                          │ │
 ╰─│                                                                          │─╯
-╭ │   enter set   tab next field   esc back                                  │─╮
+╭ │                                                                          │─╮
+│ │   enter set   tab next field   esc back                                  │ │
 │ ╰──────────────────────────────────────────────────────────────────────────╯ │
-│ Seeding  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━  100%  1.2 GiB of 1.2 GiB │
 │ Down       0 B/s   1.2 GiB, no limit   Added      2026-11-30 02:53 UTC       │
 │ Up         0 B/s   15.0 GiB, no limit  Finished   never                      │
 │ Ratio      12.80                       Pieces     2598 of 6144, 1.0 MiB each │
@@ -38,13 +38,13 @@ f.f...ccccccccccccccccccccccccccccccccccccccccccccccc........................f.f
 f.f..........................................................................f.f
 f.f.a.aaaaa................llllllllllllllllllllllllllllllllllllllllllllllll..f.f
 f.f.a.cccccccccccccccccc...llllllllllllllllllllllllllllllllllllllllllllllll..f.f
-f.f..........................................................................f.f
+f.f.a.ccccccccccccccccccc..llllllllllllllllllllllllllllllllllllllllllllllll..f.f
 f.f..........................................................................f.f
 fff..........................................................................fff
-mmf...aaaaa.ccc...aaa.cccccccccc...aaa.cccc..................................fmm
+mmf..........................................................................fmm
+m.f...aaaaa.ccc...aaa.cccccccccc...aaa.cccc..................................f.m
 m.ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff.m
-m.nnnnnnn..ccccccccccccccccccccccccccccccccccccccccc...........................m
-m.cccc.......ooooooooooooooooooooooooo...ccccc.................................m
+m.cccc.......nnnnnnnnnnnnnnnnnnnnnnnnn...ccccc.................................m
 m.cc.........bbbbbbbbbbbbbbbbbbbbbbbbbb..cccccccc..............................m
 m.ccccc..................................cccccc................................m
 m.ccccccccc..............................ccccccc...............................m
@@ -64,5 +64,4 @@ j fg=#f7768e
 k bold
 l bg=#1f2335
 m fg=#414868
-n fg=#7982a9 bold
-o fg=#7dcfff
+n fg=#7dcfff

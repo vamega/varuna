@@ -24,6 +24,7 @@ const T = struct {
     super_seeding: bool = false,
     ratio_limit: f64 = -2,
     seeding_time_limit: i64 = -2,
+    inactive_seeding_time_limit: i64 = -2,
 };
 
 const mib = 1 << 20;
@@ -32,7 +33,7 @@ const gib = 1 << 30;
 const torrents = [_]T{
     .{ .name = "ubuntu-26.10-desktop-amd64.iso", .state = "downloading", .size = 6 * gib, .progress = 0.423, .down = 12 * mib + 300000, .up = 400 * 1024, .seeds = 81, .peers = 12, .eta = 312, .ratio = 0.05, .category = "linux", .tags = "iso, lts" },
     .{ .name = "debian-13.2.0-amd64-netinst.iso", .state = "uploading", .size = 780 * mib, .up = 2 * mib, .seeds = 402, .peers = 7, .ratio = 3.41, .category = "linux", .tags = "iso", .tracker = "http://bttracker.debian.org:6969/announce" },
-    .{ .name = "archlinux-2026.12.01-x86_64.iso", .state = "stalledUP", .size = 1200 * mib, .seeds = 230, .ratio = 12.8, .category = "linux", .tags = "iso", .ratio_limit = 2.5, .seeding_time_limit = 90 },
+    .{ .name = "archlinux-2026.12.01-x86_64.iso", .state = "stalledUP", .size = 1200 * mib, .seeds = 230, .ratio = 12.8, .category = "linux", .tags = "iso", .ratio_limit = 2.5, .seeding_time_limit = 90, .inactive_seeding_time_limit = 30 },
     .{ .name = "fedora-workstation-43-x86_64", .state = "pausedDL", .size = 2300 * mib, .progress = 0.12, .seeds = 40, .peers = 3, .category = "linux" },
     .{ .name = "日本語のとても長い名前のファイル第一巻から第十二巻まで完全収録版.mkv", .state = "stalledDL", .size = 4 * gib + 300 * mib, .progress = 0.07, .seeds = 1, .eta = 8640000, .category = "video", .tracker = "udp://tracker.example.jp:1337/announce" },
     .{ .name = "Big Buck Bunny (2008) [1080p] 🐰 Director's cut", .state = "uploading", .size = 928 * mib, .up = 31 * 1024, .seeds = 65, .peers = 4, .ratio = 1.02, .category = "video", .tags = "cc", .super_seeding = true },
@@ -72,6 +73,7 @@ const server_preferences =
     \\"dl_limit":20971520,"up_limit":0,"web_seed_max_request_bytes":16777216,
     \\"queueing_enabled":true,"max_active_downloads":5,"max_active_uploads":-1,"max_active_torrents":-1,
     \\"max_ratio_enabled":false,"max_ratio":2.5,"max_ratio_act":0,"max_seeding_time_enabled":true,"max_seeding_time":720,
+    \\"max_inactive_seeding_time_enabled":true,"max_inactive_seeding_time":180,
     \\"listen_port":51413,"current_network_interface":"","current_interface_address":"","max_connec":500,"max_connec_per_torrent":100,
     \\"dht":true,"pex":true,"banned_IPs":"192.0.2.10\n2001:db8::/48","upnp":true,"encryption":0,
     \\"outgoing_tcp":true,"outgoing_utp":true,"incoming_tcp":true,"incoming_utp":true,
@@ -233,6 +235,7 @@ pub const Daemon = struct {
                 .super_seeding = t.super_seeding,
                 .ratio_limit = t.ratio_limit,
                 .seeding_time_limit = t.seeding_time_limit,
+                .inactive_seeding_time_limit = t.inactive_seeding_time_limit,
                 .added_on = 1796000000 + @as(i64, @intCast(i)) * 3600,
                 .amount_left = @as(i64, @trunc(@as(f64, @floatFromInt(t.size)) * (1 - t.progress))),
                 .downloaded = @as(i64, @trunc(@as(f64, @floatFromInt(t.size)) * t.progress)),
