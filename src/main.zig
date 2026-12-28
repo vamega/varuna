@@ -622,9 +622,11 @@ fn initSessionManager(
     // Apply share ratio / seeding time limits from config
     sm.max_ratio_enabled = cfg.daemon.max_ratio_enabled;
     sm.max_ratio = cfg.daemon.max_ratio;
-    sm.max_ratio_act = cfg.daemon.max_ratio_act;
+    sm.max_ratio_act = if (cfg.daemon.max_ratio_act <= 3) cfg.daemon.max_ratio_act else 0;
     sm.max_seeding_time_enabled = cfg.daemon.max_seeding_time_enabled;
     sm.max_seeding_time = cfg.daemon.max_seeding_time;
+    sm.max_inactive_seeding_time_enabled = cfg.daemon.max_inactive_seeding_time_enabled;
+    sm.max_inactive_seeding_time = cfg.daemon.max_inactive_seeding_time;
     return sm;
 }
 

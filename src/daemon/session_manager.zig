@@ -27,6 +27,7 @@ const torrent_store = @import("../storage/torrent_store.zig");
 const TorrentStore = torrent_store.TorrentStore;
 const writer_mod = @import("../storage/torrent_store_writer.zig");
 const preferences = @import("preferences.zig");
+const ShareLimitAction = @import("../share_limit_action.zig").ShareLimitAction;
 const TorrentStoreWriter = writer_mod.TorrentStoreWriter;
 const TorrentRestorerOf = @import("torrent_restorer.zig").TorrentRestorerOf;
 const BanList = @import("../net/ban_list.zig").BanList;
@@ -106,6 +107,8 @@ pub const AddOptions = struct {
     ul_limit: u64 = 0,
     ratio_limit: f64 = -2,
     seeding_time_limit: i64 = -2,
+    inactive_seeding_time_limit: i64 = -2,
+    share_limit_action: ShareLimitAction = .default,
 
     pub fn clone(self: AddOptions, allocator: std.mem.Allocator) !AddOptions {
         var copy = self;
@@ -212,12 +215,17 @@ pub fn SessionManagerOf(comptime IO: type) type {
         max_ratio_enabled: bool = false,
         /// Target share ratio. -1 = disabled.
         max_ratio: f64 = -1.0,
-        /// Action when limit reached: 0 = pause, 1 = remove.
+        /// Action when a share limit is reached: 0 = stop, 1 = remove,
+        /// 2 = enable super-seeding, 3 = remove torrent and content.
         max_ratio_act: u8 = 0,
         /// Whether global seeding time limit enforcement is enabled.
         max_seeding_time_enabled: bool = false,
         /// Maximum minutes to seed after completion. -1 = disabled.
         max_seeding_time: i64 = -1,
+        /// Whether global inactive seeding time limit enforcement is enabled.
+        max_inactive_seeding_time_enabled: bool = false,
+        /// Maximum minutes to seed without uploading payload. -1 = disabled.
+        max_inactive_seeding_time: i64 = -1,
 
         /// In-memory category and tag stores.
         category_store: CategoryStore,
@@ -1159,8 +1167,16 @@ pub fn SessionManagerOf(comptime IO: type) type {
             if (options.name.len > 0) try self.renameTorrent(hash, options.name);
             if (options.dl_limit > 0) try self.setTorrentDlLimit(hash, options.dl_limit);
             if (options.ul_limit > 0) try self.setTorrentUlLimit(hash, options.ul_limit);
-            if (options.ratio_limit != -2 or options.seeding_time_limit != -2) {
-                try self.setShareLimits(hash, options.ratio_limit, options.seeding_time_limit);
+            if (options.ratio_limit != -2 or options.seeding_time_limit != -2 or
+                options.inactive_seeding_time_limit != -2 or options.share_limit_action != .default)
+            {
+                try self.setShareLimits(
+                    hash,
+                    options.ratio_limit,
+                    options.seeding_time_limit,
+                    options.inactive_seeding_time_limit,
+                    options.share_limit_action,
+                );
             }
         }
 
@@ -2027,12 +2043,14 @@ pub fn SessionManagerOf(comptime IO: type) type {
             moving: bool,
             max_ratio: f64,
             max_seeding_time: i64,
+            max_inactive_seeding_time: i64,
 
             fn apply(self: ManagerStats, stats: *Stats) void {
                 stats.queue_position = self.queue_position;
                 stats.moving = self.moving;
                 stats.max_ratio = self.max_ratio;
                 stats.max_seeding_time = self.max_seeding_time;
+                stats.max_inactive_seeding_time = self.max_inactive_seeding_time;
             }
 
             fn syncSeed(self: ManagerStats) u64 {
@@ -2041,6 +2059,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
                     @intFromBool(self.moving),
                     @bitCast(self.max_ratio),
                     @bitCast(self.max_seeding_time),
+                    @bitCast(self.max_inactive_seeding_time),
                 };
                 return std.hash.Wyhash.hash(0, std.mem.asBytes(&values));
             }
@@ -2055,6 +2074,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 .moving = self.torrentMovingLocked(session),
                 .max_ratio = self.effectiveRatioLimit(session),
                 .max_seeding_time = self.effectiveSeedingTimeLimit(session),
+                .max_inactive_seeding_time = self.effectiveInactiveSeedingTimeLimit(session),
             };
         }
 
@@ -3275,22 +3295,39 @@ pub fn SessionManagerOf(comptime IO: type) type {
 
         // ── Share limit management ─────────────────────────────
 
-        /// Set per-torrent share limits (ratio and seeding time).
+        /// Set per-torrent share limits. `null` action keeps the current
+        /// per-torrent action.
         /// ratio_limit: -2 = use global, -1 = no limit, >=0 = specific ratio.
         /// seeding_time_limit: -2 = use global, -1 = no limit, >=0 = minutes.
-        pub fn setShareLimits(self: *Self, hash: []const u8, ratio_limit: f64, seeding_time_limit: i64) !void {
+        /// inactive_seeding_time_limit: -2 = use global, -1 = no limit, >=0 = minutes.
+        pub fn setShareLimits(
+            self: *Self,
+            hash: []const u8,
+            ratio_limit: f64,
+            seeding_time_limit: i64,
+            inactive_seeding_time_limit: i64,
+            share_limit_action: ?ShareLimitAction,
+        ) !void {
             self.mutex.lock();
             defer self.mutex.unlock();
 
             const session = try self.getLoaded(hash);
             session.ratio_limit = ratio_limit;
             session.seeding_time_limit = seeding_time_limit;
+            session.inactive_seeding_time_limit = inactive_seeding_time_limit;
+            if (share_limit_action) |action| session.share_limit_action = action;
 
-            session.savePatch(.{ .ratio_limit = ratio_limit, .seeding_time_limit = seeding_time_limit });
+            session.savePatch(.{
+                .ratio_limit = ratio_limit,
+                .seeding_time_limit = seeding_time_limit,
+                .inactive_seeding_time_limit = inactive_seeding_time_limit,
+                .share_limit_action = share_limit_action,
+            });
         }
 
-        /// Check all seeding torrents against share ratio and seeding time limits.
-        /// Pauses or removes torrents that exceed their limits.
+        /// Check all seeding torrents against share ratio, seeding time and
+        /// inactive seeding time limits. Stops, removes, or enables super-seeding
+        /// as their effective action says.
         /// The main loop calls this in each pass, and it visits a torrent every 30
         /// seconds.
         /// Returns the number of torrents acted upon.
@@ -3299,32 +3336,43 @@ pub fn SessionManagerOf(comptime IO: type) type {
 
             // Collect hashes of torrents that need action (we can't modify sessions
             // map while iterating, and pauseTorrent/removeTorrent need to lock mutex).
-            var to_pause: [64][40]u8 = undefined;
+            var to_stop: [64][40]u8 = undefined;
             var to_remove: [64][40]u8 = undefined;
-            var pause_count: u32 = 0;
+            var to_remove_with_content: [64][40]u8 = undefined;
+            var to_super_seed: [64][40]u8 = undefined;
+            var stop_count: u32 = 0;
             var remove_count: u32 = 0;
+            var remove_with_content_count: u32 = 0;
+            var super_seed_count: u32 = 0;
 
             var budget = self.share_limit_scan.begin(self.sessions.count(), self.nowMs());
             while (budget > 0) : (budget -= 1) {
                 const session = self.share_limit_scan.next(&self.sessions) orelse break;
-                if (session.state != .seeding or session.final_path.len > 0) continue;
-                if (self.effectiveRatioLimit(session) < 0 and self.effectiveSeedingTimeLimit(session) < 0) continue;
+                if (session.state == .seeding) session.observeUpload();
+                if (session.state != .seeding or session.final_path.len > 0 or session.is_unloadable) continue;
+                if (self.effectiveRatioLimit(session) < 0 and
+                    self.effectiveSeedingTimeLimit(session) < 0 and
+                    self.effectiveInactiveSeedingTimeLimit(session) < 0) continue;
 
                 const stats = session.getStats();
                 const act = self.checkTorrentShareLimit(session, stats);
                 switch (act) {
                     .none => {},
-                    .pause => {
-                        if (pause_count < to_pause.len) {
-                            to_pause[pause_count] = stats.info_hash_hex;
-                            pause_count += 1;
-                        }
+                    .stop => if (stop_count < to_stop.len) {
+                        to_stop[stop_count] = stats.info_hash_hex;
+                        stop_count += 1;
                     },
-                    .remove => {
-                        if (remove_count < to_remove.len) {
-                            to_remove[remove_count] = stats.info_hash_hex;
-                            remove_count += 1;
-                        }
+                    .remove => if (remove_count < to_remove.len) {
+                        to_remove[remove_count] = stats.info_hash_hex;
+                        remove_count += 1;
+                    },
+                    .remove_with_content => if (remove_with_content_count < to_remove_with_content.len) {
+                        to_remove_with_content[remove_with_content_count] = stats.info_hash_hex;
+                        remove_with_content_count += 1;
+                    },
+                    .enable_super_seeding => if (super_seed_count < to_super_seed.len) {
+                        to_super_seed[super_seed_count] = stats.info_hash_hex;
+                        super_seed_count += 1;
                     },
                 }
             }
@@ -3333,7 +3381,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
 
             // Apply actions outside the lock
             var acted: u32 = 0;
-            for (to_pause[0..pause_count]) |*hash_hex| {
+            for (to_stop[0..stop_count]) |*hash_hex| {
                 self.pauseTorrent(hash_hex) catch continue;
                 log.info("paused torrent at share limit", .{ .info_hash = hash_hex });
                 acted += 1;
@@ -3341,6 +3389,16 @@ pub fn SessionManagerOf(comptime IO: type) type {
             for (to_remove[0..remove_count]) |*hash_hex| {
                 self.removeTorrent(hash_hex) catch continue;
                 log.info("removed torrent at share limit", .{ .info_hash = hash_hex });
+                acted += 1;
+            }
+            for (to_remove_with_content[0..remove_with_content_count]) |*hash_hex| {
+                self.removeTorrentEx(hash_hex, true) catch continue;
+                log.info("removed torrent and its content at share limit", .{ .info_hash = hash_hex });
+                acted += 1;
+            }
+            for (to_super_seed[0..super_seed_count]) |*hash_hex| {
+                self.setSuperSeeding(hash_hex, true) catch continue;
+                log.info("enabled super-seeding at share limit", .{ .info_hash = hash_hex });
                 acted += 1;
             }
 
@@ -3359,28 +3417,41 @@ pub fn SessionManagerOf(comptime IO: type) type {
             return if (self.max_seeding_time_enabled) @max(self.max_seeding_time, -1) else -1;
         }
 
-        const ShareLimitAction = enum { none, pause, remove };
+        /// The same for inactive seeding time, in minutes.
+        fn effectiveInactiveSeedingTimeLimit(self: *const Self, session: *const TorrentSession) i64 {
+            if (session.inactive_seeding_time_limit != -2) return @max(session.inactive_seeding_time_limit, -1);
+            return if (self.max_inactive_seeding_time_enabled) @max(self.max_inactive_seeding_time, -1) else -1;
+        }
+
+        fn effectiveShareLimitAction(self: *const Self, session: *const TorrentSession) ShareLimitAction {
+            if (session.share_limit_action != .default) return session.share_limit_action;
+            return ShareLimitAction.fromGlobal(self.max_ratio_act);
+        }
+
+        const ShareLimitOutcome = enum { none, stop, remove, remove_with_content, enable_super_seeding };
 
         /// Determine what action (if any) should be taken for a single torrent
         /// based on its effective share limits.
-        fn checkTorrentShareLimit(self: *const Self, session: *const TorrentSession, stats: Stats) ShareLimitAction {
+        fn checkTorrentShareLimit(self: *const Self, session: *const TorrentSession, stats: Stats) ShareLimitOutcome {
             // Forced seeds still accrue time, but qBittorrent exempts them
             // from automatic actions until force start is turned off.
             if (session.force_start) return .none;
             const effective_ratio = self.effectiveRatioLimit(session);
             const effective_seeding_time = self.effectiveSeedingTimeLimit(session);
+            const effective_inactive_seeding_time = self.effectiveInactiveSeedingTimeLimit(session);
 
-            // An unreachable qBittorrent ratio (-1) is infinite and reaches any limit.
-            if (effective_ratio >= 0.0 and (stats.ratio == -1.0 or stats.ratio >= effective_ratio)) {
-                return if (self.max_ratio_act == 1) .remove else .pause;
-            }
+            const reached =
+                (effective_ratio >= 0.0 and (stats.ratio == -1.0 or stats.ratio >= effective_ratio)) or
+                (effective_seeding_time >= 0 and @divTrunc(stats.seeding_time, std.time.s_per_min) >= effective_seeding_time) or
+                (effective_inactive_seeding_time >= 0 and @divTrunc(stats.inactive_seeding_time, std.time.s_per_min) >= effective_inactive_seeding_time);
+            if (!reached) return .none;
 
-            // Check seeding time limit (compare seconds vs minutes)
-            if (effective_seeding_time >= 0 and @divTrunc(stats.seeding_time, std.time.s_per_min) >= effective_seeding_time) {
-                return if (self.max_ratio_act == 1) .remove else .pause;
-            }
-
-            return .none;
+            return switch (self.effectiveShareLimitAction(session)) {
+                .default, .stop => .stop,
+                .remove => .remove,
+                .remove_with_content => .remove_with_content,
+                .enable_super_seeding => if (session.super_seeding) .none else .enable_super_seeding,
+            };
         }
 
         /// Let the sessions go on: those that are starting as soon as possible, and with
@@ -3423,6 +3494,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
         fn stepSession(self: *Self, session: *TorrentSession, completing_move: *bool) bool {
             session.advance();
             _ = session.checkSeedTransition();
+            session.observeUpload();
             if (session.state == .seeding and session.final_path.len > 0) {
                 if (completing_move.* or self.restoring.count() > 0) return false;
                 completing_move.* = true;
@@ -3463,7 +3535,11 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 session.saveActiveTime(.periodic);
                 if (session.state != .downloading and session.state != .seeding) continue;
                 session.noteActivity();
-                if (session.state == .seeding) session.saveSeedingTime(.periodic);
+                if (session.state == .seeding) {
+                    session.observeUpload();
+                    session.saveSeedingTime(.periodic);
+                    session.saveInactiveSeedingTime(.periodic);
+                }
                 session.persistNewCompletions();
                 session.flushResume();
                 if (requests < tracker_requests_max) requests += @intFromBool(session.maybeAnnounce());
@@ -3495,7 +3571,11 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 session.noteDhtSearch(self.allocator, &self.unsaved_dht_searches);
                 session.saveActiveTime(.now);
                 if (session.state != .downloading and session.state != .seeding) continue;
-                if (session.state == .seeding) session.saveSeedingTime(.now);
+                if (session.state == .seeding) {
+                    session.observeUpload();
+                    session.saveSeedingTime(.now);
+                    session.saveInactiveSeedingTime(.now);
+                }
                 session.persistNewCompletions();
                 session.flushResume();
             }
@@ -3821,6 +3901,8 @@ pub fn SessionManagerOf(comptime IO: type) type {
             ratio_limit: f64 = -2.0,
             /// Per-torrent seeding time limit in minutes (-2 = use global, -1 = no limit, >=0 = minutes).
             seeding_time_limit: i64 = -2,
+            /// Per-torrent inactive seeding time limit in minutes (-2 = use global, -1 = no limit, >=0 = minutes).
+            inactive_seeding_time_limit: i64 = -2,
             /// Seeding time in seconds (since completion).
             seeding_time: i64 = 0,
             /// Timestamp when the torrent completed downloading.
@@ -3899,6 +3981,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 .scrape_incomplete = stats.scrape_incomplete,
                 .ratio_limit = stats.ratio_limit,
                 .seeding_time_limit = stats.seeding_time_limit,
+                .inactive_seeding_time_limit = stats.inactive_seeding_time_limit,
                 .seeding_time = stats.seeding_time,
                 .completion_on = stats.completion_on,
                 .availability = stats.availability,
@@ -4474,23 +4557,23 @@ test "checkTorrentShareLimit ratio enforcement" {
 
     // Ratio below limit: no action
     var stats = Stats{ .state = .seeding, .progress = 1.0, .ratio = 1.5, .seeding_time = 0 };
-    try std.testing.expectEqual(SessionManager.ShareLimitAction.none, sm.checkTorrentShareLimit(&session, stats));
+    try std.testing.expectEqual(SessionManager.ShareLimitOutcome.none, sm.checkTorrentShareLimit(&session, stats));
 
     // The unreachable sentinel (-1) is infinite and reaches any limit.
     stats.ratio = -1.0;
-    try std.testing.expectEqual(SessionManager.ShareLimitAction.pause, sm.checkTorrentShareLimit(&session, stats));
+    try std.testing.expectEqual(SessionManager.ShareLimitOutcome.stop, sm.checkTorrentShareLimit(&session, stats));
 
     // Ratio at limit: should pause
     stats.ratio = 2.0;
-    try std.testing.expectEqual(SessionManager.ShareLimitAction.pause, sm.checkTorrentShareLimit(&session, stats));
+    try std.testing.expectEqual(SessionManager.ShareLimitOutcome.stop, sm.checkTorrentShareLimit(&session, stats));
 
     // Ratio above limit: should pause
     stats.ratio = 3.0;
-    try std.testing.expectEqual(SessionManager.ShareLimitAction.pause, sm.checkTorrentShareLimit(&session, stats));
+    try std.testing.expectEqual(SessionManager.ShareLimitOutcome.stop, sm.checkTorrentShareLimit(&session, stats));
 
     // Change action to remove
     sm.max_ratio_act = 1;
-    try std.testing.expectEqual(SessionManager.ShareLimitAction.remove, sm.checkTorrentShareLimit(&session, stats));
+    try std.testing.expectEqual(SessionManager.ShareLimitOutcome.remove, sm.checkTorrentShareLimit(&session, stats));
 }
 
 test "a move that ends halfway shows which files moved" {
@@ -4577,24 +4660,24 @@ test "checkTorrentShareLimit seeding time enforcement" {
 
     // Seeding time below limit: no action
     var stats = Stats{ .state = .seeding, .progress = 1.0, .ratio = 0.5, .seeding_time = 30 * 60 }; // 30 min
-    try std.testing.expectEqual(SessionManager.ShareLimitAction.none, sm.checkTorrentShareLimit(&session, stats));
+    try std.testing.expectEqual(SessionManager.ShareLimitOutcome.none, sm.checkTorrentShareLimit(&session, stats));
 
     // Seeding time at limit: should pause (60 min = 3600 sec)
     stats.seeding_time = 60 * 60;
-    try std.testing.expectEqual(SessionManager.ShareLimitAction.pause, sm.checkTorrentShareLimit(&session, stats));
+    try std.testing.expectEqual(SessionManager.ShareLimitOutcome.stop, sm.checkTorrentShareLimit(&session, stats));
 
     // Seeding time above limit
     stats.seeding_time = 90 * 60;
-    try std.testing.expectEqual(SessionManager.ShareLimitAction.pause, sm.checkTorrentShareLimit(&session, stats));
+    try std.testing.expectEqual(SessionManager.ShareLimitOutcome.stop, sm.checkTorrentShareLimit(&session, stats));
 
     session.force_start = true;
-    try std.testing.expectEqual(SessionManager.ShareLimitAction.none, sm.checkTorrentShareLimit(&session, stats));
+    try std.testing.expectEqual(SessionManager.ShareLimitOutcome.none, sm.checkTorrentShareLimit(&session, stats));
     session.force_start = false;
     session.seeding_time_limit = std.math.maxInt(i64);
-    try std.testing.expectEqual(SessionManager.ShareLimitAction.none, sm.checkTorrentShareLimit(&session, stats));
+    try std.testing.expectEqual(SessionManager.ShareLimitOutcome.none, sm.checkTorrentShareLimit(&session, stats));
     session.seeding_time_limit = 0;
     stats.seeding_time = 0;
-    try std.testing.expectEqual(SessionManager.ShareLimitAction.pause, sm.checkTorrentShareLimit(&session, stats));
+    try std.testing.expectEqual(SessionManager.ShareLimitOutcome.stop, sm.checkTorrentShareLimit(&session, stats));
 }
 
 test "checkTorrentShareLimit per-torrent override" {
@@ -4625,23 +4708,23 @@ test "checkTorrentShareLimit per-torrent override" {
 
     // Ratio 3.0 exceeds global (2.0) but not per-torrent (5.0): no action
     var stats = Stats{ .state = .seeding, .progress = 1.0, .ratio = 3.0, .seeding_time = 0 };
-    try std.testing.expectEqual(SessionManager.ShareLimitAction.none, sm.checkTorrentShareLimit(&session, stats));
+    try std.testing.expectEqual(SessionManager.ShareLimitOutcome.none, sm.checkTorrentShareLimit(&session, stats));
 
     // Ratio 5.0 meets per-torrent limit: should pause
     stats.ratio = 5.0;
-    try std.testing.expectEqual(SessionManager.ShareLimitAction.pause, sm.checkTorrentShareLimit(&session, stats));
+    try std.testing.expectEqual(SessionManager.ShareLimitOutcome.stop, sm.checkTorrentShareLimit(&session, stats));
 
     // Per-torrent override: -1 = no limit (disables even global)
     session.ratio_limit = -1.0;
     stats.ratio = 100.0;
-    try std.testing.expectEqual(SessionManager.ShareLimitAction.none, sm.checkTorrentShareLimit(&session, stats));
+    try std.testing.expectEqual(SessionManager.ShareLimitOutcome.none, sm.checkTorrentShareLimit(&session, stats));
 }
 
 test "checkTorrentShareLimit disabled by default" {
     var sm = SessionManager.init(std.testing.allocator);
     defer sm.deinit();
 
-    // Both limits disabled (default)
+    // All limits disabled (default)
     var session = DefaultTorrentSession{
         .allocator = std.testing.allocator,
         .torrent_bytes = &.{},
@@ -4657,8 +4740,80 @@ test "checkTorrentShareLimit disabled by default" {
     };
 
     // Even with high ratio and long seeding time, no action
-    const stats = Stats{ .state = .seeding, .progress = 1.0, .ratio = 100.0, .seeding_time = 999999 };
-    try std.testing.expectEqual(SessionManager.ShareLimitAction.none, sm.checkTorrentShareLimit(&session, stats));
+    const stats = Stats{ .state = .seeding, .progress = 1.0, .ratio = 100.0, .seeding_time = 999999, .inactive_seeding_time = 999999 };
+    try std.testing.expectEqual(SessionManager.ShareLimitOutcome.none, sm.checkTorrentShareLimit(&session, stats));
+}
+
+test "checkTorrentShareLimit inactive seeding time and per-torrent actions" {
+    var sm = SessionManager.init(std.testing.allocator);
+    defer sm.deinit();
+    sm.max_inactive_seeding_time_enabled = true;
+    sm.max_inactive_seeding_time = 30;
+    sm.max_ratio_act = 0;
+
+    var session = DefaultTorrentSession{
+        .allocator = std.testing.allocator,
+        .torrent_bytes = &.{},
+        .save_path = "",
+        .info_hash = @as([20]u8, @splat(0)),
+        .info_hash_hex = @as([40]u8, @splat('0')),
+        .name = "test",
+        .total_size = 1000,
+        .piece_count = 10,
+        .added_on = 0,
+        .peer_id = @as([20]u8, @splat(0)),
+        .tracker_key = @as([8]u8, @splat(0)),
+    };
+
+    var stats = Stats{ .state = .seeding, .progress = 1.0, .ratio = 0, .seeding_time = 0, .inactive_seeding_time = 29 * 60 };
+    try std.testing.expectEqual(SessionManager.ShareLimitOutcome.none, sm.checkTorrentShareLimit(&session, stats));
+    stats.inactive_seeding_time = 30 * 60;
+    try std.testing.expectEqual(SessionManager.ShareLimitOutcome.stop, sm.checkTorrentShareLimit(&session, stats));
+
+    // Per-torrent limit wins over the global one.
+    session.inactive_seeding_time_limit = 60;
+    stats.inactive_seeding_time = 45 * 60;
+    try std.testing.expectEqual(SessionManager.ShareLimitOutcome.none, sm.checkTorrentShareLimit(&session, stats));
+    session.inactive_seeding_time_limit = 0;
+    stats.inactive_seeding_time = 0;
+    try std.testing.expectEqual(SessionManager.ShareLimitOutcome.stop, sm.checkTorrentShareLimit(&session, stats));
+
+    session.force_start = true;
+    try std.testing.expectEqual(SessionManager.ShareLimitOutcome.none, sm.checkTorrentShareLimit(&session, stats));
+    session.force_start = false;
+
+    // Global max_ratio_act codes: 0 stop, 1 remove, 2 super-seeding, 3 remove content.
+    session.share_limit_action = .default;
+    const global_cases = [_]struct { u8, SessionManager.ShareLimitOutcome }{
+        .{ 0, .stop },
+        .{ 1, .remove },
+        .{ 2, .enable_super_seeding },
+        .{ 3, .remove_with_content },
+        .{ 9, .stop },
+    };
+    for (global_cases) |case| {
+        sm.max_ratio_act = case[0];
+        try std.testing.expectEqual(case[1], sm.checkTorrentShareLimit(&session, stats));
+    }
+
+    // Per-torrent actions override the global one.
+    sm.max_ratio_act = 0;
+    const action_cases = [_]struct { ShareLimitAction, SessionManager.ShareLimitOutcome }{
+        .{ .default, .stop },
+        .{ .stop, .stop },
+        .{ .remove, .remove },
+        .{ .remove_with_content, .remove_with_content },
+        .{ .enable_super_seeding, .enable_super_seeding },
+    };
+    for (action_cases) |case| {
+        session.share_limit_action = case[0];
+        try std.testing.expectEqual(case[1], sm.checkTorrentShareLimit(&session, stats));
+    }
+
+    // Super-seeding is already on, so the action does not fire again.
+    session.share_limit_action = .enable_super_seeding;
+    session.super_seeding = true;
+    try std.testing.expectEqual(SessionManager.ShareLimitOutcome.none, sm.checkTorrentShareLimit(&session, stats));
 }
 
 test "the walk that starts waiting torrents takes a part of the queue in each pass" {

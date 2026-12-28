@@ -502,7 +502,7 @@ test "sync revision follows idle torrent settings, manager fields and tracker ed
     ctx.sm.max_ratio = 2;
     revision = try expectNewSyncRevision(ctx.sm, hash, revision);
 
-    try ctx.sm.setShareLimits(hash, 1.5, 30);
+    try ctx.sm.setShareLimits(hash, 1.5, 30, 45, .remove);
     revision = try expectNewSyncRevision(ctx.sm, hash, revision);
 
     ctx.sm.queue_manager.config.enabled = true;

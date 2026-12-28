@@ -12,6 +12,7 @@ const session_manager_mod = @import("../daemon/session_manager.zig");
 const preferences = @import("../daemon/preferences.zig");
 const TransportDisposition = @import("../config.zig").TransportDisposition;
 const TorrentSession = @import("../daemon/torrent_session.zig");
+const ShareLimitAction = @import("../share_limit_action.zig").ShareLimitAction;
 const BodyStream = @import("body_stream.zig").BodyStream;
 const torrent_add = @import("torrent_add.zig");
 const torrent_list = @import("torrent_list.zig");
@@ -687,6 +688,8 @@ pub fn ApiHandlerOf(comptime IO: type) type {
                 .ul_limit = parseLimit(params.get("upLimit") orelse "") catch 0,
                 .ratio_limit = parseRatioLimit(params.get("ratioLimit") orelse "") catch -2,
                 .seeding_time_limit = parseOptionalI64(params, "seedingTimeLimit") orelse -2,
+                .inactive_seeding_time_limit = parseOptionalI64(params, "inactiveSeedingTimeLimit") orelse -2,
+                .share_limit_action = ShareLimitAction.parse(params.get("shareLimitAction") orelse ""),
             };
 
             const walk = torrent_add.AddWalk(SessionManager).create(sm.allocator, allocator, sm, params.get("urls") orelse "", params.files, save_path, options) catch |err|
@@ -766,6 +769,8 @@ pub fn ApiHandlerOf(comptime IO: type) type {
                 .max_ratio_act = sm.max_ratio_act,
                 .max_seeding_time_enabled = sm.max_seeding_time_enabled,
                 .max_seeding_time = sm.max_seeding_time,
+                .max_inactive_seeding_time_enabled = sm.max_inactive_seeding_time_enabled,
+                .max_inactive_seeding_time = sm.max_inactive_seeding_time,
                 .dht = if (el) |e| if (e.dht_engine) |engine| engine.enabled else false else false,
                 .pex = if (el) |e| e.pex_enabled else false,
                 .encryption = enc_mode,
@@ -846,11 +851,13 @@ pub fn ApiHandlerOf(comptime IO: type) type {
 
             if (update.max_ratio_enabled) |v| sm.max_ratio_enabled = v;
             if (update.max_ratio) |v| sm.max_ratio = v;
-            // qBittorrent also has 2, super seeding, and 3, remove with files.
-            // Do what is closest without deleting anything.
-            if (update.max_ratio_act) |v| sm.max_ratio_act = if (v == 1 or v == 3) 1 else 0;
+            // qBittorrent's codes: 0 stop, 1 remove, 2 super-seeding,
+            // 3 remove with content. Out-of-range values read back as 0.
+            if (update.max_ratio_act) |v| sm.max_ratio_act = if (v <= 3) v else 0;
             if (update.max_seeding_time_enabled) |v| sm.max_seeding_time_enabled = v;
             if (update.max_seeding_time) |v| sm.max_seeding_time = v;
+            if (update.max_inactive_seeding_time_enabled) |v| sm.max_inactive_seeding_time_enabled = v;
+            if (update.max_inactive_seeding_time) |v| sm.max_inactive_seeding_time = v;
 
             const queue = &sm.queue_manager.config;
             if (update.queueing_enabled) |v| sm.setQueueing(v);
@@ -1060,6 +1067,7 @@ pub fn ApiHandlerOf(comptime IO: type) type {
                 .partial_seed = info.partial_seed,
                 .ratio_limit = .{ .value = info.ratio_limit },
                 .seeding_time_limit = info.seeding_time_limit,
+                .inactive_seeding_time_limit = info.inactive_seeding_time_limit,
                 .availability = .{ .value = info.availability },
                 .popularity = .{ .value = info.popularity },
             });
@@ -1378,7 +1386,19 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             const seeding_time_text = params.get("seedingTimeLimit") orelse return missing("seedingTimeLimit");
             const seeding_time_limit = std.fmt.parseInt(i64, seeding_time_text, 10) catch
                 return .{ .status = 400, .body = "{\"error\":\"invalid seedingTimeLimit\"}" };
-            return self.applyToTorrents(allocator, params, SessionManager.setShareLimits, .{ ratio_limit, seeding_time_limit });
+            const inactive_time_text = params.get("inactiveSeedingTimeLimit") orelse return missing("inactiveSeedingTimeLimit");
+            const inactive_time_limit = std.fmt.parseInt(i64, inactive_time_text, 10) catch
+                return .{ .status = 400, .body = "{\"error\":\"invalid inactiveSeedingTimeLimit\"}" };
+            const share_limit_action: ?ShareLimitAction = if (params.get("shareLimitAction")) |text|
+                ShareLimitAction.parse(text)
+            else
+                null;
+            return self.applyToTorrents(
+                allocator,
+                params,
+                SessionManager.setShareLimits,
+                .{ ratio_limit, seeding_time_limit, inactive_time_limit, share_limit_action },
+            );
         }
 
         fn handleTorrentsWebSeeds(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
@@ -2075,7 +2095,7 @@ const PreferencesResponse = struct {
     start_paused_enabled: bool = false,
     add_stopped_enabled: bool = false,
     max_inactive_seeding_time_enabled: bool = false,
-    max_inactive_seeding_time: i8 = -1,
+    max_inactive_seeding_time: i64 = -1,
     torrent_content_layout: []const u8 = "Original",
     dht: bool,
     pex: bool,
@@ -2161,6 +2181,7 @@ const TorrentPropertiesResponse = struct {
     partial_seed: bool,
     ratio_limit: json_response.Fixed4,
     seeding_time_limit: i64,
+    inactive_seeding_time_limit: i64 = -2,
 };
 
 const MoveStartedResponse = struct {

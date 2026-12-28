@@ -419,13 +419,16 @@ pub fn TorrentRestorerOf(comptime IO: type) type {
             // gives it a name. The metadata may replace only the hash.
             session.keep_name = !std.mem.eql(u8, name, &session.info_hash_hex);
             inline for (.{
-                "added_on",      "files_created",      "sequential_download", "first_last_piece_prio",
-                "super_seeding", "last_activity",      "dl_limit",            "ul_limit",
-                "ratio_limit",   "seeding_time_limit", "dht_searched_on",
+                "added_on",        "files_created",      "sequential_download",         "first_last_piece_prio",
+                "super_seeding",   "last_activity",      "dl_limit",                    "ul_limit",
+                "ratio_limit",     "seeding_time_limit", "inactive_seeding_time_limit", "share_limit_action",
+                "dht_searched_on",
             }) |field| @field(session, field) = @field(saved, field);
             session.completion_on = saved.completed_on;
             session.seeded_ms = @max(0, saved.seeding_time) *| std.time.ms_per_s;
             session.saved_seeding_time = saved.seeding_time;
+            session.inactive_ms = @max(0, saved.inactive_seeding_time) *| std.time.ms_per_s;
+            session.saved_inactive_time = @max(0, saved.inactive_seeding_time);
             // Seeding is a subset of active time; an old database has no active
             // time, so the stored seeding time is the best known lower bound.
             const active_time = @max(@max(0, saved.active_time), @max(0, saved.seeding_time));

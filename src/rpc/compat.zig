@@ -185,10 +185,10 @@ const TorrentJsonBody = struct {
         try writeField(writer, "availability", json_body.Fixed4{ .value = stat.availability });
         try writeField(writer, "max_ratio", json_body.Fixed4{ .value = stat.max_ratio });
         try writeField(writer, "max_seeding_time", stat.max_seeding_time);
-        try writeField(writer, "max_inactive_seeding_time", -1);
+        try writeField(writer, "max_inactive_seeding_time", stat.max_inactive_seeding_time);
         try writeField(writer, "ratio_limit", json_body.Fixed4{ .value = stat.ratio_limit });
         try writeField(writer, "seeding_time_limit", stat.seeding_time_limit);
-        try writeField(writer, "inactive_seeding_time_limit", -2);
+        try writeField(writer, "inactive_seeding_time_limit", stat.inactive_seeding_time_limit);
         try writeField(writer, "popularity", json_body.Fixed4{ .value = stat.popularity });
         try writeField(writer, "magnet_uri", self.magnet_uri);
         // /torrents/info has one name for this, /sync/maindata the other.

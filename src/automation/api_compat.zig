@@ -103,11 +103,6 @@ const accepted = [_]Accepted{
         .why = "varuna does not predict when a seed reaches its share limit",
     },
     .{
-        .paths = &.{ "*/inactive_seeding_time_limit", "*/max_inactive_seeding_time" },
-        .allow = .value,
-        .why = "varuna has no limit on inactive seeding",
-    },
-    .{
         .paths = &.{"sync torrent/result/magnet_uri"},
         .allow = .value,
         .why = "an edited tracker keeps its place in varuna, but not in qBittorrent",

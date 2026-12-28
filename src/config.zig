@@ -279,6 +279,10 @@ pub const Config = struct {
         max_seeding_time_enabled: bool = false,
         /// Maximum minutes to seed after completion. -1 = disabled.
         max_seeding_time: i64 = -1,
+        /// Enable global inactive seeding time limit enforcement.
+        max_inactive_seeding_time_enabled: bool = false,
+        /// Maximum minutes to seed without uploading payload. -1 = disabled.
+        max_inactive_seeding_time: i64 = -1,
         /// Total shutdown budget in seconds after SIGTERM/SIGINT or a WebAPI
         /// shutdown request. Part of it is reserved for final cleanup.
         /// 0 = skip draining, with a one-second cleanup ceiling.
@@ -578,9 +582,11 @@ pub const Config = struct {
         if (patch.up_limit) |value| self.network.ul_limit = value;
         if (patch.max_ratio_enabled) |value| self.daemon.max_ratio_enabled = value;
         if (patch.max_ratio) |value| self.daemon.max_ratio = value;
-        if (patch.max_ratio_act) |value| self.daemon.max_ratio_act = value;
+        if (patch.max_ratio_act) |value| self.daemon.max_ratio_act = if (value <= 3) value else 0;
         if (patch.max_seeding_time_enabled) |value| self.daemon.max_seeding_time_enabled = value;
         if (patch.max_seeding_time) |value| self.daemon.max_seeding_time = value;
+        if (patch.max_inactive_seeding_time_enabled) |value| self.daemon.max_inactive_seeding_time_enabled = value;
+        if (patch.max_inactive_seeding_time) |value| self.daemon.max_inactive_seeding_time = value;
         if (patch.queueing_enabled) |value| self.daemon.queueing_enabled = value;
         if (patch.max_active_downloads) |value| self.daemon.max_active_downloads = value;
         if (patch.max_active_uploads) |value| self.daemon.max_active_uploads = value;
@@ -1085,6 +1091,8 @@ test "default share ratio limits are disabled" {
     try std.testing.expectEqual(@as(u8, 0), config.daemon.max_ratio_act);
     try std.testing.expect(!config.daemon.max_seeding_time_enabled);
     try std.testing.expectEqual(@as(i64, -1), config.daemon.max_seeding_time);
+    try std.testing.expect(!config.daemon.max_inactive_seeding_time_enabled);
+    try std.testing.expectEqual(@as(i64, -1), config.daemon.max_inactive_seeding_time);
 }
 
 test "default enable_utp is true" {

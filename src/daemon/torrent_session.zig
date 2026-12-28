@@ -35,6 +35,7 @@ const TorrentId = @import("../io/event_loop.zig").TorrentId;
 const Bitfield = @import("../bitfield.zig").Bitfield;
 const WebSeedManager = @import("../net/web_seed.zig").WebSeedManager;
 const UncheckedPieces = @import("../io/unchecked_pieces.zig").UncheckedPieces;
+pub const ShareLimitAction = @import("../share_limit_action.zig").ShareLimitAction;
 
 /// Mutable tracker URL storage. Tracks user-added, user-removed,
 /// and user-edited tracker URLs as overlays on top of the metainfo
@@ -261,6 +262,7 @@ pub const Stats = struct {
     /// Limits in force: the torrent's own, or else the global ones. -1 for none.
     max_ratio: f64 = -1,
     max_seeding_time: i64 = -1,
+    max_inactive_seeding_time: i64 = -1,
     /// Whether BEP 16 super-seeding is enabled.
     super_seeding: bool = false,
     /// BEP 21: whether we are a partial seed (upload_only). All wanted
@@ -296,11 +298,18 @@ pub const Stats = struct {
     ratio_limit: f64 = -2.0,
     /// Per-torrent seeding time limit override in minutes (-2 = use global, -1 = no limit, >=0 = specific).
     seeding_time_limit: i64 = -2,
+    /// Per-torrent inactive seeding time limit override in minutes (-2 = use global, -1 = no limit, >=0 = specific).
+    inactive_seeding_time_limit: i64 = -2,
+    /// Per-torrent action at a share limit; `.default` uses the global one.
+    share_limit_action: ShareLimitAction = .default,
     /// Timestamp when the torrent completed downloading (0 if not yet complete).
     completion_on: i64 = 0,
     /// Seeding time in seconds (time since completion). Keeps its value while
     /// the torrent is stopped.
     seeding_time: i64 = 0,
+    /// Monotonic seconds while seeding without payload upload. Pauses when
+    /// not running and keeps its value across restarts.
+    inactive_seeding_time: i64 = 0,
     availability: f64 = 0,
     popularity: f64 = 0,
     /// Trackers in use, after the user's changes. The first one is the primary
@@ -529,6 +538,10 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         ratio_limit: f64 = -2.0,
         /// Seeding time limit override in minutes. -2 = use global, -1 = no limit, >=0 = specific.
         seeding_time_limit: i64 = -2,
+        /// Inactive seeding time limit override in minutes. -2 = use global, -1 = no limit, >=0 = specific.
+        inactive_seeding_time_limit: i64 = -2,
+        /// Action at a share limit; `.default` uses the global `max_ratio_act`.
+        share_limit_action: ShareLimitAction = .default,
 
         /// Timestamp when the torrent completed downloading (all pieces have).
         /// 0 means not yet completed. Used to compute seeding time accurately.
@@ -576,6 +589,16 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         seeded_ms: i64 = 0,
         seeding_since_ms: ?i64 = null,
         saved_seeding_time: i64 = 0,
+
+        /// Running seeding seconds with no payload uploaded in the interval.
+        /// An upload resets it to zero; leaving seeding for downloading resets
+        /// it too. Pauses and downtime preserve it.
+        inactive_ms: i64 = 0,
+        inactive_since_ms: ?i64 = null,
+        saved_inactive_time: i64 = 0,
+        /// Total uploaded bytes already observed while seeding. A growth resets
+        /// the inactive timer.
+        inactive_upload_seen: u64 = 0,
 
         /// Bytes transferred this daemon run that were already folded into the
         /// lifetime baselines by a pause/detach. They reset on restart and are
@@ -1090,10 +1113,12 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         }
 
         fn endSeeding(self: *Self) void {
-            if (self.seeding_since_ms == null) return;
-            self.seeded_ms = self.seedingMs();
-            self.seeding_since_ms = null;
-            self.saveSeedingTime(.now);
+            if (self.seeding_since_ms != null) {
+                self.seeded_ms = self.seedingMs();
+                self.seeding_since_ms = null;
+                self.saveSeedingTime(.now);
+            }
+            self.endInactiveSeeding();
         }
 
         /// Spread checkpoints over five minutes even if all seeds started
@@ -1108,6 +1133,64 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             }
             const update = torrent_store.Change{ .update = .{ .info_hash = self.info_hash, .patch = .{ .seeding_time = seconds } } };
             if (self.save(update)) self.saved_seeding_time = seconds;
+        }
+
+        // ── Inactive seeding time (monotonic while seeding without uploads) ──
+
+        fn inactiveMs(self: *const Self) i64 {
+            const since = self.inactive_since_ms orelse return self.inactive_ms;
+            return self.inactive_ms +| @max(0, self.seedingClock().monotonicMs() -| since);
+        }
+
+        pub fn inactiveSeedingSeconds(self: *const Self) i64 {
+            return @divTrunc(self.inactiveMs(), std.time.ms_per_s);
+        }
+
+        /// End the current inactive interval while keeping the elapsed seconds.
+        fn endInactiveSeeding(self: *Self) void {
+            if (self.inactive_since_ms == null) return;
+            self.inactive_ms = self.inactiveMs();
+            self.inactive_since_ms = null;
+            self.saveInactiveSeedingTime(.now);
+        }
+
+        /// Leaving seeding for downloading forgets the previous inactive run.
+        fn resetInactiveSeeding(self: *Self) void {
+            self.inactive_ms = 0;
+            self.inactive_since_ms = null;
+            self.saveInactiveSeedingTime(.now);
+        }
+
+        /// Spread checkpoints over five minutes like `saveSeedingTime`.
+        pub fn saveInactiveSeedingTime(self: *Self, when: enum { periodic, now }) void {
+            const seconds = self.inactiveSeedingSeconds();
+            if (seconds == self.saved_inactive_time) return;
+            if (when == .periodic) {
+                const interval = 5 * std.time.s_per_min;
+                const offset = std.mem.readInt(u16, self.info_hash[0..2], .little) % interval;
+                if (@divTrunc(seconds + offset, interval) == @divTrunc(self.saved_inactive_time + offset, interval)) return;
+            }
+            const update = torrent_store.Change{ .update = .{ .info_hash = self.info_hash, .patch = .{ .inactive_seeding_time = seconds } } };
+            if (self.save(update)) self.saved_inactive_time = seconds;
+        }
+
+        /// Reset the inactive timer when any payload byte was uploaded while
+        /// seeding. The main loop calls this while a torrent is running.
+        pub fn observeUpload(self: *Self) void {
+            if (self.state != .seeding) return;
+            const total = self.baseline_uploaded +| self.speedStats().ul_total;
+            if (total <= self.inactive_upload_seen) {
+                self.inactive_upload_seen = total;
+                return;
+            }
+            self.inactive_upload_seen = total;
+            self.inactive_ms = 0;
+            if (self.pause_requested) {
+                self.inactive_since_ms = null;
+            } else {
+                self.inactive_since_ms = self.seedingClock().monotonicMs();
+            }
+            self.saveInactiveSeedingTime(.now);
         }
 
         // ── Active time (monotonic, excluding stopped/paused/offline time) ────
@@ -1505,6 +1588,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 session.freePieces();
             } else {
                 self.state = .downloading;
+                self.resetInactiveSeeding();
                 self.beginActive();
             }
 
@@ -1690,6 +1774,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 log.info("recheck complete: all pieces valid, entering seed mode", .{ .info_hash = self.info_hash_hex });
             } else {
                 self.state = .downloading;
+                self.resetInactiveSeeding();
                 self.beginActive();
                 log.info("recheck complete, entering download mode", .{
                     .valid_pieces = recheck_pieces_count,
@@ -1753,6 +1838,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 // a subsequent checkSeedTransition / completion check will promote
                 // back to seeding if appropriate.
                 self.state = .downloading;
+                self.resetInactiveSeeding();
                 return err;
             };
             self.savePatch(.{ .needs_recheck = true });
@@ -1818,6 +1904,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                     // The download ended during the recheck. The next
                     // `checkSeedTransition` tells the tracker.
                     self.state = .downloading;
+                    self.resetInactiveSeeding();
                     self.beginActive();
                     return;
                 }
@@ -1825,6 +1912,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 log.info("force-recheck (live): all pieces valid, entering seed mode", .{ .info_hash = self.info_hash_hex });
             } else {
                 self.state = .downloading;
+                self.resetInactiveSeeding();
                 self.beginActive();
                 log.info("live recheck complete, entering download mode", .{
                     .valid_pieces = recheck_pieces_count,
@@ -2253,6 +2341,8 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 self.ul_limit,
                 @bitCast(self.ratio_limit),
                 @bitCast(self.seeding_time_limit),
+                @bitCast(self.inactive_seeding_time_limit),
+                @backingInt(self.share_limit_action),
                 @bitCast(self.added_on),
                 @bitCast(self.completion_on),
                 @bitCast(@max(self.last_activity, self.added_on)),
@@ -2383,8 +2473,11 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 .metadata_peers_with_metadata = if (metadata) |p| p.peers_with_metadata else 0,
                 .ratio_limit = self.ratio_limit,
                 .seeding_time_limit = self.seeding_time_limit,
+                .inactive_seeding_time_limit = self.inactive_seeding_time_limit,
+                .share_limit_action = self.share_limit_action,
                 .completion_on = self.completion_on,
                 .seeding_time = self.seedingSeconds(),
+                .inactive_seeding_time = self.inactiveSeedingSeconds(),
                 .availability = sample.pieces.availability,
                 .popularity = torrent_popularity,
                 .trackers = self.effectiveTrackers(),
@@ -2548,6 +2641,8 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             if (self.ul_limit == 0 and !changed.contains(.ul_limit)) self.ul_limit = started.rate_limits.ul_limit;
             if (self.ratio_limit == -2 and !changed.contains(.ratio_limit)) self.ratio_limit = started.share_limits.ratio_limit;
             if (self.seeding_time_limit == -2 and !changed.contains(.seeding_time_limit)) self.seeding_time_limit = started.share_limits.seeding_time_limit;
+            if (self.inactive_seeding_time_limit == -2 and !changed.contains(.inactive_seeding_time_limit)) self.inactive_seeding_time_limit = started.share_limits.inactive_seeding_time_limit;
+            if (self.share_limit_action == .default and !changed.contains(.share_limit_action)) self.share_limit_action = started.share_limits.share_limit_action;
             if (self.completion_on == 0) self.completion_on = started.share_limits.completion_on;
             if (self.category == null and !changed.contains(.category)) std.mem.swap(?[]const u8, &self.category, &started.category);
             if (self.tags.items.len == 0 and !changed.contains(.tags)) {
@@ -2908,6 +3003,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             if (self.state == .seeding and !pt.isComplete()) {
                 self.endSeeding();
                 self.state = .downloading;
+                self.resetInactiveSeeding();
                 // Seeds may have left us when we needed nothing.
                 self.scheduleReannounce() catch {};
                 return false;
@@ -4127,6 +4223,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 .file_priorities = self.file_priorities orelse "",
                 .seeding_time = self.seedingSeconds(),
                 .active_time = self.activeSeconds(),
+                .inactive_seeding_time = self.inactiveSeedingSeconds(),
                 .last_activity = self.last_activity,
                 .dht_searched_on = self.dht_searched_on,
                 .category = self.category orelse "",
@@ -4135,6 +4232,8 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 .ul_limit = self.ul_limit,
                 .ratio_limit = self.ratio_limit,
                 .seeding_time_limit = self.seeding_time_limit,
+                .inactive_seeding_time_limit = self.inactive_seeding_time_limit,
+                .share_limit_action = self.share_limit_action,
                 .trackers = try self.tracker_overrides.toList(arena),
             };
         }
@@ -4176,6 +4275,10 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             self.state = .seeding;
             self.beginActive();
             if (self.seeding_since_ms == null and !self.pause_requested) self.seeding_since_ms = self.seedingClock().monotonicMs();
+            if (self.inactive_since_ms == null and !self.pause_requested) {
+                self.inactive_since_ms = self.seedingClock().monotonicMs();
+                self.inactive_upload_seen = self.baseline_uploaded +| self.speedStats().ul_total;
+            }
             if (self.completion_on != 0) return;
             self.completion_on = self.seedingClock().now();
             self.savePatch(.{ .completed_on = self.completion_on });
@@ -4805,6 +4908,62 @@ test "active time counts running intervals and ignores stopped time" {
     session.beginActive();
     loop.clock.advanceSecs(2);
     try std.testing.expectEqual(@as(i64, 11), session.activeSeconds());
+}
+
+test "inactive seeding time counts seeding intervals and resets on upload" {
+    const a = std.testing.allocator;
+    const SimIO = @import("../io/sim_io.zig").SimIO;
+    const SimLoop = event_loop_mod.EventLoopOf(SimIO);
+    const SimSession = TorrentSessionOf(SimIO);
+    var loop = try SimLoop.initBareWithIO(a, try SimIO.init(a, .{}), 0);
+    defer loop.deinit();
+    loop.clock = .simAtSecs(1000);
+
+    var session = SimSession{
+        .allocator = a,
+        .torrent_bytes = "",
+        .save_path = "",
+        .info_hash = @splat(5),
+        .info_hash_hex = @splat('5'),
+        .name = "",
+        .total_size = 0,
+        .piece_count = 0,
+        .added_on = 1000,
+        .peer_id = @splat(2),
+        .tracker_key = @splat(0),
+        .shared_event_loop = &loop,
+    };
+    session.beginSeeding();
+    loop.clock.advanceMs(5000);
+    try std.testing.expectEqual(@as(i64, 5), session.inactiveSeedingSeconds());
+    session.observeUpload();
+    try std.testing.expectEqual(@as(i64, 5), session.inactiveSeedingSeconds());
+
+    const id = try loop.addTorrentContext(.{
+        .shared_fds = &.{},
+        .info_hash = session.info_hash,
+        .peer_id = session.peer_id,
+    });
+    session.torrent_id_in_shared = id;
+    loop.accountTorrentBytes(id, 0, 1);
+    session.observeUpload();
+    try std.testing.expectEqual(@as(i64, 0), session.inactiveSeedingSeconds());
+    loop.clock.advanceMs(2500);
+    try std.testing.expectEqual(@as(i64, 2), session.inactiveSeedingSeconds());
+
+    // Stopping preserves the accumulated seconds; resuming continues them.
+    session.endSeeding();
+    loop.clock.advanceSecs(100);
+    try std.testing.expectEqual(@as(i64, 2), session.inactiveSeedingSeconds());
+    session.beginSeeding();
+    loop.clock.advanceMs(1500);
+    try std.testing.expectEqual(@as(i64, 4), session.inactiveSeedingSeconds());
+
+    // Returning to downloading forgets the old inactive run.
+    session.endSeeding();
+    session.state = .downloading;
+    session.resetInactiveSeeding();
+    try std.testing.expectEqual(@as(i64, 0), session.inactiveSeedingSeconds());
 }
 
 test "getStats does not mutate completion state" {

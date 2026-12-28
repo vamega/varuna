@@ -641,6 +641,7 @@ fn statsHash(stat: TorrentStats) u64 {
     var hasher = std.hash.Wyhash.init(0);
     inline for (comptime std.meta.fieldNames(TorrentStats)) |name| {
         if (comptime std.mem.eql(u8, name, "seeding_time") or
+            std.mem.eql(u8, name, "inactive_seeding_time") or
             std.mem.eql(u8, name, "time_active") or
             std.mem.eql(u8, name, "popularity") or
             std.mem.eql(u8, name, "reannounce_in")) continue;

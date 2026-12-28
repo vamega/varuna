@@ -34,6 +34,13 @@ fn nowMs() i64 {
     return varuna.runtime.Clock.realClock().nowMs();
 }
 
+/// Run one full share-limit scan without waiting for its 30-second period.
+fn scanShareLimits(daemon: *Daemon) u32 {
+    daemon.sm.share_limit_scan.begun_ms = daemon.el.clock.nowMs() - 31 * std.time.ms_per_s;
+    daemon.sm.share_limit_scan.visited_ms = null;
+    return daemon.sm.checkShareLimits();
+}
+
 /// A directory with a database and the places where torrents are.
 const World = struct {
     tmp: fs.TmpDir,
@@ -90,13 +97,13 @@ const World = struct {
         defer _ = sqlite.sqlite3_close(db);
         const lists = [_][]const u8{
             "info_hash, added_on, magnet, name, save_path, move_target, run_state, error_message, needs_recheck, unverified_pieces, " ++
-                "files_created, sequential_download, first_last_piece_prio, super_seeding, file_priorities, seeding_time, active_time, last_activity FROM torrents",
+                "files_created, sequential_download, first_last_piece_prio, super_seeding, file_priorities, seeding_time, active_time, inactive_seeding_time, last_activity FROM torrents",
             "info_hash, bytes FROM torrent_metainfo",
             "info_hash, category FROM torrent_categories",
             "info_hash, tag FROM torrent_tags",
             "info_hash, url, tier, action FROM tracker_overrides",
             "info_hash, dl_limit, ul_limit FROM rate_limits",
-            "info_hash, ratio_limit, seeding_time_limit, completion_on FROM share_limits",
+            "info_hash, ratio_limit, seeding_time_limit, completion_on, inactive_seeding_time_limit, share_limit_action FROM share_limits",
             "info_hash, total_uploaded, total_downloaded FROM transfer_stats",
             "info_hash, first_piece, bits FROM piece_sets",
         };
@@ -335,7 +342,7 @@ test "a torrent comes back with all its settings and seeds without a check" {
     try daemon.addSeed(&world, content, "data", .{ .category = "films", .tags = "b,a", .name = "My film", .dl_limit = 1000 });
     const sm = &daemon.sm;
     try sm.setTorrentUlLimit(hash, 2000);
-    try sm.setShareLimits(hash, 1.5, 90);
+    try sm.setShareLimits(hash, 1.5, 90, 60, .enable_super_seeding);
     try sm.addTrackers(hash, &.{"http://127.0.0.1:1/announce"});
     try sm.setFilePriority(hash, &.{1}, 7);
     try sm.setSequentialDownload(hash, true);
@@ -366,6 +373,8 @@ test "a torrent comes back with all its settings and seeds without a check" {
     try testing.expectEqual(2000, after.ul_limit);
     try testing.expectEqual(1.5, after.ratio_limit);
     try testing.expectEqual(90, after.seeding_time_limit);
+    try testing.expectEqual(60, after.inactive_seeding_time_limit);
+    try testing.expectEqual(varuna.share_limit_action.ShareLimitAction.enable_super_seeding, after.share_limit_action);
     try testing.expectEqual(777, after.total_uploaded);
     try testing.expectEqualStrings("http://127.0.0.1:1/announce", after.trackers[0]);
     try testing.expect(after.sequential_download and after.first_last_piece_prio);
@@ -638,6 +647,168 @@ test "seeding time checkpoints idle seeds before a crash" {
     daemon.el.clock = .simAtSecs(varuna.runtime.Clock.realClock().now() + 86400);
     try daemon.settle();
     try testing.expectEqual(300, (try daemon.sm.getStats(&content.hex)).seeding_time);
+}
+
+test "inactive seeding time resets on upload and excludes pauses, checks and downtime" {
+    var world = try World.init();
+    defer world.deinit();
+    const content = try Content.init(world.arena.allocator(), "inactive");
+    const hash = &content.hex;
+    const start = varuna.runtime.Clock.realClock().now();
+    var daemon = try Daemon.start(&world);
+    daemon.el.clock = .simAtSecs(start);
+    try daemon.addSeed(&world, content, "data", .{});
+
+    daemon.el.clock.advanceMs(12_500);
+    try testing.expectEqual(12, (try daemon.sm.getStats(hash)).inactive_seeding_time);
+    try daemon.sm.pauseTorrent(hash);
+    daemon.el.clock.advanceSecs(3600);
+    const paused = try daemon.sm.getStats(hash);
+    try testing.expectEqual(.paused, paused.state);
+    try testing.expectEqual(12, paused.inactive_seeding_time);
+    try daemon.sm.resumeTorrent(hash);
+    try daemon.settle();
+    daemon.el.clock.advanceMs(7500);
+    try testing.expectEqual(20, (try daemon.sm.getStats(hash)).inactive_seeding_time);
+
+    // A live check pauses the inactive timer while the check runs.
+    try daemon.sm.forceRecheck(hash);
+    daemon.el.clock.advanceSecs(120);
+    try daemon.settle();
+    const checked = try daemon.sm.getStats(hash);
+    try testing.expectEqual(.seeding, checked.state);
+    try testing.expectEqual(20, checked.inactive_seeding_time);
+    daemon.el.clock.advanceSecs(10);
+    try testing.expectEqual(30, (try daemon.sm.getStats(hash)).inactive_seeding_time);
+
+    // One payload byte uploaded while seeding resets the inactive timer.
+    const session = try daemon.get(content);
+    const tid = session.torrent_id_in_shared orelse return error.TorrentNotAttached;
+    daemon.el.accountTorrentBytes(tid, 0, 1);
+    _ = daemon.sm.tickSessions();
+    try testing.expectEqual(0, (try daemon.sm.getStats(hash)).inactive_seeding_time);
+    daemon.el.clock.advanceSecs(5);
+    try testing.expectEqual(5, (try daemon.sm.getStats(hash)).inactive_seeding_time);
+    daemon.stop();
+
+    daemon = try Daemon.start(&world);
+    defer daemon.stop();
+    daemon.el.clock = .simAtSecs(start + 86400);
+    try daemon.settle();
+    const restored = try daemon.sm.getStats(hash);
+    try testing.expectEqual(5, restored.inactive_seeding_time);
+    daemon.el.clock.advanceSecs(10);
+    try testing.expectEqual(15, (try daemon.sm.getStats(hash)).inactive_seeding_time);
+}
+
+test "inactive seeding time checkpoints idle seeds before a crash" {
+    var world = try World.init();
+    defer world.deinit();
+    const content = try Content.init(world.arena.allocator(), "idle-inactive");
+    var daemon = try Daemon.start(&world);
+    daemon.el.clock = .simAtSecs(varuna.runtime.Clock.realClock().now());
+    try daemon.addSeed(&world, content, "data", .{});
+    daemon.sm.tickActiveSessions();
+    daemon.el.clock.advanceSecs(300);
+    daemon.sm.tickActiveSessions();
+    daemon.sm.store_writer.?.flush();
+    daemon.el.clock.advanceSecs(2);
+    daemon.kill();
+
+    daemon = try Daemon.start(&world);
+    defer daemon.stop();
+    daemon.el.clock = .simAtSecs(varuna.runtime.Clock.realClock().now() + 86400);
+    try daemon.settle();
+    try testing.expectEqual(300, (try daemon.sm.getStats(&content.hex)).inactive_seeding_time);
+}
+
+test "share limit actions stop, remove, delete content and enable super-seeding" {
+    var world = try World.init();
+    defer world.deinit();
+    const arena = world.arena.allocator();
+    var daemon = try Daemon.start(&world);
+    defer daemon.stop();
+    daemon.el.clock = .simAtSecs(varuna.runtime.Clock.realClock().now());
+    daemon.sm.max_inactive_seeding_time_enabled = true;
+    daemon.sm.max_inactive_seeding_time = 0;
+    daemon.sm.max_ratio_act = 2; // EnableSuperSeeding
+
+    // Default action inherits the global max_ratio_act, and enabling
+    // super-seeding does not fire again on the next scan.
+    const inherited = try Content.init(arena, "global-default");
+    try daemon.addSeed(&world, inherited, "data", .{});
+    try testing.expectEqual(1, scanShareLimits(daemon));
+    try testing.expect((try daemon.sm.getStats(&inherited.hex)).super_seeding);
+    try testing.expectEqual(.seeding, (try daemon.sm.getStats(&inherited.hex)).state);
+    try testing.expectEqual(0, scanShareLimits(daemon));
+    // Keep it out of the way of the later scans.
+    try daemon.sm.setShareLimits(&inherited.hex, -2, -2, -1, null);
+
+    // A per-torrent action overrides the global one.
+    daemon.sm.max_ratio_act = 0; // Stop
+    const overridden = try Content.init(arena, "override-super");
+    try daemon.addSeed(&world, overridden, "data", .{
+        .inactive_seeding_time_limit = 0,
+        .share_limit_action = .enable_super_seeding,
+    });
+    try testing.expectEqual(1, scanShareLimits(daemon));
+    const overridden_stats = try daemon.sm.getStats(&overridden.hex);
+    try testing.expect(overridden_stats.super_seeding);
+    try testing.expectEqual(.seeding, overridden_stats.state);
+
+    const stopped = try Content.init(arena, "stop-limit");
+    try daemon.addSeed(&world, stopped, "data", .{
+        .inactive_seeding_time_limit = 0,
+        .share_limit_action = .stop,
+    });
+    try testing.expectEqual(1, scanShareLimits(daemon));
+    try testing.expectEqual(.paused, (try daemon.sm.getStats(&stopped.hex)).state);
+
+    // Force start exempts a torrent from every action.
+    const forced = try Content.init(arena, "forced-limit");
+    try daemon.addSeed(&world, forced, "data", .{
+        .inactive_seeding_time_limit = 0,
+        .share_limit_action = .remove_with_content,
+    });
+    try daemon.sm.setForceStart(&forced.hex, true);
+    try daemon.settle();
+    try testing.expectEqual(0, scanShareLimits(daemon));
+    try testing.expectEqual(.seeding, (try daemon.sm.getStats(&forced.hex)).state);
+    try testing.expectEqual(files_per_torrent, try forced.countFiles(world.tmp.dir, "data"));
+
+    const removed = try Content.init(arena, "remove-limit");
+    try daemon.addSeed(&world, removed, "data", .{
+        .inactive_seeding_time_limit = 0,
+        .share_limit_action = .remove,
+    });
+    try testing.expectEqual(1, scanShareLimits(daemon));
+    try testing.expectError(error.TorrentNotFound, daemon.sm.getStats(&removed.hex));
+    try testing.expectEqual(files_per_torrent, try removed.countFiles(world.tmp.dir, "data"));
+
+    // RemoveWithContent uses the ownership-checked deletion path: files
+    // shared with another torrent stay while the removed torrent's own file
+    // goes away.
+    const removed_with_content = try Content.init(arena, "shared");
+    const other = try Content.initVariant(arena, "shared", "6:source1:x");
+    const edited = try arena.dupe(u8, other.metainfo);
+    const path_start = std.mem.indexOf(u8, edited, "4:pathl1:2") orelse unreachable;
+    edited[path_start + "4:pathl1:".len] = '9';
+    other.metainfo = edited;
+    Sha1.hash(edited["d4:info".len .. edited.len - 1], &other.info_hash, .{});
+    other.hex = std.fmt.bytesToHex(other.info_hash, .lower);
+    try daemon.addSeed(&world, removed_with_content, "data", .{
+        .inactive_seeding_time_limit = 0,
+        .share_limit_action = .remove_with_content,
+    });
+    _ = try daemon.sm.addTorrent(other.metainfo, world.path("data"), .{ .stopped = true });
+    try world.tmp.dir.writeFile(.{ .sub_path = "data/shared/9", .data = other.data[2 * file_size ..] });
+    try testing.expectEqual(1, scanShareLimits(daemon));
+    try daemon.settle();
+    try testing.expectError(error.TorrentNotFound, daemon.sm.getStats(&removed_with_content.hex));
+    try testing.expectEqual(2, try removed_with_content.countFiles(world.tmp.dir, "data"));
+    try testing.expect(!world.exists("data/shared/2"));
+    try testing.expect(world.exists("data/shared/9"));
+    try testing.expectEqual(0, try world.countDeletions());
 }
 
 test "transferred totals, session bytes and active time survive pauses and restarts" {
@@ -2229,6 +2400,8 @@ fn expectOldValues(daemon: *Daemon, content: *const Content) !void {
     try testing.expectEqual(2000, stats.ul_limit);
     try testing.expectEqual(1.5, stats.ratio_limit);
     try testing.expectEqual(90, stats.seeding_time_limit);
+    try testing.expectEqual(-2, stats.inactive_seeding_time_limit);
+    try testing.expectEqual(varuna.share_limit_action.ShareLimitAction.default, stats.share_limit_action);
     try testing.expectEqual(1234, stats.completion_on);
     try testing.expectEqualStrings("http://127.0.0.1:1/added", stats.trackers[0]);
     try testing.expectEqualStrings("/films", daemon.sm.category_store.get("films").?.save_path);
@@ -2299,7 +2472,7 @@ test "a setting that is cleared while a new torrent starts stays cleared" {
             try daemon.sm.setTorrentCategory(&content.hex, "");
             try daemon.sm.removeTorrentTags(&content.hex, "a");
             try daemon.sm.setTorrentDlLimit(&content.hex, 0);
-            try daemon.sm.setShareLimits(&content.hex, -2, -2);
+            try daemon.sm.setShareLimits(&content.hex, -2, -2, -2, .default);
         }
         try daemon.settle();
         const stats = try daemon.sm.getStats(&content.hex);
