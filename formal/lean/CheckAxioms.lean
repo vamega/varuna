@@ -103,3 +103,36 @@ import Varuna
 #print axioms Varuna.QueueManager.moveManyToEdge_eq_sequential
 #print axioms Varuna.QueueManager.enforce_slot_oracle_invariant
 #print axioms Varuna.QueueManager.bug_forward_scan_disagrees_on_duplicate_requests
+
+-- HugePageCache Unbounded Coalescing, Pigeonhole Lemma & Infallible free()
+#print axioms Varuna.HugePageCache.free_ranges_le_outstanding
+#print axioms Varuna.HugePageCache.allocFromFreeRange_spec
+#print axioms Varuna.HugePageCache.allocWith_valid
+#print axioms Varuna.HugePageCache.findInsertIndex_spec
+#print axioms Varuna.HugePageCache.collapseTail_spec
+#print axioms Varuna.HugePageCache.free_valid
+#print axioms Varuna.HugePageCache.free_infallible_zig
+#print axioms Varuna.HugePageCache.free_infallible_tight
+#print axioms Varuna.HugePageCache.bug_witness_no_collapseTail
+#print axioms Varuna.HugePageCache.bug_witness_no_coalesce
+
+-- DownloadPool Arbitrary-(N,B) Intrusive Linked-List Disjointness
+#print axioms Varuna.DownloadPool.init_valid
+#print axioms Varuna.DownloadPool.releasePayload_valid
+#print axioms Varuna.DownloadPool.takePayload_valid
+#print axioms Varuna.DownloadPool.trim_valid
+#print axioms Varuna.DownloadPool.clearPayloads_valid
+#print axioms Varuna.DownloadPool.bug_witness_omit_unused_pop
+
+-- Buffers, Bitfield Loop Equivalence, SmallSendPool & UInt64 TieredArena
+#print axioms Varuna.BuffersAndBitfield.VectoredSend.advance_correct
+#print axioms Varuna.BuffersAndBitfield.Bitfield.byteCount_spec
+#print axioms Varuna.BuffersAndBitfield.Bitfield.hasAny_u64_stride_safe
+#print axioms Varuna.BuffersAndBitfield.Bitfield.hasAny_iff
+#print axioms Varuna.BuffersAndBitfield.SmallSendPool.alloc_correct
+#print axioms Varuna.BuffersAndBitfield.SmallSendPool.release_correct
+#print axioms Varuna.BuffersAndBitfield.SmallSendPool.bug_witness_unguarded_release_oob
+#print axioms Varuna.BuffersAndBitfield.TieredArena.Inv.spilled_no_underflow
+#print axioms Varuna.BuffersAndBitfield.TieredArena.vtableAlloc_inv
+#print axioms Varuna.BuffersAndBitfield.TieredArena.vtableResize_inv
+#print axioms Varuna.BuffersAndBitfield.TieredArena.bug_witness_inner_shrink_exceeds_cap

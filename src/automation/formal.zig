@@ -51,6 +51,7 @@ const z3_scripts = [_][]const u8{
     "formal/z3/proof2_download_pool_and_blocks.py",
     "formal/z3/proof3_arenas_and_pools.py",
     "formal/z3/proof4_bitfield_and_caps.py",
+    "formal/z3/proof5_ledbat_and_layout.py",
 };
 
 /// C FFI unit tests covering BoringSSL, llhttp, c-ares async/Varlink/cache, and SQLite.

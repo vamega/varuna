@@ -15,3 +15,6 @@ import Varuna.UtpSeq
 import Varuna.DhtPeerStore
 import Varuna.SmartBan
 import Varuna.QueueManager
+import Varuna.HugePageCache
+import Varuna.DownloadPool
+import Varuna.BuffersAndBitfield
