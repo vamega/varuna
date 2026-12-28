@@ -284,6 +284,7 @@ full-pipeline-for-one-token	tests.all	peer_rules_test.test.the download limit ho
 full-ring-stops-tick	tests.all	io_backend_parity_test.test.RealIO ticks with a full submission queue
 given-up-move-repeated	tests.all	restore_test.test.the next start does not repeat a move that was given up
 global-ratio-zero-upload	src.root	rpc.sync.test.global ratio is a string and is - without downloads or uploads
+global-share-action-collapsed	src.root	share_limit_action.test.share limit actions parse qBittorrent names and global codes
 goodbye-leaves-the-announce-behind	tests.all	magnet_test.test.a tracker does not hear of a torrent that goes before it was announced
 goodbye-without-announce	tests.all	magnet_test.test.a tracker does not hear of a torrent that goes before it was announced
 half-open-counted-off-twice	tests.all	peer_rules_test.test.a failed connect is no longer half-open, but the others still are
@@ -327,6 +328,10 @@ importer-forgets-mapped-files-warning	tests.all	importer_test.test.qbittorrent f
 importer-leaks-tracker-passkey	src.root	tools.importer.test.redact tracker URLs removes passkeys in paths and queries
 importer-rtorrent-keeps-own-directory	src.root	tools.importer.test.rtorrent multi file directory ending in torrent name uses parent
 importer-skips-file-size-mismatch	tests.all	importer_test.test.qbittorrent flags renames missing files size mismatch corruption duplicates and orphans
+inactive-seeding-limit-ignored	src.root	daemon.session_manager.test.checkTorrentShareLimit inactive seeding time and per-torrent actions
+inactive-time-counts-pauses	src.root	daemon.torrent_session.test.inactive seeding time counts seeding intervals and resets on upload
+inactive-time-keeps-upload-count	tests.all	restore_test.test.inactive seeding time resets on upload and excludes pauses, checks and downtime
+inactive-time-not-restored	tests.all	restore_test.test.inactive seeding time resets on upload and excludes pauses, checks and downtime
 incomplete-files-before-save	tests.all	restore_test.test.an incomplete download cannot create files before its location is saved
 incomplete-ignores-existing-seed	tests.all	restore_test.test.the incomplete download preference keeps an existing seed where it is
 incomplete-ignores-explicit-opt-out	tests.properties.all	links.test.an incomplete download path respects the per-torrent switch
@@ -491,6 +496,7 @@ peers-not-told-what-recheck-found	tests.all	skipped_files_test.test.a recheck of
 peers-repeat-the-work-of-a-web-seed	tests.all	received_once_test.test.a clean download gets each block once, and in the endgame twice at most
 peers-send-what-a-web-seed-sent	tests.all	received_once_test.test.a web seed takes the pieces that peers are slow with or have left
 pendingsend-early-release-07f4093	tests.all	sim_multi_source_eventloop_test.test.multi-source: 3 peers all hold full piece, picker spreads load (8 seeds)
+per-torrent-share-action-ignored	src.root	daemon.session_manager.test.checkTorrentShareLimit inactive seeding time and per-torrent actions
 percent-at-the-end-not-decoded	src.root	net.http_text.test.percent-encoding round-trips and uses only safe bytes
 pex-flags-not-bounded	src.root	net.pex.test.fuzz PEX message parser
 pex-leaks-added-on-oom	src.root	net.pex.test.a PEX message frees what it owns after any allocation failure
@@ -692,6 +698,7 @@ super-seed-ends-with-pause	tests.all	skipped_files_test.test.super-seeding goes 
 super-seed-forgotten-over-utp	src.root	io.utp_handler.test.a uTP peer is shown one piece after the other while we super-seed
 super-seed-shown-what-it-has	tests.all	peer_rules_test.test.super-seeding goes on with a peer that has the pieces that it was shown
 super-seed-with-missing-pieces	tests.all	peer_rules_test.test.a torrent that is not complete does not super-seed
+super-seeding-limit-repeats	src.root	daemon.session_manager.test.checkTorrentShareLimit inactive seeding time and per-torrent actions
 suspect-files-lost-in-move	src.root	daemon.suspect_files.test.a place is suspect for every torrent with files there, until its own torrent looked
 suspect-files-never-cleared	tests.all	restore_test.test.files that a removed torrent did not sync are read from the disk by the next one
 suspect-files-not-noted-at-error	tests.all	restore_test.test.files that a removed torrent did not sync are read from the disk by the next one

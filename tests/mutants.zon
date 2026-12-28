@@ -5415,4 +5415,46 @@
         .old = "10 => 16,",
         .new = "30 => 16,",
     },
+    .{
+        .name = "inactive-seeding-limit-ignored",
+        .file = "src/daemon/session_manager.zig",
+        .old = "                (effective_inactive_seeding_time >= 0 and @divTrunc(stats.inactive_seeding_time, std.time.s_per_min) >= effective_inactive_seeding_time);",
+        .new = "                (false and effective_inactive_seeding_time >= 0 and @divTrunc(stats.inactive_seeding_time, std.time.s_per_min) >= effective_inactive_seeding_time);",
+    },
+    .{
+        .name = "inactive-time-keeps-upload-count",
+        .file = "src/daemon/torrent_session.zig",
+        .old = "            self.inactive_upload_seen = total;\n            self.inactive_ms = 0;",
+        .new = "            self.inactive_upload_seen = total;\n            self.inactive_ms = self.inactive_ms;",
+    },
+    .{
+        .name = "inactive-time-counts-pauses",
+        .file = "src/daemon/torrent_session.zig",
+        .old = "            self.endInactiveSeeding();\n        }",
+        .new = "        }",
+    },
+    .{
+        .name = "inactive-time-not-restored",
+        .file = "src/daemon/torrent_restorer.zig",
+        .old = "            session.inactive_ms = @max(0, saved.inactive_seeding_time) *| std.time.ms_per_s;",
+        .new = "            session.inactive_ms = 0;",
+    },
+    .{
+        .name = "per-torrent-share-action-ignored",
+        .file = "src/daemon/session_manager.zig",
+        .old = "if (session.share_limit_action != .default) return session.share_limit_action;",
+        .new = "if (session.share_limit_action == .default) return session.share_limit_action;",
+    },
+    .{
+        .name = "global-share-action-collapsed",
+        .file = "src/share_limit_action.zig",
+        .old = "            2 => .enable_super_seeding,\n            3 => .remove_with_content,",
+        .new = "            2 => .stop,\n            3 => .remove,",
+    },
+    .{
+        .name = "super-seeding-limit-repeats",
+        .file = "src/daemon/session_manager.zig",
+        .old = ".enable_super_seeding => if (session.super_seeding) .none else .enable_super_seeding,",
+        .new = ".enable_super_seeding => .enable_super_seeding,",
+    },
 }
