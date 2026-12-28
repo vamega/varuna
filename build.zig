@@ -390,16 +390,24 @@ pub fn build(b: *std.Build) void {
         "skip-properties",
         "Skip property tests inside `zig build test` (used by `verify`, which runs `test-properties` separately with more cases)",
     ) orelse false;
+    const test_jobs = b.option(
+        usize,
+        "test-jobs",
+        "Parallel worker processes for unfiltered test binaries (0 = auto up to 8, 1 = serial direct runner)",
+    ) orelse 0;
     const is_filtered = test_filters.len > 0;
 
     const mod_tests = b.addTest(.{ .root_module = varuna_mod, .filters = test_filters });
-    const run_mod_tests = b.addRunArtifact(mod_tests);
+    const run_mod_step: *std.Build.Step = if (!is_filtered and test_jobs != 1)
+        addParallelTestRun(b, automation_exe, "src.root", mod_tests, test_jobs)
+    else
+        &b.addRunArtifact(mod_tests).step;
 
-    const test_unit_step = b.step("test-unit", "Run inline unit tests in src/ only (supports -Dtest-filter)");
-    test_unit_step.dependOn(&run_mod_tests.step);
+    const test_unit_step = b.step("test-unit", "Run inline unit tests in src/ only (parallel when unfiltered; supports -Dtest-filter)");
+    test_unit_step.dependOn(run_mod_step);
 
     const test_step = b.step("test", "Run the full test suite (or filtered src/ + tests/ when -Dtest-filter is set)");
-    test_step.dependOn(&run_mod_tests.step);
+    test_step.dependOn(run_mod_step);
 
     // Every file in `tests/`, in one program. The per-file steps below exist for
     // focused runs and are not part of the full suite.
@@ -438,14 +446,40 @@ pub fn build(b: *std.Build) void {
     const test_sim_executors_step = b.step("test-sim-executors", "Simulate HTTP, UDP, DNS and metadata requests with many seeds");
     test_sim_executors_step.dependOn(&b.addRunArtifact(sim_executor_tests).step);
 
-    const run_combined_tests = b.addRunArtifact(combined_tests);
-    run_combined_tests.setCwd(b.path("."));
-    const test_int_step = b.step("test-int", "Run combined integration tests in tests/all.zig only (supports -Dtest-filter)");
-    test_int_step.dependOn(&run_combined_tests.step);
+    const run_combined_step: *std.Build.Step = if (!is_filtered and test_jobs != 1)
+        addParallelTestRun(b, automation_exe, "tests.all", combined_tests, test_jobs)
+    else blk: {
+        const run_combined = b.addRunArtifact(combined_tests);
+        run_combined.setCwd(b.path("."));
+        break :blk &run_combined.step;
+    };
+    const test_int_step = b.step("test-int", "Run combined integration tests in tests/all.zig only (parallel when unfiltered; supports -Dtest-filter)");
+    test_int_step.dependOn(run_combined_step);
     const test_fast_step = b.step("test-fast", "Run src/ unit tests and tests/all.zig without property tests or whole-daemon simulation");
-    test_fast_step.dependOn(&run_mod_tests.step);
-    test_fast_step.dependOn(&run_combined_tests.step);
-    test_step.dependOn(&run_combined_tests.step);
+    test_fast_step.dependOn(run_mod_step);
+    test_fast_step.dependOn(run_combined_step);
+    test_step.dependOn(run_combined_step);
+
+    // Zero-recompile runtime-filtered test steps (`zig build test-rt -- <substr>...`).
+    // Reuse the unfiltered `mod_tests` and `combined_tests` binaries when
+    // `-Dtest-filter` is not set so changing runtime filters adds 0 MB to `.zig-cache`.
+    const rt_mod_tests = if (!is_filtered) mod_tests else b.addTest(.{ .root_module = varuna_mod });
+    const rt_combined_tests = if (!is_filtered) combined_tests else blk: {
+        const t = b.addTest(.{
+            .name = "integration-tests",
+            .root_module = combined_tests.root_module,
+        });
+        break :blk t;
+    };
+    b.step("test-unit-rt", "Run src/ unit tests with zero-recompile runtime filters (`-- <substr>...`)")
+        .dependOn(addRuntimeFilterTestRun(b, automation_exe, &.{.{ .label = "src.root", .artifact = rt_mod_tests }}, test_jobs));
+    b.step("test-int-rt", "Run tests/all.zig with zero-recompile runtime filters (`-- <substr>...`)")
+        .dependOn(addRuntimeFilterTestRun(b, automation_exe, &.{.{ .label = "tests.all", .artifact = rt_combined_tests }}, test_jobs));
+    b.step("test-rt", "Run src/ + tests/all.zig with zero-recompile runtime filters (`-- <substr>...`)")
+        .dependOn(addRuntimeFilterTestRun(b, automation_exe, &.{
+        .{ .label = "src.root", .artifact = rt_mod_tests },
+        .{ .label = "tests.all", .artifact = rt_combined_tests },
+    }, test_jobs));
 
     // Phase 2 importer tests use synthetic files and SQLite only. Keeping a
     // focused target lets safety-sensitive importer changes run without
@@ -469,6 +503,8 @@ pub fn build(b: *std.Build) void {
         .varuna_import = &varuna_import,
         .test_filters = test_filters,
         .test_step = if (is_filtered or skip_properties) null else test_step,
+        .automation_exe = automation_exe,
+        .test_jobs = test_jobs,
     });
 
     // The SHA-1 assembly and its CPU detection depend on the optimize mode, on
@@ -2118,6 +2154,49 @@ const DnsBackend = enum {
     /// systemd-resolved over Varlink and c-ares on the same IO backend.
     linux,
 };
+
+const LabeledTestBin = struct {
+    label: []const u8,
+    artifact: *std.Build.Step.Compile,
+};
+
+fn addParallelTestRun(
+    b: *std.Build,
+    automation_exe: *std.Build.Step.Compile,
+    label: []const u8,
+    test_artifact: *std.Build.Step.Compile,
+    test_jobs: usize,
+) *std.Build.Step {
+    const run = b.addRunArtifact(automation_exe);
+    run.addArg("run-tests");
+    if (test_jobs > 0) run.addArgs(&.{ "--jobs", b.fmt("{d}", .{test_jobs}) });
+    run.addArgs(&.{ "--label", label, "--bin" });
+    run.addArtifactArg2(test_artifact, .{ .make_absolute = true });
+    run.setCwd(b.path("."));
+    run.stdio = .inherit;
+    return &run.step;
+}
+
+fn addRuntimeFilterTestRun(
+    b: *std.Build,
+    automation_exe: *std.Build.Step.Compile,
+    bins: []const LabeledTestBin,
+    test_jobs: usize,
+) *std.Build.Step {
+    const run = b.addRunArtifact(automation_exe);
+    run.addArg("run-tests");
+    if (test_jobs > 0) run.addArgs(&.{ "--jobs", b.fmt("{d}", .{test_jobs}) });
+    for (bins) |entry| {
+        run.addArgs(&.{ "--label", entry.label, "--bin" });
+        run.addArtifactArg2(entry.artifact, .{ .make_absolute = true });
+    }
+    run.addArg("--");
+    run.addPassthruArgs();
+    run.setCwd(b.path("."));
+    run.stdio = .inherit;
+    run.has_side_effects = true;
+    return &run.step;
+}
 
 const CaresMode = enum { system, bundled };
 const LlhttpMode = enum { system, bundled };

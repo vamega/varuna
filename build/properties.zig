@@ -12,6 +12,10 @@ pub const Options = struct {
     test_filters: []const []const u8,
     /// When non-null, wires property tests into the parent `test` step.
     test_step: ?*std.Build.Step,
+    /// Automation runner for parallel `--listen=-` execution when unfiltered.
+    automation_exe: *std.Build.Step.Compile,
+    /// Worker count (`0` = auto, `1` = direct Zig test runner).
+    test_jobs: usize,
 };
 
 pub fn add(b: *std.Build, options: Options) void {
@@ -46,11 +50,25 @@ pub fn add(b: *std.Build, options: Options) void {
     settings.addOption(u64, "cases", cases);
     settings.addOption(bool, "cases_given", cases != 100);
     tests.root_module.addOptions("property_options", settings);
-    const run = b.addRunArtifact(tests);
-    // New inputs in each run, not the result of the last one.
-    run.has_side_effects = true;
-    step.dependOn(&run.step);
-    if (options.test_step) |ts| ts.dependOn(&run.step);
+    const run_step: *std.Build.Step = if (options.test_filters.len == 0 and options.test_jobs != 1) blk: {
+        const run = b.addRunArtifact(options.automation_exe);
+        run.addArg("run-tests");
+        if (options.test_jobs > 0) run.addArgs(&.{ "--jobs", b.fmt("{d}", .{options.test_jobs}) });
+        run.addArgs(&.{ "--label", "property-tests", "--bin" });
+        run.addArtifactArg2(tests, .{ .make_absolute = true });
+        run.setCwd(b.path("."));
+        run.stdio = .inherit;
+        // New inputs in each run, not the result of the last one.
+        run.has_side_effects = true;
+        break :blk &run.step;
+    } else blk: {
+        const run = b.addRunArtifact(tests);
+        // New inputs in each run, not the result of the last one.
+        run.has_side_effects = true;
+        break :blk &run.step;
+    };
+    step.dependOn(run_step);
+    if (options.test_step) |ts| ts.dependOn(run_step);
 }
 
 fn skip(b: *std.Build, options: Options, step: *std.Build.Step, reason: []const u8) void {

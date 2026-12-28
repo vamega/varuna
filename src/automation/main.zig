@@ -46,6 +46,7 @@ const api_compat = @import("api_compat.zig");
 const formal = @import("formal.zig");
 const mutants = @import("mutants.zig");
 const restart = @import("restart.zig");
+const run_tests = @import("run_tests.zig");
 
 const fs = @import("fs_compat");
 const thread = @import("thread_compat");
@@ -325,6 +326,8 @@ pub fn main(init: std.process.Init) !void {
         try runMagnets(&shell);
     } else if (std.mem.eql(u8, args[1], "mutants")) {
         try mutants.run(&shell, args[2..]);
+    } else if (std.mem.eql(u8, args[1], "run-tests")) {
+        try run_tests.run(&shell, args[2..]);
     } else if (std.mem.eql(u8, args[1], "verify-tla")) {
         try formal.runTla(&shell, args[2..]);
     } else if (std.mem.eql(u8, args[1], "verify-z3")) {
@@ -380,6 +383,7 @@ fn printUsage() void {
         \\  api-compat     compare the WebAPI with qBittorrent's
         \\  magnets        download from a magnet link, also from and to qBittorrent
         \\  mutants        seed known bugs and report the ones the tests miss
+        \\  run-tests      run compiled Zig test binaries in parallel with optional runtime filters
         \\  verify-tla     model-check TLA+ lifetime specs under formal/tla/ with TLC
         \\  verify-z3      run Z3 SMT allocator and protocol proofs under formal/z3/
         \\  verify-lean    verify Lean 4 inductive lifetime and protocol proofs under formal/lean/
@@ -2424,6 +2428,7 @@ test {
     _ = api_compat;
     _ = formal;
     _ = mutants;
+    _ = run_tests;
     _ = @import("test_binary.zig");
 }
 

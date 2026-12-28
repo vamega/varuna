@@ -30,6 +30,56 @@ pub const Run = struct {
     ms: u64,
 };
 
+pub const StepOutcome = union(enum) {
+    pass,
+    skip,
+    failed: struct {
+        leak_count: u31,
+        log_err_count: u30,
+    },
+    crashed,
+    hung,
+};
+
+/// A persistent child process speaking Zig's `--listen=-` test protocol,
+/// allowing callers to run arbitrary test indices dynamically and restart only
+/// on crash or timeout.
+pub const Session = struct {
+    process: Process,
+
+    pub fn start(binary: TestBinary, io: std.Io) !Session {
+        return .{ .process = try Process.start(binary, io) };
+    }
+
+    pub fn deinit(self: *Session) void {
+        self.process.stop();
+    }
+
+    pub fn runOne(self: *Session, index: u32, limit_ms: u64) !StepOutcome {
+        self.process.send(.run_test, index) catch return .crashed;
+        const deadline = now(self.process.io) + @as(i64, @intCast(limit_ms));
+        var buffer: [4096]u8 = undefined;
+        while (true) {
+            var fixed = std.heap.FixedBufferAllocator.init(&buffer);
+            const message = self.process.receive(fixed.allocator(), deadline) catch |err| switch (err) {
+                error.EndOfStream => return .crashed,
+                error.Timeout => return .hung,
+                else => return err,
+            };
+            if (message.tag != .test_results) continue;
+            var reader: std.Io.Reader = .fixed(message.body);
+            const flags = (try reader.takeStruct(Server.TestResults, .little)).flags;
+            if (flags.status == .fail or flags.leak_count > 0 or flags.log_err_count > 0) {
+                return .{ .failed = .{
+                    .leak_count = flags.leak_count,
+                    .log_err_count = flags.log_err_count,
+                } };
+            }
+            return if (flags.status == .skip) .skip else .pass;
+        }
+    }
+};
+
 /// The names of all tests, in the order of their indices.
 pub fn names(self: TestBinary, arena: std.mem.Allocator, io: std.Io) ![]const []const u8 {
     var process = try Process.start(self, io);
