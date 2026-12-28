@@ -210,6 +210,15 @@ fn checksFor(shell: *Shell, zig_exe: []const u8, mode: Mode) ![]const checks.Che
     try list.step("test-selective-download");
     try list.step("test-syscalls");
     list.last().programs = &.{"strace"};
+    try list.step("verify-tla");
+    list.last().programs = &.{"tlc"};
+    list.last().shell_hint = "formal";
+    try list.step("verify-z3");
+    list.last().programs = &.{"z3"};
+    list.last().shell_hint = "formal";
+    try list.step("test-valgrind");
+    list.last().programs = &.{"valgrind"};
+    list.last().shell_hint = "formal";
     try list.items.appendSlice(shell.arena.allocator(), try swarm_scenarios.checkList(shell));
     if (mode == .quick) return list.items.items;
 

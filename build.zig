@@ -1747,6 +1747,25 @@ pub fn build(b: *std.Build) void {
     mutants_cmd.addPassthruArgs();
     mutants_step.dependOn(&mutants_cmd.step);
 
+    // Formal verification and C FFI Valgrind checks. Run in `nix develop .#formal`.
+    const verify_tla_step = b.step("verify-tla", "Model-check TLA+ lifetime specifications under formal/tla/ with TLC");
+    const verify_tla_cmd = b.addRunArtifact(automation_exe);
+    verify_tla_cmd.addArg("verify-tla");
+    verify_tla_cmd.addPassthruArgs();
+    verify_tla_step.dependOn(&verify_tla_cmd.step);
+
+    const verify_z3_step = b.step("verify-z3", "Run Z3 SMT proofs for custom allocators and bounds under formal/z3/");
+    const verify_z3_cmd = b.addRunArtifact(automation_exe);
+    verify_z3_cmd.addArg("verify-z3");
+    verify_z3_cmd.addPassthruArgs();
+    verify_z3_step.dependOn(&verify_z3_cmd.step);
+
+    const valgrind_step = b.step("test-valgrind", "Run Valgrind memcheck over C FFI unit and SQLite integration tests");
+    const valgrind_cmd = b.addRunArtifact(automation_exe);
+    valgrind_cmd.addArgs(&.{ "test-valgrind", "--zig-exe", b.graph.zig_exe });
+    valgrind_cmd.addPassthruArgs();
+    valgrind_step.dependOn(&valgrind_cmd.step);
+
     // ── Benchmarks ────────────────────────────────────────
     const bench_exe = b.addExecutable(.{
         .name = "varuna-bench",

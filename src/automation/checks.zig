@@ -16,6 +16,8 @@ pub const Check = struct {
     alone: bool = false,
     /// Programs that must be on PATH. Without them the check is not run.
     programs: []const []const u8 = &.{},
+    /// Nix devShell name suggested when a required program is absent.
+    shell_hint: []const u8 = "performance-tools",
 };
 
 /// A check that cannot do its work prints this at the start of a line.
@@ -116,7 +118,7 @@ pub fn run(shell: *Shell, title: []const u8, checks: []const Check, options: Opt
         if (nestedKnownBugs(shell, log)) |counts| {
             printReport("            {s}\n", .{counts});
         } else printReasons(log, outcome.status);
-        if (outcome.missing) |program| printReport("            needs {s}, which is not on PATH; use `nix develop .#performance-tools`\n", .{program});
+        if (outcome.missing) |program| printReport("            needs {s}, which is not on PATH; use `nix develop .#{s}`\n", .{ program, check.shell_hint });
     }
     printReport("{s}: {d} passed, {d} failed, {d} with a known bug, {d} not run, in {d:.0} s\n", .{
         if (failed == 0) "OK" else "FAILED", checks.len - failed - known - skipped, failed, known, skipped, Shell.nowSeconds() - begin,

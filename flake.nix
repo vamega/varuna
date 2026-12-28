@@ -115,6 +115,25 @@
               echo "varuna performance devshell — zig $(zig version)"
             '';
           };
+
+          # For formal verification (TLA+/TLC, Z3) and C FFI Valgrind memcheck.
+          formal = pkgs.mkShell {
+            packages = [
+              # First, to take the place of the plain Python below.
+              (pkgs.python3.withPackages (python: [
+                python.z3-solver
+              ]))
+            ] ++ defaultPackages ++ [
+              pkgs.z3
+              pkgs.tlaplus
+              pkgs.valgrind
+            ];
+            env = defaultEnv;
+
+            shellHook = sharedZigCache + ''
+              echo "varuna formal devshell — zig $(zig version), z3 $(z3 --version | awk '{print $3}'), $(valgrind --version)"
+            '';
+          };
         });
     };
 }

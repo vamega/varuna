@@ -42,6 +42,7 @@ const wallTimestamp = harness.wallTimestamp;
 const writeDaemonConfig = harness.writeDaemonConfig;
 const writeTrackerConfig = harness.writeTrackerConfig;
 const api_compat = @import("api_compat.zig");
+const formal = @import("formal.zig");
 const mutants = @import("mutants.zig");
 const restart = @import("restart.zig");
 
@@ -323,6 +324,12 @@ pub fn main(init: std.process.Init) !void {
         try runMagnets(&shell);
     } else if (std.mem.eql(u8, args[1], "mutants")) {
         try mutants.run(&shell, args[2..]);
+    } else if (std.mem.eql(u8, args[1], "verify-tla")) {
+        try formal.runTla(&shell, args[2..]);
+    } else if (std.mem.eql(u8, args[1], "verify-z3")) {
+        try formal.runZ3(&shell, args[2..]);
+    } else if (std.mem.eql(u8, args[1], "test-valgrind")) {
+        try formal.runValgrind(&shell, args[2..]);
     } else {
         printReport("unknown automation command: {s}\n", .{args[1]});
         printUsage();
@@ -370,6 +377,9 @@ fn printUsage() void {
         \\  api-compat     compare the WebAPI with qBittorrent's
         \\  magnets        download from a magnet link, also from and to qBittorrent
         \\  mutants        seed known bugs and report the ones the tests miss
+        \\  verify-tla     model-check TLA+ lifetime specs under formal/tla/ with TLC
+        \\  verify-z3      run Z3 SMT allocator and protocol proofs under formal/z3/
+        \\  test-valgrind  run Valgrind memcheck over C FFI unit and SQLite integration tests
         \\
         \\real-torrents useful options:
         \\  --duration <seconds>      default 600
