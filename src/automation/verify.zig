@@ -144,7 +144,7 @@ pub fn run(shell: *Shell, args: []const []const u8) !void {
     };
     try checks.run(shell, title, try checksFor(shell, zig_exe, mode), .{
         .log_dir = try checks.newLogDir(shell, "verify"),
-        .jobs = try shell.envInt(usize, "JOBS", if (mode == .small) 1 else @min(3, @max(1, cores / 2))),
+        .jobs = try shell.envInt(usize, "JOBS", if (mode == .small) 1 else @min(4, @max(1, cores / 2))),
         .timeout_seconds = if (mode == .small) 3600 else 900,
     });
 }
@@ -190,8 +190,9 @@ fn checksFor(shell: *Shell, zig_exe: []const u8, mode: Mode) ![]const checks.Che
     try list.command("format", &.{ zig_exe, "fmt", "--check", "build.zig", "build", "src", "tests" });
     try list.command("steps", &.{ try checks.selfPath(shell), "verify", "--zig-exe", zig_exe, "--check-steps" });
 
-    try list.step("test");
-    // `test` runs them too, with fewer inputs.
+    // `test-properties` runs right below with many more cases, so skip the
+    // smaller duplicate property run inside `test`.
+    try list.zigBuild("test", &.{ "test", "-Dskip-properties=true" });
     try list.zigBuild("test-properties", &.{ "test-properties", if (mode == .full) "-Dproperty-cases=5000" else "-Dproperty-cases=2000" });
     try list.step("test-tui");
     try list.step("test-ctl-e2e");

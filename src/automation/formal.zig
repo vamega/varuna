@@ -9,6 +9,7 @@
 const std = @import("std");
 const printReport = @import("logging").report;
 const fs = @import("fs_compat");
+const sync = @import("sync_compat");
 const Shell = @import("shell.zig");
 const harness = @import("harness.zig");
 
@@ -84,51 +85,108 @@ pub fn runTla(shell: *Shell, args: []const []const u8) !void {
     };
 
     const tmp_root = try shell.createTempDir("tla");
-    var passed: usize = 0;
-    for (tla_cases, 0..) |case, idx| {
-        const metadir = try shell.path(&.{ tmp_root, try shell.fmt("case-{d}", .{idx}) });
-        const argv = [_][]const u8{
-            tlc,
-            "-workers",
-            "auto",
-            "-cleanup",
-            "-metadir",
-            metadir,
-            "-config",
-            case.cfg,
-            case.spec,
-        };
-        const result = try std.process.run(shell.allocator, shell.io, .{
-            .argv = &argv,
-            .environ_map = &shell.env,
-            .stdout_limit = .limited(8 * 1024 * 1024),
-            .stderr_limit = .limited(8 * 1024 * 1024),
-        });
-        defer {
-            shell.allocator.free(result.stdout);
-            shell.allocator.free(result.stderr);
+    const cores = std.Thread.getCpuCount() catch 1;
+    const parallel = @min(tla_cases.len, @max(1, @min(4, cores / 2)));
+    const workers_per_tlc = @max(1, cores / parallel);
+    var workers_buf: [16]u8 = undefined;
+    const tlc_workers = try std.fmt.bufPrint(&workers_buf, "{d}", .{workers_per_tlc});
+
+    const State = struct {
+        shell: *Shell,
+        tlc: []const u8,
+        tmp_root: []const u8,
+        tlc_workers: []const u8,
+        next: std.atomic.Value(usize) = .init(0),
+        passed: std.atomic.Value(usize) = .init(0),
+        mutex: sync.Mutex = .{},
+        first_err: ?anyerror = null,
+
+        fn work(self: *@This()) void {
+            var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+            defer arena_state.deinit();
+            const alloc = arena_state.allocator();
+            while (true) {
+                const idx = self.next.fetchAdd(1, .monotonic);
+                if (idx >= tla_cases.len) return;
+                const case = tla_cases[idx];
+                const metadir = std.fmt.allocPrint(alloc, "{s}/case-{d}", .{ self.tmp_root, idx }) catch |err| {
+                    self.recordErr(err);
+                    return;
+                };
+                const argv = [_][]const u8{
+                    self.tlc,
+                    "-workers",
+                    self.tlc_workers,
+                    "-cleanup",
+                    "-metadir",
+                    metadir,
+                    "-config",
+                    case.cfg,
+                    case.spec,
+                };
+                const result = std.process.run(alloc, self.shell.io, .{
+                    .argv = &argv,
+                    .environ_map = &self.shell.env,
+                    .stdout_limit = .limited(8 * 1024 * 1024),
+                    .stderr_limit = .limited(8 * 1024 * 1024),
+                }) catch |err| {
+                    self.recordErr(err);
+                    return;
+                };
+                const exit_code: ?u8 = switch (result.term) {
+                    .exited => |code| code,
+                    else => null,
+                };
+                const verdict = checkTlaResult(case.expect, exit_code, result.stdout);
+                if (!verdict.ok) {
+                    self.mutex.lock();
+                    printReport("FAIL [TLA+ {s}]: {s} ({s}) — {s}\n{s}\n{s}\n", .{
+                        if (case.expect == .pass) "proof" else "bug check",
+                        case.spec,
+                        case.cfg,
+                        verdict.reason,
+                        result.stdout,
+                        result.stderr,
+                    });
+                    if (self.first_err == null) {
+                        self.first_err = if (case.expect == .pass) error.TlaProofFailed else error.TlaCounterexampleMismatch;
+                    }
+                    self.mutex.unlock();
+                    return;
+                }
+                self.mutex.lock();
+                printReport("  pass  {s} ({s})\n", .{ case.cfg, verdict.reason });
+                self.mutex.unlock();
+                _ = self.passed.fetchAdd(1, .monotonic);
+            }
         }
 
-        const exit_code: ?u8 = switch (result.term) {
-            .exited => |code| code,
-            else => null,
-        };
-        const verdict = checkTlaResult(case.expect, exit_code, result.stdout);
-        if (!verdict.ok) {
-            printReport("FAIL [TLA+ {s}]: {s} ({s}) — {s}\n{s}\n{s}\n", .{
-                if (case.expect == .pass) "proof" else "bug check",
-                case.spec,
-                case.cfg,
-                verdict.reason,
-                result.stdout,
-                result.stderr,
-            });
-            return if (case.expect == .pass) error.TlaProofFailed else error.TlaCounterexampleMismatch;
+        fn recordErr(self: *@This(), err: anyerror) void {
+            self.mutex.lock();
+            if (self.first_err == null) self.first_err = err;
+            self.mutex.unlock();
         }
-        printReport("  pass  {s} ({s})\n", .{ case.cfg, verdict.reason });
-        passed += 1;
+    };
+
+    var state: State = .{
+        .shell = shell,
+        .tlc = tlc,
+        .tmp_root = tmp_root,
+        .tlc_workers = tlc_workers,
+    };
+    if (parallel == 1) {
+        state.work();
+    } else {
+        var threads: [tla_cases.len]std.Thread = undefined;
+        for (threads[0..parallel]) |*slot| {
+            slot.* = try std.Thread.spawn(.{}, State.work, .{&state});
+        }
+        for (threads[0..parallel]) |slot| slot.join();
     }
-    printReport("TLA+ verification passed: {d}/{d} cases\n", .{ passed, tla_cases.len });
+    if (state.first_err) |err| return err;
+    printReport("TLA+ verification passed: {d}/{d} cases ({d} concurrent TLC workers)\n", .{
+        state.passed.load(.monotonic), tla_cases.len, parallel,
+    });
 }
 
 const TlaVerdict = struct {
@@ -181,12 +239,73 @@ pub fn runZ3(shell: *Shell, args: []const []const u8) !void {
         return error.MissingTool;
     };
 
-    for (z3_scripts) |script| {
-        const res = try shell.execCapture(&.{ python, script }, .{});
-        defer res.deinit(shell.allocator);
-        printReport("  pass  {s}\n", .{script});
+    const cores = std.Thread.getCpuCount() catch 1;
+    const parallel = @min(z3_scripts.len, @max(1, cores));
+
+    const State = struct {
+        shell: *Shell,
+        python: []const u8,
+        next: std.atomic.Value(usize) = .init(0),
+        passed: std.atomic.Value(usize) = .init(0),
+        mutex: sync.Mutex = .{},
+        first_err: ?anyerror = null,
+
+        fn work(self: *@This()) void {
+            var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+            defer arena_state.deinit();
+            const alloc = arena_state.allocator();
+            while (true) {
+                const idx = self.next.fetchAdd(1, .monotonic);
+                if (idx >= z3_scripts.len) return;
+                const script = z3_scripts[idx];
+                const result = std.process.run(alloc, self.shell.io, .{
+                    .argv = &.{ self.python, script },
+                    .environ_map = &self.shell.env,
+                    .stdout_limit = .limited(8 * 1024 * 1024),
+                    .stderr_limit = .limited(8 * 1024 * 1024),
+                }) catch |err| {
+                    self.recordErr(err);
+                    return;
+                };
+                const ok = switch (result.term) {
+                    .exited => |code| code == 0,
+                    else => false,
+                };
+                if (!ok) {
+                    self.mutex.lock();
+                    printReport("FAIL [Z3]: {s}\n{s}\n{s}\n", .{ script, result.stdout, result.stderr });
+                    if (self.first_err == null) self.first_err = error.CommandFailed;
+                    self.mutex.unlock();
+                    return;
+                }
+                self.mutex.lock();
+                printReport("  pass  {s}\n", .{script});
+                self.mutex.unlock();
+                _ = self.passed.fetchAdd(1, .monotonic);
+            }
+        }
+
+        fn recordErr(self: *@This(), err: anyerror) void {
+            self.mutex.lock();
+            if (self.first_err == null) self.first_err = err;
+            self.mutex.unlock();
+        }
+    };
+
+    var state: State = .{ .shell = shell, .python = python };
+    if (parallel == 1) {
+        state.work();
+    } else {
+        var threads: [z3_scripts.len]std.Thread = undefined;
+        for (threads[0..parallel]) |*slot| {
+            slot.* = try std.Thread.spawn(.{}, State.work, .{&state});
+        }
+        for (threads[0..parallel]) |slot| slot.join();
     }
-    printReport("Z3 verification passed: {d}/{d} scripts\n", .{ z3_scripts.len, z3_scripts.len });
+    if (state.first_err) |err| return err;
+    printReport("Z3 verification passed: {d}/{d} scripts ({d} parallel)\n", .{
+        state.passed.load(.monotonic), z3_scripts.len, parallel,
+    });
 }
 
 pub fn runLean(shell: *Shell, args: []const []const u8) !void {
