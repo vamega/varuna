@@ -956,10 +956,13 @@ test "a peer that gave the metadata over uTP is dialed over uTP first for the do
     const tcp_only = try net.Address.parseIp4("127.0.0.1", w.ports[0]);
     w.peers[0].stops_at = .handshake;
     _ = try w.manager.addManualPeers(&w.hash, &.{ address, tcp_only });
-    for (0..patience) |_| {
+    // The secondary loop uses the harness's 5 ms interval, so give it more
+    // iterations to keep the same elapsed-time budget.
+    const utp_patience = patience * 10;
+    for (0..utp_patience) |_| {
         if (w.session().torrent_id_in_shared != null) break;
         try w.tick();
-        try seed.submitTimeout(100 * std.time.ns_per_ms);
+        try seed.submitTimeout(5 * std.time.ns_per_ms);
         try seed.tick();
     } else return error.TestTimedOut;
 
@@ -973,10 +976,10 @@ test "a peer that gave the metadata over uTP is dialed over uTP first for the do
             if (peer.state != .free and peer.address.eql(entry.address)) try testing.expectEqual(over, peer.transport);
         }
     }
-    for (0..patience) |_| {
+    for (0..utp_patience) |_| {
         if ((try w.stats()).peers_connected > 0) break;
         try w.tick();
-        try seed.submitTimeout(100 * std.time.ns_per_ms);
+        try seed.submitTimeout(5 * std.time.ns_per_ms);
         try seed.tick();
     } else return error.TestTimedOut;
 }
