@@ -18,9 +18,18 @@ The version should be `0.17.1`. Initialize the pinned C dependency submodules be
 git submodule update --init vendor/boringssl vendor/c-ares
 ~~~
 
-For a fresh worktree, start from the primary checkout and let the repository setup step initialize the build dependencies and link its shared Zig cache:
+For a fresh worktree, run these commands from an initialized primary checkout. Create the target first with `git worktree add` and choose an unused branch name:
 
 ~~~sh
+git worktree add -b macos-native-dev /tmp/varuna-work HEAD
+
+(
+  cd /tmp/varuna-work
+  /opt/homebrew/bin/mise trust
+  /opt/homebrew/bin/mise install
+)
+
+# Still in the primary checkout, initialize the new worktree:
 /opt/homebrew/bin/mise exec -- zig build setup-worktree -- /tmp/varuna-work
 ~~~
 
