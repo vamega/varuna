@@ -22,7 +22,7 @@ The list is in `src/automation/api_compat.zig`. Any other difference fails the c
 
 - Preferences for features that varuna lacks are missing. Some defaults differ.
 - Alternative speed limits give 501.
-- `connection_status` is `connected` whenever the event loop runs. varuna does not test whether peers can reach it.
+- `connection_status` is passive: `disconnected` with no peers or DHT nodes, `firewalled` with peers or DHT nodes, and `connected` after a non-local inbound BitTorrent handshake. qBittorrent reports `firewalled` once its listener is up even with no peers or DHT nodes.
 - `priority` is 0 while queueing is off, and seeds have a place in the queue.
 - The elapsed-time fields (`added_on`, `completion_on`, `last_activity`,
   `seeding_time`, `time_active`, `time_elapsed`) and the average speeds derived
@@ -38,7 +38,7 @@ The list is in `src/automation/api_compat.zig`. Any other difference fails the c
 
 - One `torrents/add` request adds its torrents a few at a time. It adds all of them, also when the client leaves early.
 - After a start, a `POST` that changes a torrent of the last run waits until that torrent is restored, and one for `all` until all are.
-- `contentLayout`, `autoTMM`, `forced`, `stopCondition` and `cookie` of `torrents/add` are ignored. Use `setForceStart` after adding a torrent to force it.
+- `contentLayout` and `autoTMM` of `torrents/add` are ignored. `forced` sets `force_start` and bypasses queue limits when the torrent is not added stopped (`stopped=true` ignores it). `cookie` is sent only when fetching a remote HTTP(S) `.torrent` URL, validated against header injection and the 512-byte request limit, and dropped on cross-server redirects. `stopCondition` accepts `None`, `MetadataReceived`, and `FilesChecked` case-sensitively; unknown values mean `None`, `MetadataReceived` stops a magnet right after metadata is saved (or a `.torrent` immediately), and `FilesChecked` stops after the first startup check. `stopped=true` still stops immediately. The one-shot condition is not persisted across a daemon restart.
 - `torrents/add` supports `downloadPath` and `useDownloadPath`. An explicit false disables staging. Existing data at the destination takes precedence. With [incomplete storage](../progress-reports/2026-12-25-incomplete-downloads.md), `save_path` is the final directory, while `content_path` and `root_path` reflect where the files are now. After the selected pieces complete, the ordinary move checks apply.
 - With a persistent resume database, [saved preferences](../progress-reports/2026-12-25-saved-preferences.md) override TOML one field at a time. These include global rate limits, queue settings, ratio and seeding limits, DHT, PEX, transport settings, `web_seed_max_request_bytes`, the ban list and the fields below. DHT needs an engine at startup. A 503 during persistence can follow a successful live change. Read back the value before retrying. Unsupported fields such as `upnp` can still receive 200.
 - `save_path` and `temp_path` are absolute directories for new torrents. Set both `temp_path` and `temp_path_enabled=true` to enable staging. `max_connec` limits new peer admissions (-1 removes the global cap). `encryption` controls peer handshakes (0 preferred, 1 required, 2 disabled). See [effective settings](../progress-reports/2026-12-25-effective-webapi-preferences.md).
@@ -102,7 +102,7 @@ See [implementation and test notes](../progress-reports/2026-12-25-webapi-status
 ### Transfer
 | Endpoint | Status |
 |---|---|
-| `GET /api/v2/transfer/info` | Full (real DHT node count, speeds, limits) |
+| `GET /api/v2/transfer/info` | Full (real DHT node count, speeds, limits, passive connection status) |
 | `GET /api/v2/transfer/speedLimitsMode` | Full |
 | `POST /api/v2/transfer/toggleSpeedLimitsMode` | 501 — intentionally unsupported. Varuna supports direct global limits through `setDownloadLimit`/`setUploadLimit` but not qBittorrent's alternate speed-limit mode. |
 | `GET /api/v2/transfer/downloadLimit` | Full |
@@ -118,7 +118,7 @@ See [implementation and test notes](../progress-reports/2026-12-25-webapi-status
 | Endpoint | Status |
 |---|---|
 | `GET /api/v2/torrents/info` | Full (40+ fields, v2 info-hash, scrape data). Varuna extension: `error_msg` says why a torrent is in the `error` state (empty otherwise); also in `/sync/maindata` |
-| `POST /api/v2/torrents/add` | Partial. Accepts multipart, raw, magnet and HTTP(S) URLs. See [ignored options](#not-in-the-check). A magnet link can have a v1 hash (`btih`), a v2 hash (`btmh`), or both. For a hybrid torrent, `hash` is the v1 hash unless the link had only a v2 hash. qBittorrent uses the start of the v2 hash. |
+| `POST /api/v2/torrents/add` | Partial. Accepts multipart, raw, magnet and HTTP(S) URLs, `forced`, `cookie`, and `stopCondition`. See [ignored options](#not-in-the-check). A magnet link can have a v1 hash (`btih`), a v2 hash (`btmh`), or both. For a hybrid torrent, `hash` is the v1 hash unless the link had only a v2 hash. qBittorrent uses the start of the v2 hash. |
 | `POST /api/v2/torrents/delete` | With `deleteFiles=false` all files stay. With `true` shared entries stay while another torrent owns them. |
 | `POST /api/v2/torrents/stop`, `pause` | Full |
 | `POST /api/v2/torrents/start`, `resume` | Full; also retries a torrent in the `error` state |

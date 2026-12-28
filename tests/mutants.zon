@@ -5571,4 +5571,34 @@
         .old = "options.ca_file = value;",
         .new = "options.ca_file = null;",
     },
+    .{
+        .name = "connection-status-counts-local-peer",
+        .file = "src/io/event_loop.zig",
+        .old = "if (self.source.trouble == null and !addr_mod.isLocal(address)) {",
+        .new = "if (self.source.trouble == null) {\n                _ = address;",
+    },
+    .{
+        .name = "connection-status-ignores-binding-trouble",
+        .file = "src/io/event_loop.zig",
+        .old = "            if (self.source.trouble != null) {\n                self.has_external_inbound_peer = false;\n                return .disconnected;\n            }",
+        .new = "            if (false) {\n                self.has_external_inbound_peer = false;\n                return .disconnected;\n            }",
+    },
+    .{
+        .name = "add-url-forgets-cookie",
+        .file = "src/daemon/session_manager.zig",
+        .old = "if (ctx.options.cookie.len > 0) try job.setCookie(ctx.options.cookie);",
+        .new = "if (ctx.options.cookie.len > 0) {}",
+    },
+    .{
+        .name = "add-ignores-forced",
+        .file = "src/daemon/session_manager.zig",
+        .old = "if (!options.stopped and !stop_immediately) self.startSessionLocked(session, options.forced);",
+        .new = "if (!options.stopped and !stop_immediately) self.startSessionLocked(session, false);",
+    },
+    .{
+        .name = "add-ignores-stop-condition",
+        .file = "src/daemon/session_manager.zig",
+        .old = "session.stop_condition = if (options.stopped) .none else options.stop_condition;",
+        .new = "session.stop_condition = .none;",
+    },
 }

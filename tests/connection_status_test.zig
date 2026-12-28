@@ -110,9 +110,9 @@ test "listener changes and binding trouble forget inbound reachability" {
 
     el.noteInboundHandshake(&public);
     try testing.expectEqual(ConnectionStatus.connected, el.connectionStatus());
-    try el.rebindPeerNetwork(6882, null, null, null);
+    _ = try el.rebindPeerNetwork(6882, null, null, null);
     try testing.expect(!el.has_external_inbound_peer);
     try testing.expectEqual(ConnectionStatus.firewalled, el.connectionStatus());
-    try el.rebindPeerNetwork(6883, "lo", null, null);
+    _ = try el.rebindPeerNetwork(6883, "lo", null, null);
     try testing.expect(!el.has_external_inbound_peer);
 }

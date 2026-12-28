@@ -15,6 +15,23 @@ Use [STATUS.md](STATUS.md) for the running list of completed work, next work, an
 
 ## Decision Entries
 
+### 2026-12-28 Report passive connection status and keep add stop conditions in memory
+
+Keep `connection_status` passive and derived from observed facts:
+`disconnected` when there is no network source, binding trouble exists, or there
+are no peers or DHT nodes; `firewalled` when peers or DHT nodes exist without a
+remote inbound proof; and `connected` after a non-local inbound TCP or uTP
+BitTorrent handshake. Listener teardown/rebind and binding trouble forget the
+proof. The `*/connection_status` API-comparison
+accepted difference remains because qBittorrent reports `firewalled` as soon as
+its libtorrent listener is ready, even with no peers or DHT nodes. For
+`torrents/add`, validate `cookie` against header controls and the HTTP job's
+512-byte limit, send it only on remote `.torrent` fetches (redirects strip it
+across servers), ignore `forced` when `stopped=true`, and keep the one-shot
+`stopCondition` in memory rather than adding a schema column: a daemon restart
+before the trigger leaves the torrent running under its saved run state. See the
+[report](progress-reports/2026-12-28-connection-status-and-add-flags.md).
+
 ### 2026-12-28 Target qBittorrent 5.3.2 for WebAPI compatibility
 
 The compatibility baseline is **qBittorrent 5.3.2 / WebAPI 2.16.2**. The performance shell uses an exact 5.3.2 source override, while other shells keep their nixpkgs package. Varuna reports the matching version pair, follows the 5.3.2 response forms, serializes per-torrent share actions in torrent info/properties/sync, and retains client support for older `200` login/add responses. The compatibility check and TUI selector cover this contract. This supersedes the 5.1.4 comparison baseline and the earlier 5.3.2 upgrade target.

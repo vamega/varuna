@@ -309,6 +309,7 @@ See [docs/io_uring_static_violation_analysis.md](docs/io_uring_static_violation_
 - [docs/dht-bep52-plan.md](docs/dht-bep52-plan.md) - planning/follow-up context; check [STATUS.md](STATUS.md) before assuming items are still pending
 - [docs/api-compatibility.md](docs/api-compatibility.md) - endpoint coverage, placeholders, unsupported endpoints
 - [qBittorrent 5.3.2 WebAPI compatibility baseline](progress-reports/2026-12-28-qbittorrent-532-compatibility.md) - version pin, response changes, per-torrent action serialization, and comparison results
+- [Passive connection status and remaining `torrents/add` flags](progress-reports/2026-12-28-connection-status-and-add-flags.md) - passive inbound reachability (`disconnected`/`firewalled`/`connected`), `forced`, `cookie`, and `stopCondition` (`None`, `MetadataReceived`, `FilesChecked`)
 - [Client replacement review](progress-reports/2026-12-25-client-replacement-review.md) - qBittorrent and rTorrent trials, file safety, private trackers and migration gaps
 - [Private tracker isolation](progress-reports/2026-12-25-private-tracker-isolation.md) and [seeding time](progress-reports/2026-12-25-seeding-time.md) - failover and elapsed time across restarts
 - [Seedbox performance](progress-reports/2026-12-25-seedbox-performance.md) - descriptor limits, bulk queue changes, polling and memory

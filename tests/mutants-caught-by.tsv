@@ -2,7 +2,10 @@ active-time-includes-stops	src.root	daemon.torrent_session.test.active time coun
 active-time-not-saved	tests.all	restore_test.test.transferred totals, session bytes and active time survive pauses and restarts
 active-time-skips-checking	tests.all	restore_test.test.transferred totals, session bytes and active time survive pauses and restarts
 add-ignores-deletions-of-the-last-run	tests.all	restore_test.test.a torrent added right after a start waits for the deletions of the last run
+add-ignores-forced	tests.all	api_endpoints_test.test.torrents/add applies forced only when the torrent starts
+add-ignores-stop-condition	tests.all	api_endpoints_test.test.torrents/add parses stopCondition and drops it when added stopped
 add-trackers-splits-url-escape	tests.all	api_tracker_edits_test.test.tracker form separators preserve escapes inside URLs
+add-url-forgets-cookie	tests.all	add_flags_test.test.a remote torrent URL sends its cookie, and a wrong cookie gets no torrent
 add-uses-files-being-deleted	tests.all	restore_test.test.a torrent can be added again while its old files are being deleted
 add-waits-for-deletions-elsewhere	tests.all	restore_test.test.a torrent that waits for a deletion can be stopped, removed and added again
 all-busy-torrents-in-each-pass	src.root	daemon.session_manager.test.torrents that wait for a check get their steps a part in each pass
@@ -131,6 +134,8 @@ closed-peer-dialed-late	src.root	io.event_loop.test.a peer that closes the conne
 collect-files-double-frees-dir	src.root	torrent.create.test.the files of nested folders are freed once after any allocation failure
 completion-lost-behind-announce	tests.all	tracker_announce_test.test.the trackers hear of a completion that comes while another announce is in flight
 completion-pool-drops-last-slot	src.root	io.completion_pool.test.completion pool bounds idle storage and reuses it without allocating
+connection-status-counts-local-peer	tests.all	connection_status_test.test.local and loopback inbound handshakes do not prove remote reachability
+connection-status-ignores-binding-trouble	tests.all	api_endpoints_test.test.transfer/info and sync/maindata report passive connection status
 contradictory-torrent-blames-peers	src.root	io.peer_policy.test.a hybrid piece needs both hashes, and nobody is blamed if they contradict each other
 contradictory-torrent-passes-recheck	tests.all	recheck_test.test.a recheck of a hybrid torrent checks both hashes
 control-message-misses-reuse	src.root	io.buffer_pools.test.message buffers reuse within each class and allocate oversized messages exactly

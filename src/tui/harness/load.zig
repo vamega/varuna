@@ -214,7 +214,7 @@ const Manager = struct {
         ul_limit: u64 = 0,
         dht_nodes: usize = 0,
         total_peer_connections: u16 = 0,
-        connection_status: @import("../../io/event_loop.zig").ConnectionStatus = .disconnected,
+        connection_status: varuna.io.event_loop.ConnectionStatus = .disconnected,
 
         /// The load is about the lists, so the sums stay 0.
         pub fn addTorrent(_: *TransferInfo, _: Stats) void {}
