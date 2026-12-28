@@ -5,11 +5,17 @@ Update it whenever a milestone lands, the near-term backlog changes, or a new op
 
 ## Done
 
-- [Bound the DHT peer store](progress-reports/2026-12-27-dht-bounded-store.md). Announces from other nodes take a table of fixed size, one address cannot push out the peers of others, and damaged rows in the DHT database are skipped.
+- [Memory safety audit, formal verification, and hardening](progress-reports/2026-12-27-astra-review-fixes.md) across seven worktree batches (backed by TLA+/TLC model checking, Z3 SMT proofs, Valgrind C FFI memcheck, and 100+ new/updated mutation checks):
+  - [Event loop pools and refcounted seed cache](progress-reports/2026-12-27-event-loop-pools-lifetimes.md): refcounted `QueuedBlockResponse` (replacing `deferred_piece_buffers` and fixing the `removeTorrent` upload deadlock), deferred UDP listener startup, off-stack `SO_RCVBUF`, shutdown Phase 1 `fd == -1` peer teardown, `EventLoop` partial-init rollback, typed `MessageBufferPool` class handles, `u64` generational `UtpPacketHandle`, 512-block `IOV_MAX` send batching, and `HugePageCache` / `SmallSendPool` / `PendingSendPool` guards.
+  - [I/O backend and storage wait safety](progress-reports/2026-12-27-io-backend-safety.md): `RealIO.tick` `EINTR` retry + CQE-batch preservation + re-entrancy assert, refcounted abandoned `PieceStore` descriptor retirement, ticket-ordered mmap `msync`/`munmap` serialization, epoll failed-submit rollback, threadpool `DnsJob` refcount fix, and typed file owners.
+  - [Peer handshakes, direct HTTPS identity, and block bounds](progress-reports/2026-12-27-peer-handshake-tls-blocks.md): single-attach MSE torrent-ID verification, inbound MSE redial guard, direct HTTPS DNS/IP hostname verification (rejecting empty/NUL hostnames), strict whole-block `PIECE` validation + timeout accounting, and `ut_metadata` send-backlog cap.
+  - [Piece limits, OOM cleanup, and TUI safety](progress-reports/2026-12-27-torrent-net-tui-oom.md): `max_piece_length` (`65535 * 16384` v1 / `512 MiB` v2) and `max_piece_count` (`2 * 1024 * 1024`) caps, overflow-safe `Bitfield` and `blocks.blockCount`, `create.zig` double-free/double-join/OOM fixes, `BanList` OOM UAF/propagation fixes, PEX OOM/cap fixes, IPv6-budgeted DHT `get_peers` replies, and TUI Shift-Tab/NaN/`i64` fixes.
+
+- [Bound the DHT peer store](progress-reports/2026-12-27-dht-bounded-store.md). Announces from other nodes take a fixed 4,096-row `MultiArrayList` SoA table, one address cannot push out the peers of others, `DhtEngine.create` shares one initializer with `init`, and damaged rows in the DHT database are skipped.
+
+- [WebAPI slot lifetimes](progress-reports/2026-12-27-rpc-client-slab.md) keep a connection's memory until its last callback via a `.free`/`.open`/`.closing` slab, and fix a failed wait for `listen`, a reply without memory and the cap of the request arena.
 
 - [Distribution builds](docs/distribution.md) package the daemon, terminal client, control CLI, and torrent tools together. Linux uses static musl builds and macOS uses Apple's system library. See the [build notes](progress-reports/2026-12-26-distribution-bundles.md).
-
-- [WebAPI slot lifetimes](progress-reports/2026-12-27-rpc-client-slab.md) keep a connection's memory until its last callback, and fix a failed wait for `listen`, a reply without memory and the cap of the request arena.
 
 - [Async lifetime handoff completion](progress-reports/2026-12-26-async-lifetimes-completion.md) fixes peer teardown, cache release, failed waits, simulation coverage, persistence status and shutdown buffer ownership.
 

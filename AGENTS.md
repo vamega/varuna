@@ -218,8 +218,13 @@ When adding daemon I/O, use the ring or event loop and run `zig build test-sysca
 See [docs/io_uring_static_violation_analysis.md](docs/io_uring_static_violation_analysis.md) for the static analysis of current and historical violations.
 
 ## Key Docs
-- [Bounded DHT peer store](progress-reports/2026-12-27-dht-bounded-store.md) - fixed table, limits for each source, and damaged DHT rows
-- [WebAPI slot lifetimes](progress-reports/2026-12-27-rpc-client-slab.md)
+- [Adversarial review fixes and piece-count caps](progress-reports/2026-12-27-astra-review-fixes.md) - torrent creator double-free/double-join, `max_piece_count` cap, overflow-safe bitfields, refcounted abandoned storage waits, and IPv6 DHT reply budgeting
+- [Event loop pools and refcounted seed cache](progress-reports/2026-12-27-event-loop-pools-lifetimes.md) - TLC-verified refcounted queued seed responses, deferred UDP listener start, off-stack `SO_RCVBUF`, typed `MessageBufferPool` handles, and Z3-verified pool guards
+- [I/O backend and storage wait safety](progress-reports/2026-12-27-io-backend-safety.md) - `RealIO.tick` `EINTR`/CQE fixes, ticket-ordered mmap unmaps, epoll OOM rollback, threadpool DNS job refs, and typed file owners
+- [Peer handshakes, direct HTTPS identity, and block bounds](progress-reports/2026-12-27-peer-handshake-tls-blocks.md) - MSE torrent binding, inbound fallback guard, direct HTTPS SAN/IP verification, Z3-verified whole-block checks, and metadata backlog limits
+- [Piece limits, OOM cleanup, and TUI safety](progress-reports/2026-12-27-torrent-net-tui-oom.md) - `max_piece_length` cap, `BanList` OOM safety, PEX/torrent OOM fixes, and TUI overflow/NaN fixes
+- [Bounded DHT peer store](progress-reports/2026-12-27-dht-bounded-store.md) - fixed SoA table, limits for each source, and damaged DHT rows
+- [WebAPI slot lifetimes](progress-reports/2026-12-27-rpc-client-slab.md) - TLC-verified `.closing` connection slab, heap `openListener` wait, and Z3-verified `TieredArena` cap accounting
 - [Async lifetime handoff completion](progress-reports/2026-12-26-async-lifetimes-completion.md)
 - [Async memory safety audit](progress-reports/2026-12-26-memory-safety-audit.md)
 - [Allocation handoff](progress-reports/2026-12-26-handoff.md)
