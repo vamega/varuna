@@ -12,6 +12,8 @@ const Node = @import("Node.zig");
 const bind_settings = @import("bind_settings.zig");
 const wire_probe = @import("wire_probe.zig");
 const thread = @import("thread_compat");
+const net = @import("net_compat");
+const posix = @import("posix_compat");
 const fs = @import("fs_compat");
 
 const Scenario = struct {
@@ -233,11 +235,11 @@ fn numberAfter(text: []const u8, mark: []const u8) u64 {
 /// no seeder, so each must download from peers that download from it.
 fn runHalves(shell: *Shell, dir: []const u8) !void {
     const fixture = try Fixture.create(shell, dir, unused_tracker, 2);
-    var even: Node = try .create(shell, dir, "even", fixture, .{ .has = .everything, .bind_address = "127.0.0.11", .disable_trackers = true });
+    var even: Node = try .create(shell, dir, "even", fixture, .{ .has = .everything, .bind_address = "127.0.0.1", .disable_trackers = true });
     defer even.stop();
-    var odd: Node = try .create(shell, dir, "odd", fixture, .{ .has = .everything, .bind_address = "127.0.0.12", .disable_trackers = true });
+    var odd: Node = try .create(shell, dir, "odd", fixture, .{ .has = .everything, .bind_address = "127.0.0.1", .disable_trackers = true });
     defer odd.stop();
-    var empty: Node = try .create(shell, dir, "empty", fixture, .{ .bind_address = "127.0.0.13", .disable_trackers = true });
+    var empty: Node = try .create(shell, dir, "empty", fixture, .{ .bind_address = "127.0.0.1", .disable_trackers = true });
     defer empty.stop();
     try Fixture.damage(shell, even.data_dir, isOdd);
     try Fixture.damage(shell, odd.data_dir, isEven);
@@ -267,11 +269,11 @@ fn runHalves(shell: *Shell, dir: []const u8) !void {
 /// relay's pieces from HAVE messages alone.
 fn runChain(shell: *Shell, dir: []const u8) !void {
     const fixture = try Fixture.create(shell, dir, unused_tracker, 3);
-    var seeder: Node = try .create(shell, dir, "seeder", fixture, .{ .has = .everything, .bind_address = "127.0.0.21", .disable_trackers = true });
+    var seeder: Node = try .create(shell, dir, "seeder", fixture, .{ .has = .everything, .bind_address = "127.0.0.1", .disable_trackers = true });
     defer seeder.stop();
-    var relay: Node = try .create(shell, dir, "relay", fixture, .{ .bind_address = "127.0.0.22", .disable_trackers = true });
+    var relay: Node = try .create(shell, dir, "relay", fixture, .{ .bind_address = "127.0.0.1", .disable_trackers = true });
     defer relay.stop();
-    var last: Node = try .create(shell, dir, "last", fixture, .{ .bind_address = "127.0.0.23", .disable_trackers = true });
+    var last: Node = try .create(shell, dir, "last", fixture, .{ .bind_address = "127.0.0.1", .disable_trackers = true });
     defer last.stop();
 
     try seeder.start();
@@ -326,6 +328,12 @@ fn runSuperSeed(shell: *Shell, dir: []const u8) !void {
 /// A seeder sends some bad pieces. The leecher must reject them and get them from
 /// an honest seeder that arrives later.
 fn runPoison(shell: *Shell, dir: []const u8) !void {
+    const source_addresses = [_][]const u8{ "127.0.0.31", "127.0.0.32", "127.0.0.33" };
+    for (source_addresses) |address| {
+        if (try loopbackAddressIsBindable(address)) continue;
+        printReport(checks.skipped_mark ++ " poison scenario requires distinct source IPs; {s} is not bindable on this host\n", .{address});
+        return;
+    }
     const fixture = try Fixture.create(shell, dir, unused_tracker, 4);
     var liar: Node = try .create(shell, dir, "liar", fixture, .{ .has = .everything, .bind_address = "127.0.0.31", .disable_trackers = true });
     defer liar.stop();
@@ -376,9 +384,9 @@ fn runLimits(shell: *Shell, dir: []const u8) !void {
     const fastest = @as(f64, @floatFromInt(Fixture.total_size - limit)) / limit;
     for ([_][]const u8{ "upload", "download" }, 0..) |side, i| {
         const limit_upload = i == 0;
-        var seeder: Node = try .create(shell, dir, try shell.fmt("{s}-seeder", .{side}), fixture, .{ .has = .everything, .bind_address = "127.0.0.41", .disable_trackers = true, .upload_limit = if (limit_upload) limit else 0 });
+        var seeder: Node = try .create(shell, dir, try shell.fmt("{s}-seeder", .{side}), fixture, .{ .has = .everything, .bind_address = "127.0.0.1", .disable_trackers = true, .upload_limit = if (limit_upload) limit else 0 });
         defer seeder.stop();
-        var leecher: Node = try .create(shell, dir, try shell.fmt("{s}-leecher", .{side}), fixture, .{ .bind_address = "127.0.0.42", .disable_trackers = true, .download_limit = if (limit_upload) 0 else limit });
+        var leecher: Node = try .create(shell, dir, try shell.fmt("{s}-leecher", .{side}), fixture, .{ .bind_address = "127.0.0.1", .disable_trackers = true, .download_limit = if (limit_upload) 0 else limit });
         defer leecher.stop();
         try seeder.start();
         try seeder.addAndCheck(fixture, 1);
@@ -407,7 +415,7 @@ fn runEmptyFile(shell: *Shell, dir: []const u8) !void {
 
 fn runReusedSlot(shell: *Shell, dir: []const u8) !void {
     const fixture = try Fixture.create(shell, dir, unused_tracker, 6);
-    var node: Node = try .create(shell, dir, "node", fixture, .{ .has = .everything, .bind_address = "127.0.0.14", .disable_trackers = true });
+    var node: Node = try .create(shell, dir, "node", fixture, .{ .has = .everything, .bind_address = "127.0.0.1", .disable_trackers = true });
     defer node.stop();
     try node.start();
     try node.addAndCheck(fixture, 1);
@@ -416,11 +424,22 @@ fn runReusedSlot(shell: *Shell, dir: []const u8) !void {
 
 fn runSlowReader(shell: *Shell, dir: []const u8) !void {
     const fixture = try Fixture.create(shell, dir, unused_tracker, 7);
-    var node: Node = try .create(shell, dir, "node", fixture, .{ .has = .everything, .bind_address = "127.0.0.15", .disable_trackers = true });
+    var node: Node = try .create(shell, dir, "node", fixture, .{ .has = .everything, .bind_address = "127.0.0.1", .disable_trackers = true });
     defer node.stop();
     try node.start();
     try node.addAndCheck(fixture, 1);
     try wire_probe.expectBlocksForSlowReader(shell, node.config.bind_address.?, node.config.ports.peer, fixture);
+}
+
+fn loopbackAddressIsBindable(address_text: []const u8) !bool {
+    const address = try net.Address.parseIp(address_text, 0);
+    const fd = try posix.socket(posix.AF.INET, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, 0);
+    defer posix.close(fd);
+    posix.bind(fd, &address.any, address.getOsSockLen()) catch |err| {
+        if (err == error.AddressNotAvailable) return false;
+        return err;
+    };
+    return true;
 }
 
 /// Goes into torrents of scenarios that connect their peers by hand.
