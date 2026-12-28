@@ -39,9 +39,14 @@ fn run(arena: std.mem.Allocator, init: std.process.Init.Minimal, stdout: *Writer
     for (args, raw_args) |*arg, raw| arg.* = raw;
 
     for (args[1..]) |arg| {
-        if (!std.mem.eql(u8, arg, "--help") and !std.mem.eql(u8, arg, "-h")) continue;
-        try printUsage(stdout);
-        return 0;
+        if (std.mem.eql(u8, arg, "--version") or std.mem.eql(u8, arg, "-V")) {
+            try stdout.print("varuna-ctl {s}\n", .{varuna.version.string});
+            return 0;
+        }
+        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
+            try printUsage(stdout);
+            return 0;
+        }
     }
 
     // Lives as long as the process.
@@ -116,6 +121,8 @@ fn printUsage(w: *Writer) !void {
         \\usage: varuna-ctl [options] <command> [arguments]
         \\
         \\options:
+        \\  -h, --help             show this help
+        \\  -V, --version          print the program version
         \\  --username <user>      API username (default: from the config file)
         \\  --password <pass>      API password (default: from the config file)
         \\  --format <json|human>  human indents the JSON (default: json)

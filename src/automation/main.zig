@@ -1853,6 +1853,13 @@ fn runWebSeed(shell: *Shell, args: []const []const u8) !void {
 /// request must give a non-zero exit code.
 fn runCtl(shell: *Shell) !void {
     const work_dir = try shell.createTempDir("varuna-ctl");
+    for ([_][2][]const u8{
+        .{ "varuna", "varuna 0.1.0\n" },
+        .{ "varuna-ctl", "varuna-ctl 0.1.0\n" },
+        .{ "varuna-tools", "varuna-tools 0.1.0\n" },
+    }) |entry| {
+        try expectCliVersion(shell, try shell.path(&.{ shell.root, "zig-out/bin", entry[0] }), work_dir, entry[1]);
+    }
     const api_port = try shell.envPortOrFree("API_PORT");
     const peer_port = try shell.envPortOrFree("PEER_PORT");
     try shell.writeFile(try shell.path(&.{ work_dir, "varuna.toml" }), try shell.fmt(
@@ -1904,6 +1911,17 @@ fn runCtl(shell: *Shell) !void {
     try ctlExpect(shell, work_dir, &.{ "shutdown", "--timeout", "0" }, "Shutdown initiated");
     daemon.asked_to_end = true;
     printReport("varuna-ctl scenarios PASSED\n", .{});
+}
+
+fn expectCliVersion(shell: *Shell, exe: []const u8, cwd: []const u8, expected: []const u8) !void {
+    for ([_][]const u8{ "--version", "-V" }) |flag| {
+        const result = try shell.execCapture(&.{ exe, flag }, .{ .cwd = cwd });
+        defer result.deinit(shell.allocator);
+        if (!std.mem.eql(u8, result.stdout, expected)) {
+            printReport("expected {s}, got: {s}\n", .{ expected, result.stdout });
+            return error.UnexpectedVersionOutput;
+        }
+    }
 }
 
 fn ctlExpect(shell: *Shell, config_dir: []const u8, args: []const []const u8, needle: []const u8) !void {

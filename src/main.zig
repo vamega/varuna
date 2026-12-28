@@ -40,15 +40,20 @@ fn run(init: std.process.Init.Minimal) !void {
     var stdout_writer = varuna.app.daemonOutput(std.Io.File.stdout(), &stdout_buffer);
     const stdout = &stdout_writer.interface;
 
-    // Check for --help
+    // Check for --help and --version before startup.
     for (args[1..]) |arg| {
         if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
             try stdout.print("varuna: BitTorrent daemon with io_uring and qBittorrent-compatible API\n\n", .{});
-            try stdout.print("usage: varuna [--help]\n\n", .{});
+            try stdout.print("usage: varuna [--help] [--version]\n\n", .{});
             try stdout.print("Config: varuna.toml or ~/.config/varuna/config.toml\n", .{});
             try stdout.print("API: http://127.0.0.1:{} by default\n\n", .{(varuna.config.Config{}).daemon.api_port});
             try stdout.print("Use varuna-ctl to control the daemon.\n", .{});
             try stdout.print("Use varuna-tools for standalone operations.\n", .{});
+            try stdout.flush();
+            return;
+        }
+        if (std.mem.eql(u8, arg, "--version") or std.mem.eql(u8, arg, "-V")) {
+            try stdout.print("varuna {s}\n", .{varuna.version.string});
             try stdout.flush();
             return;
         }

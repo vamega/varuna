@@ -66,6 +66,7 @@ const usage =
     \\  --password-file FILE   read the password from the first line of FILE
     \\  --colour MODE          rgb, 256, none, or auto (the default)
     \\  -h, --help             show this text
+    \\  -V, --version          show the version
     \\
     \\The password can also be in the environment variable VARUNA_PASSWORD.
     \\Without a password the program asks. Press ? inside for the keys.
@@ -104,7 +105,7 @@ fn start(init: std.process.Init) !void {
     const io = init.io;
     const options = parseArgs(arena, io, init) catch |err| switch (err) {
         error.Reported => std.process.exit(2),
-        error.Help => return,
+        error.Help, error.Version => return,
         else => return err,
     };
     screen_log = .{ .io = io, .drawing = try std.Io.File.stderr().isTty(io) };
@@ -268,6 +269,10 @@ fn parseArgs(arena: std.mem.Allocator, io: std.Io, init: std.process.Init) !Opti
         if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
             try std.Io.File.stdout().writeStreamingAll(io, usage);
             return error.Help;
+        }
+        if (std.mem.eql(u8, arg, "-V") or std.mem.eql(u8, arg, "--version")) {
+            try std.Io.File.stdout().writeStreamingAll(io, std.fmt.comptimePrint("varuna-tui {s}\n", .{varuna.version.string}));
+            return error.Version;
         }
         if (!std.mem.startsWith(u8, arg, "-")) {
             if (address != null) return complain("only one address, please", arg);

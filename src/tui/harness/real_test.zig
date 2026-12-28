@@ -65,6 +65,15 @@ const Test = struct {
 
     fn run(self: *Test) !void {
         const sh = self.shell;
+        self.step("--version prints the version without needing a terminal");
+        for ([_][]const u8{ "--version", "-V" }) |flag| {
+            const result = try sh.execCapture(&.{ self.client, flag }, .{});
+            defer result.deinit(self.gpa);
+            if (!std.mem.eql(u8, result.stdout, "varuna-tui 0.1.0\n")) {
+                printReport("expected varuna-tui 0.1.0, got: {s}\n", .{result.stdout});
+                return error.UnexpectedVersionOutput;
+            }
+        }
         const content = try sh.path(&.{ self.dir, "content" });
         const album = try sh.path(&.{ content, "album" });
         try sh.makePath(album);

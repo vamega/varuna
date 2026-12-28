@@ -2,6 +2,7 @@ const std = @import("std");
 const io_backend = @import("io/backend.zig");
 const runtime = @import("runtime/root.zig");
 const torrent = @import("torrent/root.zig");
+const version = @import("version.zig");
 const importer = @import("tools/importer.zig");
 
 const fs = @import("fs_compat");
@@ -63,6 +64,11 @@ pub fn run(
     if (args.len <= 1) {
         try writeStartupBanner(writer);
         try writeUsage(writer);
+        return;
+    }
+
+    if (std.mem.eql(u8, args[1], "--version") or std.mem.eql(u8, args[1], "-V")) {
+        try writer.print("varuna-tools {s}\n", .{version.string});
         return;
     }
 
@@ -468,6 +474,8 @@ fn runImport(
 fn writeUsage(writer: *std.Io.Writer) !void {
     try writer.writeAll(
         "usage:\n" ++
+            "  varuna-tools -V, --version   show the version\n" ++
+            "\n" ++
             "  varuna-tools create [options] <input-path>\n" ++
             "    -a, --announce <url>      Tracker announce URL (required)\n" ++
             "    -o, --output <file>       Output .torrent file (default: <name>.torrent)\n" ++
@@ -525,6 +533,15 @@ test "startup banner mentions kernel floors" {
 
     try std.testing.expect(std.mem.indexOf(u8, items, "6.6") != null);
     try std.testing.expect(std.mem.indexOf(u8, items, "6.8") != null);
+}
+
+test "varuna-tools --version prints the canonical version" {
+    for ([_][]const u8{ "--version", "-V" }) |flag| {
+        var allocating = std.Io.Writer.Allocating.init(std.testing.allocator);
+        defer allocating.deinit();
+        try run(std.testing.allocator, &.{ "varuna-tools", flag }, &allocating.writer);
+        try std.testing.expectEqualStrings("varuna-tools 0.1.0\n", allocating.writer.buffered());
+    }
 }
 
 test "usage shows offline commands only" {
