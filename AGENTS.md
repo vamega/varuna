@@ -62,29 +62,33 @@ Required local setup:
 - Nix formal verification dev shell (`nix develop .#formal`) adds `lean4`, `tlaplus` (`tlc`), `z3`, Python `z3-solver`, and `valgrind` for `zig build verify-lean`, `zig build verify-tla`, `zig build verify-z3`, and `zig build test-valgrind` (see [formal/README.md](formal/README.md))
 - local Linux/io_uring docs for substantial kernel work: `man-db`, `manpages`, `manpages-dev`, `manpages-posix`, `manpages-posix-dev`, `liburing-dev`
 - git submodules initialized with `git submodule update --init`
-- `vendor/boringssl` and `vendor/c-ares` initialized for default bundled builds, or use the system-link build flags with matching system packages
-- the whole-daemon simulator, including `zig build test` on Linux, uses `vendor/c-ares` for virtual time and randomness even with `-Dcares=system`
+- `vendor/boringssl` and `vendor/c-ares` initialized for default bundled builds, or use the system-link build flags (`-Dtls=system_boringssl -Dcares=system -Dllhttp=system -Dsqlite=system`) or `mise run deps` (`zig build prebuild-deps`)
+- the whole-daemon simulator (`varuna-sim-daemon`) uses a custom c-ares build with virtual clock/random hooks; `nix develop` provides a prebuilt `/nix/store` copy via `VARUNA_SIM_CARES_PREFIX` and `zig build prebuild-deps` prebuilds it for Mise/non-Nix Linux
 - do not add checked-in `libsqlite3.so` symlinks; use system SQLite from the distro/Nix dev shell or pass Zig `--search-prefix`
 
 ### Build speed and disk use
 
-Build inside `nix develop`. The shell sets two variables that matter here:
-- `VARUNA_DEBUG_TLS=system_boringssl`: native debug builds link a prebuilt BoringSSL instead of compiling it. Release and cross builds always compile `vendor/boringssl`. Pass `-Dtls=boringssl` to test the vendored copy in a debug build.
-- `ZIG_LOCAL_CACHE_DIR=~/.cache/varuna-zig/<date>`: all checkouts share one Zig cache per day, so a new worktree reuses finished builds. Entering a shell deletes caches older than yesterday.
+Build inside `nix develop` (or with `mise run deps` on macOS / non-Nix hosts). The Nix dev shells set these variables:
+- `VARUNA_DEBUG_TLS=system_boringssl`, `VARUNA_DEBUG_CARES=system`, `VARUNA_DEBUG_LLHTTP=system`, `VARUNA_SIM_CARES_PREFIX=/nix/store/...`: native debug builds link prebuilt dev-shell C libraries instead of compiling `vendor/boringssl`, `vendor/c-ares`, `sim_cares`, and `llhttp` in every worktree. Release, cross, and `-Ddist-build` builds ignore these and always compile the pinned bundled copies. Pass `-Dtls=boringssl -Dcares=bundled -Dllhttp=bundled` to test bundled builds in debug mode.
+- `ZIG_GLOBAL_CACHE_DIR=~/.cache/varuna-zig-global/<zig-store-dir>` (with `p/` symlinked to `~/.cache/zig/p`): shards Zig's internal `maker`/`translate-c` cache per Zig Nix store path so concurrent worktrees never lock-thrash, while sharing immutable downloaded packages in `p/`. **Do not run `nix flake update` inside feature worktrees** unless explicitly updating dependencies.
+- `ZIG_LOCAL_CACHE_DIR` is intentionally left unset so each worktree keeps its own persistent `.zig-cache/` (avoiding cross-worktree lock contention and midnight cold wipes).
+- On Mise (macOS / non-Nix Linux), run `mise run deps` (`zig build prebuild-deps`) once per machine/submodule update to populate the content-keyed `~/.cache/varuna-deps/<key>/` static archive cache (`VARUNA_PREBUILT_DEPS`).
 
 To work faster:
-- run one part of the suite with `zig build test -Dtest-filter="part of a name"` or a focused step such as `test-safety`
-- pass `-j1` on small machines; one compile of the test program needs about 1 GB of memory
+- use `zig build test-unit -Dtest-filter="part of a name"` (~0.5 s) for `src/` inline tests, or `zig build test-int -Dtest-filter="part of a name"` (~0.7 s) for `tests/all.zig`
+- use `zig build test-rt -- <substr>...` (or `test-unit-rt` / `test-int-rt`) (~0.25 s, 0 MB cache growth) when running several different filter queries against an already-built binary without recompiling
+- use `zig build --watch -fincremental` on `x86_64` for ~0.2 s edit rebuilds with ~0 MB cache growth during tight iteration
+- pass `-Dtest-jobs=N` (or `VARUNA_TEST_JOBS=N`) to control parallel `--listen=-` test workers (default: up to 8)
+- pass `-j1` on small machines; one compile of the test program needs about 0.6–1 GB of memory
 - do not use `-fno-llvm` on aarch64; Zig 0.17.1 then uses memory without limit
 
 To check and free space:
-- `du -sh ~/.cache/varuna-zig/* .zig-cache .claude/worktrees/*/.zig-cache perf/output`
-- every edit and rebuild adds roughly 200 MB, and Zig never deletes any of it
-- delete a whole cache directory, never some of its `o/` entries: Zig then fails with `FileNotFound`. A full rebuild takes about 30 s on x86_64 and 100 s on a 2-core aarch64 machine
+- `du -sh .zig-cache zig-out ~/.cache/varuna-zig-global ~/.cache/varuna-deps ~/.cache/zig/p perf/output`
+- delete a whole cache directory, never some of its `o/` entries: Zig then fails with `FileNotFound`
 - do not delete a cache while another build uses it
-- `.zig-cache/` in a checkout is used by builds outside the Nix shell and for test temporary files
+- run `zig build test-mutants -- --clean` to remove `zig-out/.mutants/` worker caches
 - `perf/output/` keeps downloaded payloads of performance runs; remove runs you no longer need
-- when a worktree is finished, delete its `.zig-cache/` or remove the worktree
+- when a worktree is finished, remove it with `git worktree remove` to reclaim its `.zig-cache/` and `zig-out/`
 
 ### Worktree setup
 
@@ -94,7 +98,7 @@ To check and free space:
 zig build setup-worktree -- <worktree-path>
 ```
 
-That shallow-initializes (`--depth 1`) the build-dep submodules `vendor/boringssl` + `vendor/c-ares`, symlinks `reference-codebases/` from the main checkout (read-only — never modify reference codebases inside a worktree, the symlink reaches main's submodule pointers), and symlinks `.zig-cache/` to the main checkout so worker builds share the compiler cache. `zig-out/` stays per-worktree so branch builds do not overwrite each other's binaries. The automation command also marks the tracked `reference-codebases/*` gitlinks as `skip-worktree` in the worker checkout and adds local excludes for setup symlinks, so those artifacts do not appear in `git status`.
+That shallow-initializes (`--depth 1`) `vendor/boringssl` and `vendor/c-ares` (borrowing objects locally with `--reference` from non-shallow main submodule stores so `vendor/boringssl` finishes in ~1 s), symlinks `reference-codebases/` from the main checkout (read-only — never modify reference codebases inside a worktree), and creates a real per-worktree `.zig-cache/` directory alongside per-worktree `zig-out/`. It also marks tracked `reference-codebases/*` gitlinks as `skip-worktree` and adds a local exclude for `/reference-codebases`.
 
 Note: `reference-codebases/*` submodules are *registered* in `.gitmodules` but **not** initialized by `zig build setup-worktree` (the command only creates the symlink). In a fresh main checkout they are empty until you run `git submodule update --init reference-codebases/<name>` explicitly. In worktrees, the symlink resolves to the main checkout's reference-codebases tree, so they appear populated only if main has initialized them.
 
@@ -109,23 +113,54 @@ Reference repos under `reference-codebases/`:
 - `libxev` - mitchellh/libxev
 - `zio` - lalinsky/zio
 
-Before you hand over a change, run `zig build verify` (1 to 3 minutes on 12 idle cores, 10 when they are busy and everything must be compiled; `-- --full` runs every check, and a machine with fewer than 4 cores gets the smaller `-- --small` set). It runs at most three checks at a time (`JOBS=n` changes that), prints one line for each at the end with its result, time and log, and exits non-zero if one fails. It also compiles what `zig build` and `zig build test` leave out: the terminal client, the soak test, and the epoll and macOS code. A new build step must be added to `src/automation/verify.zig`, either to run or to leave out with a reason. A `known bug` is a check that a daemon bug fails today; it turns into a failure when the bug is fixed, and then its `known_bug` mark must go.
+### Test hierarchy (pick the smallest tier that proves your change)
+
+Do not run `zig build verify` on every edit or for isolated changes. Use the tier that matches your change scope:
+
+1. **Tier 0 — Inner loop (0.25–1 s, run on every edit):**
+   - `zig build test-unit -Dtest-filter="part of a name"` (`src/` inline tests, ~0.5 s)
+   - `zig build test-int -Dtest-filter="part of a name"` (`tests/all.zig`, ~0.7 s)
+   - `zig build test-rt -- <substr>...` (or `test-unit-rt` / `test-int-rt`: zero-recompile runtime filter, ~0.25 s, 0 MB cache growth)
+2. **Tier 1 — Subsystem sweep (5–20 s, after finishing a logical unit):**
+   - `zig build test-unit` (~6 s parallel) plus the relevant focused step (`test-importer`, `test-api`, `test-tui`, `test-ctl`, `test-automation`, `test-sim-daemon`, etc.)
+3. **Tier 2 — Pre-commit gate (~60–80 s, default handover gate for scoped changes):**
+   - `zig fmt --check build.zig build src tests tui-harness/build.zig tui-harness/build.zig.zon`
+   - `zig build test` (parallel work-stealing `src.root` + `tests.all` + `property-tests` + `test-sim-daemon` + `mutants --check`)
+   - `zig build check-all` (~6.5 s deduplicated across all unique roots)
+   - `zig build test-mutants -- --hint <test_substr> <new_mutant_names...>` (only the mutant(s) added/touched by your change — ~3–15 s; never run all 895 mutants during feature work)
+4. **Tier 3 — Integration gate (~3–4 min, required for cross-cutting EventLoop/IO/storage/daemon lifecycle changes and before merging large PRs to `main`):**
+   - `zig build verify` (`-- --quick` default, up to 4 concurrent checks, `JOBS=n` overrides; `-- --small` below 4 cores; `-- --full` for release/deep checks). Every new `build.zig` step must be registered in `src/automation/verify.zig` (`zig build verify -- --check-steps`).
+5. **Tier 4 — Formal & deep checks (provenance-scoped / on-demand):**
+   - Run `zig build verify-lean` / `verify-tla` / `verify-z3` (in `nix develop .#formal`, ~6–15 s each) **only** when changing a Zig file cited by `-- @provenance:` in `formal/lean/Varuna/`, `formal/tla/`, or `formal/z3/` (see [formal/README.md](formal/README.md)).
+   - Run `zig build test-valgrind` **only** when changing C FFI bindings (`tls`, `http_parser`, `dns_cares`, `sqlite`).
+   - Run `zig build test-api-compat` when changing `src/rpc/` WebAPI endpoints/fields; run `zig build test-syscalls` when adding daemon I/O.
+
+| Change scope | Required before handover |
+|---|---|
+| Docs / comments only | Verify links and `git diff` (skip builds) |
+| Isolated CLI / tool / TUI (`src/ctl`, `src/tools`, `src/tui`) | `zig fmt --check`, Tier 1 + matching E2E (`test-importer`, `test-ctl-e2e`, `test-tui` / `test-tui-pty`), new mutants (`--hint`) |
+| Single daemon subsystem (`dht`, `torrent`, `tracker`, `net`) | Tier 2 (`zig fmt --check`, `zig build test`, `zig build check-all`, new mutants) |
+| WebAPI (`src/rpc/`) or shared preferences | Tier 2 + `zig build test-api-compat` (+ `test-tui` if fields changed) |
+| EventLoop / IO backends / storage / daemon lifecycle | Tier 3 (`zig build verify`) + `zig build test-syscalls` |
+| Formal-modeled files or C FFI | Tier 2/3 + matching `.#formal` check (`verify-lean`/`tla`/`z3` or `test-valgrind`) |
 
 Core commands:
-- `zig build verify`
+- `zig build test-unit` / `zig build test-int` / `zig build test-fast` - parallel unit, integration, or combined fast suites (support `-Dtest-filter=...` and `-Dtest-jobs=N`)
+- `zig build test-rt -- <substr>...` (`test-unit-rt`, `test-int-rt`) - zero-recompile runtime-filtered test runs via `--listen=-`
+- `zig build test` - full parallel test suite (`-Dtest-filter=...` runs only filtered `src/` + `tests/all.zig`, skipping `sim-daemon` and `mutants --check`)
+- `zig build check-all` / `zig build compile-all` - type-check (~6.5 s) or compile every unique program and test root
+- `zig build verify` (`-- --small | --quick | --full`, `-- --check-steps`)
+- `zig build prebuild-deps` (`mise run deps`) - compile pinned C/C++ static libraries once into `$VARUNA_PREBUILT_DEPS` (`~/.cache/varuna-deps`)
 - `zig build dist` - [distribution bundles for Linux and macOS](docs/distribution.md)
-- `zig build compile-all` / `zig build check-all` - compile or only type-check every program and test
 - `zig build test-scenarios` - harder transfers between daemons (`-- <name>` runs one)
 - `zig build test-bind-device` - socket options and [interface recovery on virtual time](progress-reports/2026-12-25-bind-timing.md)
 - `zig build test-scenarios -- bind-settings` - [network binding and fresh UDP announces after recovery](progress-reports/2026-12-25-bind-udp-tracker.md). Use `bind-address`, `bind-webapi`, `bind-peers` or [`bind-dns`](progress-reports/2026-12-25-linux-dns-default.md) to run one group.
 - `zig build test-qbittorrent` - transfers with a real qBittorrent (`-- <cell>` runs one; needs `nix develop .#performance-tools`)
 - `zig build`
-- `zig build test`
-- `zig build test -Dtest-filter="part of a test name"` (repeatable; the fastest way to run one test)
 - `zig build test-torrent-session`
 - `zig build test-importer` - synthetic filesystem/SQLite-only importer tests; does not run daemon or network fixtures
 - `zig build bench`
-- `zig build test-mutants -- [NAME...]` - seeds known bugs from `tests/mutants.zon` and lists the ones that `test` misses. It runs the likely tests first and all of `test` only for a bug that they miss, so one bug takes about 15 s, or a few minutes if it is new, and all of them about 30 minutes. A survivor takes 10 minutes. Commit what it writes to `tests/mutants-caught-by.tsv`: the next run starts with those tests. Not part of `test`, which only checks that the entries still fit the source
+- `zig build test-mutants -- [--hint SUBSTR] [--clean] [NAME...]` - seeds known bugs from `tests/mutants.zon` using lazy per-binary base builds and warm per-worktree worker caches under `zig-out/.mutants/`. Pass `--hint <test_substr>` for newly added mutants (~3–15 s). Commit updates to `tests/mutants-caught-by.tsv`. Not part of `test`, which only checks that entries still fit the source (`mutants --check`)
 - `zig build perf-history -- --runs 7` - measures a transfer and idle torrents, and compares with earlier runs on this machine (`perf/README.md`)
 - `zig build test-swarm`
 - `zig build perf-swarm-backends`
@@ -170,7 +205,7 @@ Press `x` for [actions on the selected torrent](progress-reports/2026-12-25-tui-
 Press `Q` for [queue and seeding controls](progress-reports/2026-12-25-tui-queue-seeding.md) on the current torrent or the marked torrents.
 In the focused Trackers tab, use `a`, `e`, and `Delete` to [manage trackers](progress-reports/2026-12-26-tui-tracker-management.md) for the current torrent.
 
-These steps start a second build with `-Dtui=client` or `-Dtui=harness`, so other builds never fetch or compile the terminal packages. `zig build test` does not include them. Draw text only through `put` in `render.zig`: it removes escape sequences from names that strangers chose.
+These steps start a second build with `-Dtui=client` (for `varuna-tui`, using only `vaxis` + `uucode`) or `-Dtui=harness` (delegating the Linux Ghostty PTY harness to its isolated `tui-harness/build.zig.zon` package), so ordinary daemon builds never fetch or compile Ghostty's build graph. `zig build test` does not include them. Draw text only through `put` in `render.zig`: it removes escape sequences from names that strangers chose.
 
 Rules:
 - do not declare C structs by hand; include their header in `src/c_headers/` and import the translated module (`system_c`, `cares_c`, `boringssl_c`)
@@ -225,6 +260,7 @@ When adding daemon I/O, use the ring or event loop and run `zig build test-sysca
 See [docs/io_uring_static_violation_analysis.md](docs/io_uring_static_violation_analysis.md) for the static analysis of current and historical violations.
 
 ## Key Docs
+- [Fast edit-compile-test loop and 5-tier test hierarchy](progress-reports/2026-12-28-fast-dev-loop.md) - sharded Zig global cache, prebuilt Nix & Mise C deps (`llhttp`, `c-ares`, `sim_cares`, `BoringSSL`), tiered/runtime-filtered/parallel `--listen=-` test runner, deduplicated `check-all`, fast `test-mutants`, parallel TLC/Z3, isolated Ghostty PTY harness, and slow-test fixes
 - [Canonical version identity](progress-reports/2026-12-28-version-identity.md) - `build.zig.zon` as the single version source for binaries, peer IDs, HTTP `User-Agent` and BEP 10 client identification
 - [varuna-tui HTTPS](progress-reports/2026-12-28-tui-https.md) - URL targets, path prefixes, custom CA bundles, fail-closed certificate and host verification, and live reverse-proxy tests
 - [varuna-ctl HTTPS](progress-reports/2026-12-28-ctl-https.md) - shared target parser, `--url` and `--ca-file` global options, path-prefixed reverse-proxy e2e checks, and fail-closed certificate rejection

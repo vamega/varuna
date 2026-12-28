@@ -40,7 +40,13 @@ If the primary checkout has not populated `vendor/boringssl` and setup cannot re
 /opt/homebrew/bin/mise exec -- zig build -Dtls=none setup-worktree -- /tmp/varuna-work
 ~~~
 
-Once the setup step has initialized the submodules, ordinary builds use the default vendored TLS backend.
+Once the setup step has initialized the submodules, ordinary builds use the default vendored TLS backend. To avoid recompiling BoringSSL and llhttp in every new worktree on macOS, populate the content-keyed prebuilt archive cache once:
+
+~~~sh
+/opt/homebrew/bin/mise run deps
+~~~
+
+`mise.toml` sets `VARUNA_PREBUILT_DEPS="~/.cache/varuna-deps"`, so native debug builds across all worktrees automatically link those prebuilt `.a` archives and rebuild only if a pinned submodule or Zig version changes. Release, cross, and `-Ddist-build` builds ignore the prebuilt cache.
 
 ## Build and exercise the native backends
 
