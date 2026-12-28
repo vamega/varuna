@@ -123,14 +123,17 @@ pub const MerkleCache = struct {
     /// Ends a job, and returns the requests that waited for it. The caller frees
     /// them.
     pub fn finishJob(self: *MerkleCache, job: Job) ![]PendingRequest {
+        // Count and allocate the result BEFORE touching `jobs` or
+        // `pending_requests`: an OutOfMemory here must leave both lists
+        // untouched, not orphaning `pending_requests` whose job vanished.
+        var count: usize = 0;
+        for (self.pending_requests.items) |pending| count += @intFromBool(std.meta.eql(pending.job, job));
+        const done = try self.allocator.alloc(PendingRequest, count);
         for (self.jobs.items, 0..) |running, i| {
             if (!std.meta.eql(running, job)) continue;
             _ = self.jobs.swapRemove(i);
             break;
         }
-        var count: usize = 0;
-        for (self.pending_requests.items) |pending| count += @intFromBool(std.meta.eql(pending.job, job));
-        const done = try self.allocator.alloc(PendingRequest, count);
         var kept: usize = 0;
         count = 0;
         for (self.pending_requests.items) |pending| {
@@ -675,6 +678,35 @@ test "requests for the same hashes wait for one job" {
         try std.testing.expectEqual(slot, done[0].slot);
         try std.testing.expect(try cache.addPendingRequest(9, request, job));
     }
+}
+
+test "finishJob keeps the cache whole when allocation fails" {
+    const allocator = std.testing.allocator;
+    const lo: layout.Layout = .{ .piece_length = 16384, .piece_count = 0, .total_size = 0, .files = &.{}, .version = .v2 };
+    const request: hash_exchange.Request = .{ .pieces_root = @splat(0), .base_layer = 0, .index = 0, .length = 2, .proof_layers = 0 };
+    const job: MerkleCache.Job = .{ .file_index = 1 };
+
+    var failing = std.testing.FailingAllocator.init(allocator, .{});
+    var cache = try MerkleCache.init(failing.allocator(), &lo, &.{}, 8);
+    defer cache.deinit();
+    _ = try cache.addPendingRequest(5, request, job);
+    _ = try cache.addPendingRequest(6, request, job);
+
+    // Fail the allocation that `finishJob` makes for the result slice.
+    failing.fail_index = failing.alloc_index;
+    try std.testing.expectError(error.OutOfMemory, cache.finishJob(job));
+
+    // The job and its two requests are still there: nothing was dropped.
+    try std.testing.expectEqual(@as(usize, 1), cache.jobs.items.len);
+    try std.testing.expectEqual(@as(usize, 2), cache.pending_requests.items.len);
+
+    // A later, successful finish still delivers both of them.
+    failing.fail_index = std.math.maxInt(usize);
+    const done = try cache.finishJob(job);
+    defer allocator.free(done);
+    try std.testing.expectEqual(@as(usize, 2), done.len);
+    try std.testing.expectEqual(@as(usize, 0), cache.pending_requests.items.len);
+    try std.testing.expectEqual(@as(usize, 0), cache.jobs.items.len);
 }
 
 test "a peer cannot let any number of requests wait" {

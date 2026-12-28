@@ -240,17 +240,21 @@ pub const BanList = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
 
-        // Remove individual IPs with matching source
-        var to_remove = std.ArrayList(AddrKey).empty;
-        defer to_remove.deinit(self.allocator);
-
-        var it = self.banned_ips.iterator();
-        while (it.next()) |entry| {
-            if (entry.value_ptr.source == source) {
-                to_remove.append(self.allocator, entry.key_ptr.*) catch continue;
+        // Remove matching individual IPs without any allocation: keep scanning
+        // the set and `fetchRemove` one match at a time until none remain.
+        // `fetchRemove` may free the reason, so we cannot iterate and remove in
+        // the same pass; a fresh scan per removal is O(n*m) but infallible and
+        // never silently keeps a ban that was supposed to go.
+        while (true) {
+            var target: ?AddrKey = null;
+            var it = self.banned_ips.keyIterator();
+            while (it.next()) |key| {
+                if (self.banned_ips.get(key.*).?.source == source) {
+                    target = key.*;
+                    break;
+                }
             }
-        }
-        for (to_remove.items) |key| {
+            const key = target orelse break;
             if (self.banned_ips.fetchRemove(key)) |kv| {
                 if (kv.value.reason) |r| self.allocator.free(r);
             }
@@ -810,6 +814,30 @@ test "clearSource removes only ipfilter entries" {
     // ipfilter CIDR should be gone
     const in_ipfilter_range = net.Address.parseIp4("10.0.0.1", 0) catch unreachable;
     try std.testing.expect(!bl.isBanned(in_ipfilter_range));
+}
+
+test "clearSource removes every matching ban even without memory" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var bl = BanList.init(failing.allocator());
+    defer bl.deinit();
+
+    const ipfilter = BanList.parseIpStr("10.0.0.1").?;
+    const manual = BanList.parseIpStr("10.0.0.2").?;
+    _ = try bl.banIp(ipfilter, "ipfilter reason", .ipfilter);
+    _ = try bl.banIp(manual, "manual reason", .manual);
+    try bl.banCidr("172.16.0.0/12", .ipfilter);
+    try bl.banCidr("192.168.0.0/16", .manual);
+
+    // No allocation at all: `clearSource` must clear every ipfilter ban and
+    // keep every manual one, even when the allocator refuses everything.
+    failing.fail_index = failing.alloc_index;
+    bl.clearSource(.ipfilter);
+    failing.fail_index = std.math.maxInt(usize);
+
+    try std.testing.expect(!bl.isBanned(ipfilter));
+    try std.testing.expect(bl.isBanned(manual));
+    try std.testing.expect(!bl.isBanned(BanList.parseIpStr("172.16.0.1").?));
+    try std.testing.expect(bl.isBanned(BanList.parseIpStr("192.168.0.1").?));
 }
 
 test "generation increments on mutation" {
