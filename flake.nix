@@ -128,18 +128,39 @@
           # the immutable downloaded package archives in ~/.cache/zig/p/.
           # Leave ZIG_LOCAL_CACHE_DIR unset so each worktree keeps its own
           # persistent `.zig-cache` (avoiding cross-worktree lock contention and
-          # midnight cold wipes).
+          # midnight cold wipes). VARUNA_SHARED_ZIG_CACHE=1 opts into a sharded
+          # shared local cache, mirroring ZIG_GLOBAL_CACHE_DIR.
           zigCacheHook = ''
+            # mkShell prepends a dummy `-rpath $out/lib` to NIX_LDFLAGS. Strip
+            # only that exact pair, keeping every other flag (including other
+            # -rpath entries and -L paths) intact.
+            if [ -n "''${out:-}" ] && [ -n "''${NIX_LDFLAGS:-}" ]; then
+              dummy_rpath="-rpath $out/lib"
+              case "$NIX_LDFLAGS" in
+                "$dummy_rpath")
+                  NIX_LDFLAGS=""
+                  ;;
+                "$dummy_rpath "*)
+                  NIX_LDFLAGS="''${NIX_LDFLAGS#"$dummy_rpath" }"
+                  NIX_LDFLAGS="''${NIX_LDFLAGS# }"
+                  ;;
+              esac
+              unset dummy_rpath
+            fi
+            zig_cache_root="''${XDG_CACHE_HOME:-$HOME/.cache}"
+            zig_store_id=$(basename "${zig}")
             if [ -z "''${ZIG_GLOBAL_CACHE_DIR:-}" ]; then
-              zig_cache_root="''${XDG_CACHE_HOME:-$HOME/.cache}"
-              zig_store_id=$(basename "${zig}")
               export ZIG_GLOBAL_CACHE_DIR="$zig_cache_root/varuna-zig-global/$zig_store_id"
               mkdir -p "$zig_cache_root/zig/p" "$ZIG_GLOBAL_CACHE_DIR"
               if [ ! -e "$ZIG_GLOBAL_CACHE_DIR/p" ]; then
                 ln -s "$zig_cache_root/zig/p" "$ZIG_GLOBAL_CACHE_DIR/p"
               fi
-              unset zig_cache_root zig_store_id
             fi
+            if [ "''${VARUNA_SHARED_ZIG_CACHE:-0}" = "1" ] && [ -z "''${ZIG_LOCAL_CACHE_DIR:-}" ]; then
+              export ZIG_LOCAL_CACHE_DIR="$zig_cache_root/varuna-zig-local/$zig_store_id"
+              mkdir -p "$ZIG_LOCAL_CACHE_DIR"
+            fi
+            unset zig_cache_root zig_store_id
           '';
         in
         {

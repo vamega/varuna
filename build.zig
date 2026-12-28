@@ -2251,14 +2251,23 @@ fn addLlhttp(mod: *std.Build.Module, llhttp_target: LlhttpTarget, bindings: *std
 }
 
 /// Zig declarations for `src/c_headers/<name>.h`, made from the headers of the target.
+///
+/// The wrapper is embedded into a generated file with a distinct name
+/// (`varuna-<name>.h`), so that no include search path can make it include
+/// itself. Wrappers in `src/c_headers/` must only use angle-bracket `<...>`
+/// includes, never quoted sibling `"..."` includes.
 fn translateHeader(
     b: *std.Build,
-    name: []const u8,
+    comptime name: []const u8,
     target: std.Build.ResolvedTarget,
     optimize: std.lang.Optimize,
 ) *std.Build.Step.TranslateC {
+    const header = b.addWriteFiles().add(
+        "varuna-" ++ name ++ ".h",
+        @embedFile("src/c_headers/" ++ name ++ ".h"),
+    );
     return b.addTranslateC(.{
-        .root_source_file = b.path(b.fmt("src/c_headers/{s}.h", .{name})),
+        .root_source_file = header,
         .target = target,
         .optimize = optimize,
     });
