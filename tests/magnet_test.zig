@@ -959,6 +959,7 @@ test "a peer that gave the metadata over uTP is dialed over uTP first for the do
     for (0..patience) |_| {
         if (w.session().torrent_id_in_shared != null) break;
         try w.tick();
+        try seed.submitTimeout(100 * std.time.ns_per_ms);
         try seed.tick();
     } else return error.TestTimedOut;
 
@@ -975,6 +976,7 @@ test "a peer that gave the metadata over uTP is dialed over uTP first for the do
     for (0..patience) |_| {
         if ((try w.stats()).peers_connected > 0) break;
         try w.tick();
+        try seed.submitTimeout(100 * std.time.ns_per_ms);
         try seed.tick();
     } else return error.TestTimedOut;
 }
