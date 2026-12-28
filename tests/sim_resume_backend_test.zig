@@ -309,17 +309,23 @@ test "SimResumeBackend: share limits roundtrip + defaults" {
     const def = db.loadShareLimits(info_hash);
     try testing.expectEqual(@as(f64, -2.0), def.ratio_limit);
     try testing.expectEqual(@as(i64, -2), def.seeding_time_limit);
+    try testing.expectEqual(@as(i64, -2), def.inactive_seeding_time_limit);
+    try testing.expectEqual(varuna.share_limit_action.ShareLimitAction.default, def.share_limit_action);
     try testing.expectEqual(@as(i64, 0), def.completion_on);
 
-    try db.saveShareLimits(info_hash, 2.5, 120, 1711900000);
+    try db.saveShareLimits(info_hash, 2.5, 120, 45, 1711900000, .remove_with_content);
     const loaded = db.loadShareLimits(info_hash);
     try testing.expectEqual(@as(f64, 2.5), loaded.ratio_limit);
     try testing.expectEqual(@as(i64, 120), loaded.seeding_time_limit);
+    try testing.expectEqual(@as(i64, 45), loaded.inactive_seeding_time_limit);
+    try testing.expectEqual(varuna.share_limit_action.ShareLimitAction.remove_with_content, loaded.share_limit_action);
     try testing.expectEqual(@as(i64, 1711900000), loaded.completion_on);
 
     try db.clearShareLimits(info_hash);
     const cleared = db.loadShareLimits(info_hash);
     try testing.expectEqual(@as(f64, -2.0), cleared.ratio_limit);
+    try testing.expectEqual(@as(i64, -2), cleared.inactive_seeding_time_limit);
+    try testing.expectEqual(varuna.share_limit_action.ShareLimitAction.default, cleared.share_limit_action);
 }
 
 // ── Info hash v2 ───────────────────────────────────────────
@@ -485,7 +491,7 @@ test "SimResumeBackend: clearTorrent cascades across every torrent-keyed table" 
     try db.saveTorrentCategory(info_hash, "movies");
     try db.saveTorrentTag(info_hash, "tag-a");
     try db.saveRateLimits(info_hash, 100, 200);
-    try db.saveShareLimits(info_hash, 1.5, 30, 1234);
+    try db.saveShareLimits(info_hash, 1.5, 30, 25, 1234, .remove);
     try db.saveInfoHashV2(info_hash, v2);
     try db.saveTrackerOverride(info_hash, "https://tracker/announce", 0, "add", null);
     try db.saveQueuePosition(info_hash_hex, 7);
@@ -535,7 +541,7 @@ test "SimResumeBackend: commit_failure_probability 1.0 forces every write to fai
     try testing.expectError(error.SqliteCommitFailed, db.saveTransferStats(info_hash, .{ .total_uploaded = 1, .total_downloaded = 2 }));
     try testing.expectError(error.SqliteCommitFailed, db.saveCategory("c", "/p"));
     try testing.expectError(error.SqliteCommitFailed, db.saveRateLimits(info_hash, 1, 2));
-    try testing.expectError(error.SqliteCommitFailed, db.saveShareLimits(info_hash, 1.0, 60, 0));
+    try testing.expectError(error.SqliteCommitFailed, db.saveShareLimits(info_hash, 1.0, 60, 30, 0, .stop));
     try testing.expectError(error.SqliteCommitFailed, db.saveQueuePosition(@as([40]u8, @splat('a')), 0));
 }
 

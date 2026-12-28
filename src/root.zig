@@ -9,6 +9,7 @@ pub const io = @import("io/root.zig");
 pub const rpc = @import("rpc/root.zig");
 pub const net = @import("net/root.zig");
 pub const runtime = @import("runtime/root.zig");
+pub const share_limit_action = @import("share_limit_action.zig");
 pub const sim = @import("sim/root.zig");
 pub const importer = @import("tools/importer.zig");
 pub const storage = @import("storage/root.zig");
@@ -38,6 +39,7 @@ test {
     _ = net;
     _ = rpc;
     _ = runtime;
+    _ = share_limit_action;
     _ = sim;
     _ = storage;
     _ = torrent;

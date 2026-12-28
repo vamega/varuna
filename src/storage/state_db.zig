@@ -2,6 +2,7 @@ const std = @import("std");
 const Clock = @import("../runtime/clock.zig").Clock;
 const sqlite = @import("sqlite3.zig");
 const Bitfield = @import("../bitfield.zig").Bitfield;
+const ShareLimitAction = @import("../share_limit_action.zig").ShareLimitAction;
 
 /// Persistent resume state. The daemon uses `ResumeDb`, which is
 /// `ResumeDbOf(SqliteBackend)` — backed by SQLite (see `SqliteBackend`).
@@ -52,6 +53,10 @@ pub const ShareLimits = struct {
     ratio_limit: f64 = -2.0,
     /// -2 = use global, -1 = no limit, >=0 = specific minutes limit.
     seeding_time_limit: i64 = -2,
+    /// -2 = use global, -1 = no limit, >=0 = specific inactive minutes limit.
+    inactive_seeding_time_limit: i64 = -2,
+    /// Per-torrent action at a share limit; `.default` uses the global one.
+    share_limit_action: ShareLimitAction = .default,
     /// Timestamp when the torrent completed downloading. 0 = not yet.
     completion_on: i64 = 0,
 };
@@ -285,7 +290,7 @@ test "resume db clear torrent removes auxiliary state" {
     try db.saveTorrentCategory(info_hash, "movies");
     try db.saveTorrentTag(info_hash, "tag-a");
     try db.saveRateLimits(info_hash, 100, 200);
-    try db.saveShareLimits(info_hash, 1.5, 30, 1234);
+    try db.saveShareLimits(info_hash, 1.5, 30, 25, 1234, .remove_with_content);
     try db.saveInfoHashV2(info_hash, v2_hash);
     try db.saveTrackerOverride(info_hash, "https://tracker.example/announce", 0, "add", null);
     try db.saveQueuePosition(info_hash_hex, 7);
@@ -313,6 +318,8 @@ test "resume db clear torrent removes auxiliary state" {
     const share = db.loadShareLimits(info_hash);
     try std.testing.expectEqual(@as(f64, -2.0), share.ratio_limit);
     try std.testing.expectEqual(@as(i64, -2), share.seeding_time_limit);
+    try std.testing.expectEqual(@as(i64, -2), share.inactive_seeding_time_limit);
+    try std.testing.expectEqual(ShareLimitAction.default, share.share_limit_action);
     try std.testing.expectEqual(@as(i64, 0), share.completion_on);
 
     try std.testing.expectEqual(@as(?[32]u8, null), db.loadInfoHashV2(info_hash));
@@ -737,26 +744,34 @@ test "resume db save and load share limits" {
     const default_limits = db.loadShareLimits(info_hash);
     try std.testing.expect(default_limits.ratio_limit == -2.0);
     try std.testing.expectEqual(@as(i64, -2), default_limits.seeding_time_limit);
+    try std.testing.expectEqual(@as(i64, -2), default_limits.inactive_seeding_time_limit);
+    try std.testing.expectEqual(ShareLimitAction.default, default_limits.share_limit_action);
     try std.testing.expectEqual(@as(i64, 0), default_limits.completion_on);
 
     // Save custom limits
-    try db.saveShareLimits(info_hash, 2.5, 120, 1711900000);
+    try db.saveShareLimits(info_hash, 2.5, 120, 45, 1711900000, .remove_with_content);
 
     const loaded = db.loadShareLimits(info_hash);
     try std.testing.expect(loaded.ratio_limit == 2.5);
     try std.testing.expectEqual(@as(i64, 120), loaded.seeding_time_limit);
+    try std.testing.expectEqual(@as(i64, 45), loaded.inactive_seeding_time_limit);
+    try std.testing.expectEqual(ShareLimitAction.remove_with_content, loaded.share_limit_action);
     try std.testing.expectEqual(@as(i64, 1711900000), loaded.completion_on);
 
     // Upsert (update existing)
-    try db.saveShareLimits(info_hash, -1.0, -1, 1711900000);
+    try db.saveShareLimits(info_hash, -1.0, -1, -1, 1711900000, .enable_super_seeding);
     const updated = db.loadShareLimits(info_hash);
     try std.testing.expect(updated.ratio_limit == -1.0);
     try std.testing.expectEqual(@as(i64, -1), updated.seeding_time_limit);
+    try std.testing.expectEqual(@as(i64, -1), updated.inactive_seeding_time_limit);
+    try std.testing.expectEqual(ShareLimitAction.enable_super_seeding, updated.share_limit_action);
 
     // Clear
     try db.clearShareLimits(info_hash);
     const cleared = db.loadShareLimits(info_hash);
     try std.testing.expect(cleared.ratio_limit == -2.0);
+    try std.testing.expectEqual(@as(i64, -2), cleared.inactive_seeding_time_limit);
+    try std.testing.expectEqual(ShareLimitAction.default, cleared.share_limit_action);
 }
 
 test "resume db ipfilter config persistence" {

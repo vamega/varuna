@@ -192,7 +192,7 @@ const Model = struct {
                     inline for (.{ "category", "tags", "trackers" }) |name| {
                         if (@field(add.torrent, name).len == 0) @field(entry.torrent, name) = @field(old.torrent, name);
                     }
-                    inline for (.{ "dl_limit", "ul_limit", "ratio_limit", "seeding_time_limit", "completed_on" }) |name| {
+                    inline for (.{ "dl_limit", "ul_limit", "ratio_limit", "seeding_time_limit", "inactive_seeding_time_limit", "share_limit_action", "completed_on" }) |name| {
                         if (@field(add.torrent, name) == @field(default, name)) @field(entry.torrent, name) = @field(old.torrent, name);
                     }
                 }

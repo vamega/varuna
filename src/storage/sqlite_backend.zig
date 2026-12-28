@@ -18,6 +18,7 @@ const Bitfield = @import("../bitfield.zig").Bitfield;
 const PieceSets = @import("piece_sets.zig").PieceSets;
 const schema = @import("schema.zig");
 const state_db = @import("state_db.zig");
+const ShareLimitAction = @import("../share_limit_action.zig").ShareLimitAction;
 
 pub const SqliteBackend = struct {
     // Backend-local re-exports of the file-level resume DB types so
@@ -449,21 +450,27 @@ pub const SqliteBackend = struct {
     // ── Share limit persistence ────────────────────────────
 
     /// Save per-torrent share limits (upsert).
-    pub fn saveShareLimits(self: *SqliteBackend, info_hash: [20]u8, ratio_limit: f64, seeding_time_limit: i64, completion_on: i64) !void {
+    pub fn saveShareLimits(self: *SqliteBackend, info_hash: [20]u8, ratio_limit: f64, seeding_time_limit: i64, inactive_seeding_time_limit: i64, completion_on: i64, share_limit_action: ShareLimitAction) !void {
         const stmt = try self.execOneShot(
-            "INSERT INTO share_limits (info_hash, ratio_limit, seeding_time_limit, completion_on) VALUES (?1, ?2, ?3, ?4) " ++
-                "ON CONFLICT(info_hash) DO UPDATE SET ratio_limit = ?2, seeding_time_limit = ?3, completion_on = ?4",
+            "INSERT INTO share_limits (info_hash, ratio_limit, seeding_time_limit, completion_on, inactive_seeding_time_limit, share_limit_action) " ++
+                "VALUES (?1, ?2, ?3, ?4, ?5, ?6) " ++
+                "ON CONFLICT(info_hash) DO UPDATE SET ratio_limit = ?2, seeding_time_limit = ?3, completion_on = ?4, " ++
+                "inactive_seeding_time_limit = ?5, share_limit_action = ?6",
         );
         _ = sqlite.sqlite3_bind_blob(stmt, 1, &info_hash, 20, sqlite.SQLITE_TRANSIENT);
         _ = sqlite.sqlite3_bind_double(stmt, 2, ratio_limit);
         _ = sqlite.sqlite3_bind_int64(stmt, 3, @intCast(seeding_time_limit));
         _ = sqlite.sqlite3_bind_int64(stmt, 4, @intCast(completion_on));
+        _ = sqlite.sqlite3_bind_int64(stmt, 5, @intCast(inactive_seeding_time_limit));
+        _ = sqlite.sqlite3_bind_int64(stmt, 6, @backingInt(share_limit_action));
         try stepAndFinalize(stmt);
     }
 
     /// Load per-torrent share limits. Returns defaults if not set.
     pub fn loadShareLimits(self: *SqliteBackend, info_hash: [20]u8) ShareLimits {
-        const stmt = self.execOneShot("SELECT ratio_limit, seeding_time_limit, completion_on FROM share_limits WHERE info_hash = ?1") catch return .{};
+        const stmt = self.execOneShot(
+            "SELECT ratio_limit, seeding_time_limit, completion_on, inactive_seeding_time_limit, share_limit_action FROM share_limits WHERE info_hash = ?1",
+        ) catch return .{};
         defer _ = sqlite.sqlite3_finalize(stmt);
         _ = sqlite.sqlite3_bind_blob(stmt, 1, &info_hash, 20, sqlite.SQLITE_TRANSIENT);
 
@@ -472,6 +479,8 @@ pub const SqliteBackend = struct {
                 .ratio_limit = sqlite.sqlite3_column_double(stmt, 0),
                 .seeding_time_limit = sqlite.sqlite3_column_int64(stmt, 1),
                 .completion_on = sqlite.sqlite3_column_int64(stmt, 2),
+                .inactive_seeding_time_limit = sqlite.sqlite3_column_int64(stmt, 3),
+                .share_limit_action = std.enums.fromInt(ShareLimitAction, sqlite.sqlite3_column_int64(stmt, 4)) orelse .default,
             };
         }
         return .{};

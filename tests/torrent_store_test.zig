@@ -97,6 +97,7 @@ const full: Torrent = .{
     .file_priorities = &.{ 0, 1, 6, 7 },
     .seeding_time = 77,
     .active_time = 88,
+    .inactive_seeding_time = 66,
     .last_activity = 1_700_000_050,
     .dht_searched_on = 1_700_000_060,
     .category = "films \xff",
@@ -105,6 +106,8 @@ const full: Torrent = .{
     .ul_limit = 2000,
     .ratio_limit = 1.25,
     .seeding_time_limit = 60,
+    .inactive_seeding_time_limit = 45,
+    .share_limit_action = .remove_with_content,
     .trackers = &.{
         .{ .url = "http://new/announce", .tier = 0, .action = "edit", .orig_url = "http://old/announce" },
         .{ .url = "udp://added", .tier = 3, .action = "add", .orig_url = null },
@@ -145,10 +148,13 @@ test "saved preferences merge sparse patches and survive reopening the database"
             .up_limit = std.math.maxInt(u64),
             .save_path = "/files/\xff",
             .current_network_interface = "",
+            .max_inactive_seeding_time_enabled = true,
+            .max_inactive_seeding_time = 12,
             .queueing_enabled = true,
         }, &first) } });
         const ticket = try writer.submit(.{ .preferences = .{ .rows = try preferences.encode(arena, .{
             .dl_limit = 0,
+            .max_inactive_seeding_time = -1,
             .queueing_enabled = false,
         }, &second) } });
         writer.flush();
@@ -163,6 +169,8 @@ test "saved preferences merge sparse patches and survive reopening the database"
         .up_limit = std.math.maxInt(u64),
         .save_path = "/files/\xff",
         .current_network_interface = "",
+        .max_inactive_seeding_time_enabled = true,
+        .max_inactive_seeding_time = -1,
         .queueing_enabled = false,
     }, try store.loadPreferences(arena));
 }
@@ -376,6 +384,7 @@ test "a damaged torrent is reported and does not stop the others" {
         .{ .sql = "UPDATE torrent_metainfo SET bytes = x''", .field = "metainfo" },
         .{ .sql = "UPDATE rate_limits SET dl_limit = -1", .field = "dl_limit" },
         .{ .sql = "UPDATE share_limits SET ratio_limit = 'x'", .field = "ratio_limit" },
+        .{ .sql = "UPDATE share_limits SET share_limit_action = 9", .field = "share_limit_action" },
         .{ .sql = "UPDATE torrent_categories SET category = x'01'", .field = "category" },
         .{ .sql = "UPDATE torrent_tags SET tag = CAST(tag AS BLOB)", .field = "tags" },
         .{ .sql = "UPDATE tracker_overrides SET tier = 9999999999", .field = "trackers" },
@@ -430,7 +439,7 @@ test "a database from before torrents were kept opens with its data" {
     );
     var store = try TorrentStore.open(fixture.path);
     defer store.close();
-    try testing.expectEqual(7, try fixture.number("PRAGMA user_version"));
+    try testing.expectEqual(8, try fixture.number("PRAGMA user_version"));
     try testing.expectEqual(0, (try store.list(arena)).len);
 
     // That version forgot the torrents, so the user adds them again. Their
@@ -485,6 +494,9 @@ test "DHT searches are saved, also in a database from before that" {
         \\ALTER TABLE torrents DROP COLUMN download_path;
         \\ALTER TABLE torrents DROP COLUMN final_path;
         \\ALTER TABLE torrents DROP COLUMN active_time;
+        \\ALTER TABLE torrents DROP COLUMN inactive_seeding_time;
+        \\ALTER TABLE share_limits DROP COLUMN inactive_seeding_time_limit;
+        \\ALTER TABLE share_limits DROP COLUMN share_limit_action;
         \\ALTER TABLE pending_deletions DROP COLUMN exclusive_paths;
         \\DROP TABLE suspect_files;
         \\DROP TABLE daemon_preferences;
@@ -510,6 +522,9 @@ test "an older database keeps its seeding time as the active time lower bound" {
     }
     try fixture.sql(
         \\ALTER TABLE torrents DROP COLUMN active_time;
+        \\ALTER TABLE torrents DROP COLUMN inactive_seeding_time;
+        \\ALTER TABLE share_limits DROP COLUMN inactive_seeding_time_limit;
+        \\ALTER TABLE share_limits DROP COLUMN share_limit_action;
         \\UPDATE torrents SET seeding_time = 77;
         \\PRAGMA user_version = 6;
     );
@@ -522,6 +537,32 @@ test "an older database keeps its seeding time as the active time lower bound" {
     try store.apply(&.{.{ .update = .{ .info_hash = hash(1), .patch = .{ .active_time = 90 } } }});
     loaded = try store.load(arena, hash(1));
     try testing.expectEqual(90, loaded.active_time);
+}
+
+test "an older database gains inactive seeding columns with defaults" {
+    var fixture = try Fixture.init();
+    defer fixture.deinit();
+    {
+        var store = try TorrentStore.open(fixture.path);
+        defer store.close();
+        try store.apply(&.{add(full)});
+    }
+    try fixture.sql(
+        \\ALTER TABLE torrents DROP COLUMN inactive_seeding_time;
+        \\ALTER TABLE share_limits DROP COLUMN inactive_seeding_time_limit;
+        \\ALTER TABLE share_limits DROP COLUMN share_limit_action;
+        \\PRAGMA user_version = 7;
+    );
+    var store = try TorrentStore.open(fixture.path);
+    defer store.close();
+    const arena = fixture.arena.allocator();
+    const loaded = try store.load(arena, full.info_hash);
+    try testing.expectEqual(@as(f64, 1.25), loaded.ratio_limit);
+    try testing.expectEqual(@as(i64, 60), loaded.seeding_time_limit);
+    try testing.expectEqual(@as(i64, -2), loaded.inactive_seeding_time_limit);
+    try testing.expectEqual(varuna.share_limit_action.ShareLimitAction.default, loaded.share_limit_action);
+    try testing.expectEqual(@as(i64, 0), loaded.inactive_seeding_time);
+    try testing.expectEqual(@as(i64, 8), try fixture.number("PRAGMA user_version"));
 }
 
 test "a database from a newer varuna is refused and left alone" {

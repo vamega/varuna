@@ -18,6 +18,7 @@ const schema = @import("schema.zig");
 const state_db = @import("state_db.zig");
 const Bitfield = @import("../bitfield.zig").Bitfield;
 const preferences = @import("../daemon/preferences.zig");
+const ShareLimitAction = @import("../share_limit_action.zig").ShareLimitAction;
 
 pub const InfoHash = [20]u8;
 pub const TrackerOverride = state_db.TrackerOverride;
@@ -84,6 +85,8 @@ pub const Torrent = struct {
     seeding_time: i64 = 0,
     /// Monotonic seconds while running, at the last stop.
     active_time: i64 = 0,
+    /// Monotonic seconds while seeding without payload upload, at the last stop.
+    inactive_seeding_time: i64 = 0,
     last_activity: i64 = 0,
     /// Wall-clock seconds, or 0 for never.
     dht_searched_on: i64 = 0,
@@ -94,6 +97,8 @@ pub const Torrent = struct {
     ul_limit: u64 = 0,
     ratio_limit: f64 = -2,
     seeding_time_limit: i64 = -2,
+    inactive_seeding_time_limit: i64 = -2,
+    share_limit_action: ShareLimitAction = .default,
     trackers: []const TrackerOverride = &.{},
 
     /// Whether some data may exist only in the page cache, so that a check must
@@ -125,6 +130,7 @@ pub const Patch = struct {
     file_priorities: ?[]const u8 = null,
     seeding_time: ?i64 = null,
     active_time: ?i64 = null,
+    inactive_seeding_time: ?i64 = null,
     last_activity: ?i64 = null,
     dht_searched_on: ?i64 = null,
 
@@ -135,6 +141,8 @@ pub const Patch = struct {
     ul_limit: ?u64 = null,
     ratio_limit: ?f64 = null,
     seeding_time_limit: ?i64 = null,
+    inactive_seeding_time_limit: ?i64 = null,
+    share_limit_action: ?ShareLimitAction = null,
     completed_on: ?i64 = null,
     /// Replaces all tracker changes.
     trackers: ?[]const TrackerOverride = null,
@@ -143,11 +151,11 @@ pub const Patch = struct {
 /// The fields that are columns of `torrents` and can change. They have the same
 /// name in the table, in `Torrent` and in `Patch`.
 const columns = [_][:0]const u8{
-    "name",                "save_path",             "move_target",   "run_state",
-    "error_message",       "needs_recheck",         "files_created", "unverified_pieces",
-    "sequential_download", "first_last_piece_prio", "super_seeding", "file_priorities",
-    "seeding_time",        "active_time",           "last_activity", "dht_searched_on",
-    "unchecked_pieces",    "download_path",         "final_path",
+    "name",                "save_path",             "move_target",           "run_state",
+    "error_message",       "needs_recheck",         "files_created",         "unverified_pieces",
+    "sequential_download", "first_last_piece_prio", "super_seeding",         "file_priorities",
+    "seeding_time",        "active_time",           "inactive_seeding_time", "last_activity",
+    "dht_searched_on",     "unchecked_pieces",      "download_path",         "final_path",
 };
 
 fn isBlob(comptime column: []const u8) bool {
@@ -453,6 +461,8 @@ pub const TorrentStore = struct {
             torrent.ratio_limit = try self.column(rows, 0, f64, "ratio_limit");
             torrent.seeding_time_limit = try self.column(rows, 1, i64, "seeding_time_limit");
             torrent.completed_on = try self.column(rows, 2, i64, "completed_on");
+            torrent.inactive_seeding_time_limit = try self.column(rows, 3, i64, "inactive_seeding_time_limit");
+            torrent.share_limit_action = try self.column(rows, 4, ShareLimitAction, "share_limit_action");
         }
     }
 
@@ -538,6 +548,7 @@ pub const TorrentStore = struct {
                 else => self.damaged(field),
             },
             RunState => std.enums.fromInt(RunState, rows.int(index)) orelse self.damaged(field),
+            ShareLimitAction => std.enums.fromInt(ShareLimitAction, rows.int(index)) orelse self.damaged(field),
             i64, u64, u32 => std.math.cast(T, rows.int(index)) orelse self.damaged(field),
             else => comptime unreachable,
         };
@@ -647,7 +658,7 @@ pub const TorrentStore = struct {
         if (torrent.category.len > 0) patch.category = torrent.category;
         if (torrent.tags.len > 0) patch.tags = torrent.tags;
         if (torrent.trackers.len > 0) patch.trackers = torrent.trackers;
-        inline for (.{ "dl_limit", "ul_limit", "ratio_limit", "seeding_time_limit", "completed_on" }) |name| {
+        inline for (.{ "dl_limit", "ul_limit", "ratio_limit", "seeding_time_limit", "inactive_seeding_time_limit", "share_limit_action", "completed_on" }) |name| {
             if (@field(torrent, name) != @field(default, name)) @field(patch, name) = @field(torrent, name);
         }
         try self.patchTorrent(torrent.info_hash, patch);
@@ -685,8 +696,17 @@ pub const TorrentStore = struct {
         if (patch.dl_limit != null or patch.ul_limit != null) {
             try self.run(.set_rate_limits, .{ info_hash, patch.dl_limit, patch.ul_limit });
         }
-        if (patch.ratio_limit != null or patch.seeding_time_limit != null or patch.completed_on != null) {
-            try self.run(.set_share_limits, .{ info_hash, patch.ratio_limit, patch.seeding_time_limit, patch.completed_on });
+        if (patch.ratio_limit != null or patch.seeding_time_limit != null or
+            patch.inactive_seeding_time_limit != null or patch.share_limit_action != null or patch.completed_on != null)
+        {
+            try self.run(.set_share_limits, .{
+                info_hash,
+                patch.ratio_limit,
+                patch.seeding_time_limit,
+                patch.completed_on,
+                patch.inactive_seeding_time_limit,
+                patch.share_limit_action,
+            });
         }
         if (patch.trackers) |trackers| {
             try self.run(.delete_trackers, .{info_hash});
@@ -798,6 +818,7 @@ fn bind(stmt: *sqlite.Stmt, index: c_int, value: anytype) sqlite.Error!void {
         f64 => sqlite.sqlite3_bind_double(stmt, index, value),
         bool => sqlite.sqlite3_bind_int(stmt, index, @intFromBool(value)),
         RunState => sqlite.sqlite3_bind_int(stmt, index, @backingInt(value)),
+        ShareLimitAction => sqlite.sqlite3_bind_int(stmt, index, @backingInt(value)),
         // SQLite has no unsigned type. No limit or total comes near the end.
         i64, u64 => sqlite.sqlite3_bind_int64(stmt, index, std.math.cast(i64, value) orelse std.math.maxInt(i64)),
         @TypeOf(null) => sqlite.SQLITE_OK,
@@ -915,7 +936,7 @@ const Query = enum {
             .load_category => "SELECT category FROM torrent_categories WHERE info_hash = ?1",
             .load_tags => "SELECT tag FROM torrent_tags WHERE info_hash = ?1 ORDER BY tag",
             .load_rate_limits => "SELECT dl_limit, ul_limit FROM rate_limits WHERE info_hash = ?1",
-            .load_share_limits => "SELECT ratio_limit, seeding_time_limit, completion_on FROM share_limits WHERE info_hash = ?1",
+            .load_share_limits => "SELECT ratio_limit, seeding_time_limit, completion_on, inactive_seeding_time_limit, share_limit_action FROM share_limits WHERE info_hash = ?1",
             .load_trackers => "SELECT url, tier, action, orig_url FROM tracker_overrides WHERE info_hash = ?1 ORDER BY tier, url",
             .load_stats => "SELECT total_uploaded, total_downloaded, total_wasted FROM transfer_stats WHERE info_hash = ?1",
             .pending_deletions => "SELECT id, info_hash, save_path, metainfo, exclusive_paths FROM pending_deletions ORDER BY id",
@@ -938,10 +959,12 @@ const Query = enum {
             .set_rate_limits => "INSERT INTO rate_limits (info_hash, dl_limit, ul_limit) " ++
                 "VALUES (?1, COALESCE(?2, 0), COALESCE(?3, 0)) ON CONFLICT (info_hash) DO UPDATE SET " ++
                 "dl_limit = COALESCE(?2, dl_limit), ul_limit = COALESCE(?3, ul_limit)",
-            .set_share_limits => "INSERT INTO share_limits (info_hash, ratio_limit, seeding_time_limit, completion_on) " ++
-                "VALUES (?1, COALESCE(?2, -2.0), COALESCE(?3, -2), COALESCE(?4, 0)) ON CONFLICT (info_hash) DO UPDATE SET " ++
-                "ratio_limit = COALESCE(?2, ratio_limit), seeding_time_limit = COALESCE(?3, seeding_time_limit), " ++
-                "completion_on = COALESCE(?4, completion_on)",
+            .set_share_limits => "INSERT INTO share_limits (info_hash, ratio_limit, seeding_time_limit, completion_on, inactive_seeding_time_limit, share_limit_action) " ++
+                "VALUES (?1, COALESCE(?2, -2.0), COALESCE(?3, -2), COALESCE(?4, 0), COALESCE(?5, -2), COALESCE(?6, 0)) " ++
+                "ON CONFLICT (info_hash) DO UPDATE SET ratio_limit = COALESCE(?2, ratio_limit), " ++
+                "seeding_time_limit = COALESCE(?3, seeding_time_limit), completion_on = COALESCE(?4, completion_on), " ++
+                "inactive_seeding_time_limit = COALESCE(?5, inactive_seeding_time_limit), " ++
+                "share_limit_action = COALESCE(?6, share_limit_action)",
             .add_tracker => "INSERT OR REPLACE INTO tracker_overrides (info_hash, url, tier, action, orig_url) VALUES (?1, ?2, ?3, ?4, ?5)",
             .save_category => "INSERT OR REPLACE INTO categories (name, save_path) VALUES (?1, ?2)",
             .remove_category => "DELETE FROM categories WHERE name = ?1",

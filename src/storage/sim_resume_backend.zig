@@ -22,6 +22,7 @@ const Clock = @import("../runtime/clock.zig").Clock;
 const state_db = @import("state_db.zig");
 const sync = @import("sync_compat");
 const Bitfield = @import("../bitfield.zig").Bitfield;
+const ShareLimitAction = @import("../share_limit_action.zig").ShareLimitAction;
 
 pub const SimResumeBackend = struct {
     // Re-exports for parity with `SqliteBackend.<Type>` access shape and
@@ -669,7 +670,7 @@ pub const SimResumeBackend = struct {
 
     // ── Share limits ──────────────────────────────────────
 
-    pub fn saveShareLimits(self: *SimResumeBackend, info_hash: [20]u8, ratio_limit: f64, seeding_time_limit: i64, completion_on: i64) !void {
+    pub fn saveShareLimits(self: *SimResumeBackend, info_hash: [20]u8, ratio_limit: f64, seeding_time_limit: i64, inactive_seeding_time_limit: i64, completion_on: i64, share_limit_action: ShareLimitAction) !void {
         self.mutex.lock();
         defer self.mutex.unlock();
         if (self.shouldCommitFault()) return error.SqliteCommitFailed;
@@ -677,7 +678,9 @@ pub const SimResumeBackend = struct {
         try self.share_limits.put(self.allocator, info_hash, .{
             .ratio_limit = ratio_limit,
             .seeding_time_limit = seeding_time_limit,
+            .inactive_seeding_time_limit = inactive_seeding_time_limit,
             .completion_on = completion_on,
+            .share_limit_action = share_limit_action,
         });
     }
 
