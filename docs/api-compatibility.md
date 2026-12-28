@@ -10,9 +10,9 @@ See the [native API use cases](native-api.md) for richer workflows and
 ## What Was Tested
 
 `zig build test-api-compat` starts varuna and `qbittorrent-nox`, drives both with the same client, and compares what the client sees. Run it in `nix develop .#performance-tools`; without `qbittorrent-nox` or the Python library it prints `SKIPPED`. Nothing leaves the loopback interface.
+See the [5.3.2 upgrade report](../progress-reports/2026-12-28-qbittorrent-532-compatibility.md) for implementation notes and validation.
 
-- Last run against the currently pinned Nix shell package: **qBittorrent 5.1.4 (WebAPI 2.11.4)** with `qbittorrent-api` 2025.11.1. Varuna currently reports `v5.1.4` / `2.11.4` to match that tested baseline.
-- **Target comparison release:** **qBittorrent 5.3.2**. Upgrading to 5.3.2 requires bumping `qbittorrent-nox` in `flake.lock`, running `zig build test-api-compat` against 5.3.2, adopting the 5.3.x response changes together, and then bumping `/api/v2/app/version` and `/api/v2/app/webapiVersion` together.
+- Last run: **qBittorrent 5.3.2 (WebAPI 2.16.2)** with `qbittorrent-api` 2026.11.0. The performance shell pins this release, and Varuna reports `v5.3.2` / `2.16.2`.
 - The client is `scripts/api_compat_client.py`. It uses the library, plus plain requests in the form that Sonarr, Radarr and qui send. Those three programs themselves were not run.
 - No torrent has peers in this check, so it does not compare transfer speeds, peer lists, or the change from download to seed. It does compare an existing file's `completed`, `downloaded`, `downloaded_session` and `ratio`. `zig build test-swarm` and `zig build test-qbittorrent` move real data.
 
@@ -28,6 +28,9 @@ The list is in `src/automation/api_compat.zig`. Any other difference fails the c
   `seeding_time`, `time_active`, `time_elapsed`) and the average speeds derived
   from them depend on when the two programs ran.
 - The `eta` of a seed does not predict its share limit.
+- qBittorrent reports failed resolved-address endpoints separately in
+  `has_other_announce_error` and tracker rows; Varuna stores announce outcomes
+  per tracker URL, not per DNS endpoint.
 - `setLocation` to a directory that cannot be created gives 200, and the daemon logs the error.
 - If a move ends halfway, the torrent gets the state `error`, and `error_msg` says how many files moved. `start` moves the rest, `setLocation` to the old folder undoes the move, and any other folder gives 409. Only varuna has this field, so the check ignores it.
 
@@ -48,7 +51,8 @@ The list is in `src/automation/api_compat.zig`. Any other difference fails the c
 - A saved torrent that this version cannot load is in the `error` state, and `error_msg` says why. A request to start, check or change it gives 409 `TorrentUnloadable`, except with `hashes=all`, which skips it. Only `torrents/delete` and the queue take it. `deleteFiles` leaves its files if varuna does not know for sure which they are.
 - `torrents/add` works at once after a `torrents/delete` with `deleteFiles`. The new torrent has the state `checkingDL` until the old files are gone, and only then uses the disk. It also waits if it is another torrent with files in the same folder. qBittorrent does not wait.
 - A magnet link that fetches its metadata. `zig build test-magnets` downloads from magnet links, also from and to qBittorrent.
-- Target release **qBittorrent 5.3.2** (5.3.x / WebAPI 2.16+) differs further from the current 5.1.4 baseline: login returns `204`, a wrong password returns `401`, a duplicate torrent returns `409`, and there are new fields for tracker errors and per-torrent share limit actions.
+- qBittorrent 5.3.2 returns `204` for successful login and tracker edits, `401` for wrong credentials, and `409` when an add request adds nothing. Varuna follows these response forms while its clients continue to accept legacy `200`/`Ok.` and `200`/`Fails.` replies.
+- Per-torrent `share_limit_action` is serialized in torrent info, properties, and sync deltas; it participates in the sync revision. `share_limits_mode` is reported as `Default`, because Varuna does not model alternative per-torrent modes.
 
 ## Implemented Endpoints
 
@@ -61,8 +65,8 @@ The list is in `src/automation/api_compat.zig`. Any other difference fails the c
 ### App
 | Endpoint | Status |
 |---|---|
-| `GET /api/v2/app/webapiVersion` | Full (returns `2.11.4` as plain text) |
-| `GET /api/v2/app/version` | Full (returns `v5.1.4`) |
+| `GET /api/v2/app/webapiVersion` | Full (returns `2.16.2` as plain text) |
+| `GET /api/v2/app/version` | Full (returns `v5.3.2`) |
 | `GET /api/v2/app/buildInfo` | Full |
 | `GET /api/v2/app/preferences` | Partial. Reports effective paths, interface, port, connection limits, encryption, DHT and transport settings. Unsupported fields can still be placeholders. |
 | `POST /api/v2/app/setPreferences` | Partial (form + JSON). See `Update` in `src/daemon/preferences.zig` for supported fields. |
@@ -124,7 +128,7 @@ See [implementation and test notes](../progress-reports/2026-12-25-webapi-status
 | `GET /api/v2/torrents/trackers` | Public and private [tracker rows](../progress-reports/2026-12-25-tracker-reporting.md) report per-URL tiers, outcomes, messages and counts. Also available with `torrents/info?includeTrackers=true`. |
 | `POST /api/v2/torrents/filePrio` | Full |
 | `POST /api/v2/torrents/setSequentialDownload` | Full |
-| `POST /api/v2/torrents/setShareLimits` | Requires `ratioLimit`, `seedingTimeLimit` and `inactiveSeedingTimeLimit` (minutes), matching qBittorrent 5.1.4. Optional `shareLimitAction` (`Default`, `Stop`, `Remove`, `RemoveWithContent`, `EnableSuperSeeding`) overrides the global action; omitting it keeps the stored action, and unknown names fall back to `Default`. Global `max_ratio_act` supports all four actions. |
+| `POST /api/v2/torrents/setShareLimits` | Requires `ratioLimit`, `seedingTimeLimit` and `inactiveSeedingTimeLimit` (minutes). Optional `shareLimitAction` (`Default`, `Stop`, `Remove`, `RemoveWithContent`, `EnableSuperSeeding`) overrides the global action; omitting it keeps the stored action, and unknown names fall back to `Default`. Global `max_ratio_act` supports all four actions. |
 | `POST /api/v2/torrents/setDownloadLimit` | Full |
 | `POST /api/v2/torrents/setUploadLimit` | Full |
 | `GET /api/v2/torrents/downloadLimit` | Full (object from hash to limit) |

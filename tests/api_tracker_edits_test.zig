@@ -196,7 +196,7 @@ test "editTracker on a metainfo URL records an 'edit' override" {
     {
         const resp = ctx.handle("POST", "/api/v2/torrents/editTracker", body);
         defer freeBody(resp);
-        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        try std.testing.expectEqual(@as(u16, 204), resp.status);
     }
 
     ctx.sm.mutex.lock();
@@ -231,7 +231,7 @@ test "editTracker on a previously-added URL replaces it in-place" {
     {
         const resp = ctx.handle("POST", "/api/v2/torrents/editTracker", edit_body);
         defer freeBody(resp);
-        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        try std.testing.expectEqual(@as(u16, 204), resp.status);
     }
 
     ctx.sm.mutex.lock();

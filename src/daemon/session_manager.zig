@@ -3903,6 +3903,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             seeding_time_limit: i64 = -2,
             /// Per-torrent inactive seeding time limit in minutes (-2 = use global, -1 = no limit, >=0 = minutes).
             inactive_seeding_time_limit: i64 = -2,
+            share_limit_action: ShareLimitAction = .default,
             /// Seeding time in seconds (since completion).
             seeding_time: i64 = 0,
             /// Timestamp when the torrent completed downloading.
@@ -3982,6 +3983,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 .ratio_limit = stats.ratio_limit,
                 .seeding_time_limit = stats.seeding_time_limit,
                 .inactive_seeding_time_limit = stats.inactive_seeding_time_limit,
+                .share_limit_action = stats.share_limit_action,
                 .seeding_time = stats.seeding_time,
                 .completion_on = stats.completion_on,
                 .availability = stats.availability,

@@ -5,6 +5,7 @@ const store_mod = @import("store.zig");
 const Allocator = std.mem.Allocator;
 const Store = store_mod.Store;
 const Hash = @import("api.zig").Hash;
+pub const ShareLimitAction = @import("varuna").share_limit_action.ShareLimitAction;
 
 pub const Action = enum {
     up,
@@ -59,6 +60,7 @@ pub const Common = struct {
     ratio_limit: ?f64 = null,
     seeding_time_limit: ?i64 = null,
     inactive_seeding_time_limit: ?i64 = null,
+    share_limit_action: ?ShareLimitAction = null,
 
     /// Null means the selected torrents report different values, or the
     /// server did not supply that field.

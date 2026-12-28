@@ -122,7 +122,36 @@ test "setShareLimits stores ratio, seeding time and inactive time, properties su
         try expectField(resp.body, "ratio_limit", "2.5000");
         try expectField(resp.body, "seeding_time_limit", "4320");
         try expectField(resp.body, "inactive_seeding_time_limit", "720");
+        try expectField(resp.body, "share_limit_action", "\"Default\"");
     }
+}
+
+test "per-torrent share limit action is serialized by info and properties" {
+    var ctx = TestCtx.init();
+    defer ctx.deinit();
+    const hash = try ctx.insertTorrent("torrent-action-json.bin");
+
+    const set = try std.fmt.allocPrint(
+        std.testing.allocator,
+        "hashes={s}&ratioLimit=2&seedingTimeLimit=60&inactiveSeedingTimeLimit=30&shareLimitAction=RemoveWithContent",
+        .{hash},
+    );
+    defer std.testing.allocator.free(set);
+    const changed = ctx.handle("POST", "/api/v2/torrents/setShareLimits", set);
+    defer freeBody(changed);
+    try std.testing.expectEqual(@as(u16, 200), changed.status);
+
+    var info_path: [128]u8 = undefined;
+    const path = try std.fmt.bufPrint(&info_path, "/api/v2/torrents/info?hashes={s}", .{hash});
+    const info = ctx.handle("GET", path, "");
+    defer freeBody(info);
+    try expectField(info.body, "share_limit_action", "\"RemoveWithContent\"");
+
+    var prop_path: [128]u8 = undefined;
+    const properties_path = try std.fmt.bufPrint(&prop_path, "/api/v2/torrents/properties?hash={s}", .{hash});
+    const properties = ctx.handle("GET", properties_path, "");
+    defer freeBody(properties);
+    try expectField(properties.body, "share_limit_action", "\"RemoveWithContent\"");
 }
 
 test "setShareLimits with -1 stores 'no limit' sentinel" {

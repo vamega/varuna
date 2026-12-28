@@ -371,6 +371,10 @@ pub const TorrentTrackerResponse = struct {
     num_leeches: i64,
     num_downloaded: i64,
     msg: json_body.Text,
+    bt_version: ?u8 = null,
+    min_announce: ?i64 = null,
+    next_announce: ?i64 = null,
+    updating: ?bool = null,
 
     pub fn init(tracker: anytype) TorrentTrackerResponse {
         return .{
@@ -382,6 +386,9 @@ pub const TorrentTrackerResponse = struct {
             .num_leeches = tracker.num_leeches,
             .num_downloaded = tracker.num_downloaded,
             .msg = json_body.text(tracker.msg),
+            .bt_version = 1,
+            .next_announce = tracker.next_announce,
+            .updating = tracker.status == 3,
         };
     }
 
@@ -594,6 +601,7 @@ const SortKey = enum {
     tracker,
     comment,
     created_by,
+    share_limit_action,
     // Numbers.
     size,
     total_size,
@@ -680,6 +688,7 @@ fn sortText(key: SortKey, stat: *const Stats) ?[]const u8 {
         .tracker => if (stat.trackers.len > 0) stat.trackers[0] else "",
         .comment => stat.comment,
         .created_by => stat.created_by,
+        .share_limit_action => stat.share_limit_action.webapiName(),
         else => null,
     };
 }

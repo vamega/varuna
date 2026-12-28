@@ -217,8 +217,8 @@ step("no access after a failed login", lambda: status("GET", "torrents/info"))
 step("login", lambda: raw("POST", "auth/login", data={"username": "admin", "password": "adminadmin"}))
 step("access after login", lambda: status("GET", "torrents/info"))
 step("library login", lambda: client.auth_log_in())
-step("version", lambda: client.app.version.startswith("v"))
-step("api version is plain text", lambda: raw("GET", "app/webapiVersion")["text"].replace(".", "").isdigit())
+step("version", lambda: client.app.version)
+step("api version", lambda: raw("GET", "app/webapiVersion")["text"])
 step("build info", lambda: dict(client.app.build_info))
 step("default save path", lambda: client.app.default_save_path)
 step("preferences", lambda: dict(client.app.preferences))
@@ -292,6 +292,7 @@ step("found the file in its folder", lambda: wait_for(lambda: info(LONE.hash)["p
 step("delete the folder with one file", lambda: client.torrents_delete(torrent_hashes=LONE.hash, delete_files=True))
 step("the folder is gone", lambda: wait_for(lambda: not os.path.exists(ROOT + "/data/folder")) and wait_for(lambda: len(names()) == 3))
 step("add a duplicate", lambda: client.torrents_add(torrent_files={"torrents": SEED.data}))
+step("duplicate add raw status", lambda: raw("POST", "torrents/add", files={"torrents": ("duplicate.torrent", SEED.data)}))
 step("add garbage", lambda: client.torrents_add(torrent_files={"torrents": b"nonsense"}))
 step("add nothing", lambda: status("POST", "torrents/add", data={"savepath": ROOT + "/data"}))
 step("add by URL", lambda: added(client.torrents_add(urls=TRACKER + "/by-url.torrent", is_stopped=True, rename="given name", category="url")) or True)
@@ -350,8 +351,8 @@ step("count", lambda: int(client.torrents_count()))
 
 # ── Changing torrents ────────────────────────────────────
 
-step("set share limits", lambda: status("POST", "torrents/setShareLimits", data={"hashes": SEED.hash, "ratioLimit": 3, "seedingTimeLimit": 90, "inactiveSeedingTimeLimit": 30, "shareLimitAction": "Default", "shareLimitsMode": "Default"}))
-step("share limits", lambda: fields(SEED.hash, "ratio_limit", "seeding_time_limit", "inactive_seeding_time_limit", "max_ratio", "max_seeding_time", "max_inactive_seeding_time"))
+step("set share limits", lambda: status("POST", "torrents/setShareLimits", data={"hashes": SEED.hash, "ratioLimit": 3, "seedingTimeLimit": 90, "inactiveSeedingTimeLimit": 30, "shareLimitAction": "RemoveWithContent", "shareLimitsMode": "Default"}))
+step("share limits", lambda: fields(SEED.hash, "ratio_limit", "seeding_time_limit", "inactive_seeding_time_limit", "share_limit_action", "max_ratio", "max_seeding_time", "max_inactive_seeding_time"))
 step("set share limits without values", lambda: status("POST", "torrents/setShareLimits", data={"hashes": SEED.hash}))
 step("set download limit", lambda: client.torrents_set_download_limit(limit=1000, torrent_hashes=SEED.hash))
 step("set upload limit", lambda: client.torrents_set_upload_limit(limit=0, torrent_hashes="all"))
@@ -505,10 +506,10 @@ def synced(name, change, *read):
 
 
 before = {}
-for keys in ((SEED.hash, "name"), (SEED.hash, "ratio_limit"), (SEED.hash, "tags"), (MULTI.hash, "state"), (SEED.hash, "seq_dl"), (SEED.hash, "dl_limit")):
+for keys in ((SEED.hash, "name"), (SEED.hash, "ratio_limit"), (SEED.hash, "share_limit_action"), (SEED.hash, "tags"), (MULTI.hash, "state"), (SEED.hash, "seq_dl"), (SEED.hash, "dl_limit")):
     before[keys] = {k: sync.state.get("torrents", {}).get(keys[0], {}).get(k) for k in keys[1:]}
 synced("rename again", lambda: client.torrents_rename(torrent_hash=SEED.hash, new_torrent_name="second"), SEED.hash, "name")
-synced("change ratio", lambda: status("POST", "torrents/setShareLimits", data={"hashes": SEED.hash, "ratioLimit": 4, "seedingTimeLimit": -2, "inactiveSeedingTimeLimit": -2, "shareLimitAction": "Default", "shareLimitsMode": "Default"}), SEED.hash, "ratio_limit")
+synced("change ratio", lambda: status("POST", "torrents/setShareLimits", data={"hashes": SEED.hash, "ratioLimit": 4, "seedingTimeLimit": -2, "inactiveSeedingTimeLimit": -2, "shareLimitAction": "RemoveWithContent", "shareLimitsMode": "Default"}), SEED.hash, "ratio_limit", "share_limit_action")
 synced("change limit", lambda: client.torrents_set_download_limit(limit=5000, torrent_hashes=SEED.hash), SEED.hash, "dl_limit")
 synced("toggle order", lambda: client.torrents_toggle_sequential_download(torrent_hashes=SEED.hash), SEED.hash, "seq_dl")
 synced("stop all", lambda: client.torrents_stop(torrent_hashes="all"), MULTI.hash, "state")

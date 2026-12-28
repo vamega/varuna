@@ -98,6 +98,40 @@ const accepted = [_]Accepted{
         .why = "varuna gives 0, not -1, when no peer is known",
     },
     .{
+        .paths = &.{"*/has_other_announce_error"},
+        .allow = .value,
+        .why = "qBittorrent reports failed resolved-address endpoints separately; Varuna retains announce state per tracker URL",
+    },
+    .{
+        .paths = &.{"trackers of a seed/result/*/endpoints"},
+        .allow = .missing,
+        .why = "varuna records outcomes per tracker URL; it does not retain qBittorrent's DNS-endpoint rows",
+    },
+    .{
+        .paths = &.{
+            "trackers of a seed/result/*/min_announce",
+            "trackers of a seed/result/*/endpoints/*/min_announce",
+        },
+        .allow = .any,
+        .why = "the tracker executor does not keep qBittorrent's per-endpoint minimum-announce deadline",
+    },
+    .{
+        .paths = &.{
+            "trackers of a seed/result/*/next_announce",
+            "trackers of a seed/result/*/endpoints/*/next_announce",
+        },
+        .allow = .value,
+        .why = "announce timers are sampled at different moments in the two daemons",
+    },
+    .{
+        .paths = &.{
+            "trackers of a seed/result/*/endpoints/*/bt_version",
+            "trackers of a seed/result/*/endpoints/*/updating",
+        },
+        .allow = .missing,
+        .why = "per-address endpoint status is not retained; Varuna reports one outcome per tracker URL",
+    },
+    .{
         .paths = &.{ "idle seed/result/eta", "properties of a seed/result/eta", "sync torrent/result/eta" },
         .allow = .value,
         .why = "varuna does not predict when a seed reaches its share limit",

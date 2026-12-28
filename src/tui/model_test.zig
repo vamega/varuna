@@ -185,9 +185,20 @@ test "share limits prefill current values and accept global and unlimited sentin
     try expectText(&s, "2.5");
     try expectText(&s, "90");
     try expectText(&s, "30");
+    try expectText(&s, "RemoveWithContent");
     try s.run("ctrl-u \"-2\" tab ctrl-u \"-1\" enter");
     try testing.expectEqualStrings(
-        "torrents/setShareLimits hashes=" ++ first ++ "&ratioLimit=-2&seedingTimeLimit=-1&inactiveSeedingTimeLimit=30\n",
+        "torrents/setShareLimits hashes=" ++ first ++ "&ratioLimit=-2&seedingTimeLimit=-1&inactiveSeedingTimeLimit=30&shareLimitAction=RemoveWithContent\n",
+        s.daemon.log.items,
+    );
+}
+
+test "share limits selector cycles qBittorrent actions and submits the choice" {
+    var s = try start(.{});
+    defer s.deinit();
+    try s.run("Q l tab tab tab right right right enter");
+    try testing.expectEqualStrings(
+        "torrents/setShareLimits hashes=" ++ first ++ "&ratioLimit=2.5&seedingTimeLimit=90&inactiveSeedingTimeLimit=30&shareLimitAction=Stop\n",
         s.daemon.log.items,
     );
 }
@@ -195,7 +206,7 @@ test "share limits prefill current values and accept global and unlimited sentin
 test "mixed share limits require explicit values and reject invalid limits" {
     var s = try start(.{});
     defer s.deinit();
-    try s.run("m m Q l enter");
+    try s.run("m m Q l tab tab tab right enter");
     try expectText(&s, "Ratio must be");
     try s.run("\"nan\" enter");
     try expectText(&s, "Ratio must be");
@@ -207,7 +218,7 @@ test "mixed share limits require explicit values and reject invalid limits" {
     try testing.expectEqualStrings("", s.daemon.log.items);
     try s.run("ctrl-u \"-1\" enter");
     try testing.expectEqualStrings(
-        "torrents/setShareLimits hashes=" ++ first ++ "%7C" ++ second ++ "&ratioLimit=3.75&seedingTimeLimit=60&inactiveSeedingTimeLimit=-1\n",
+        "torrents/setShareLimits hashes=" ++ first ++ "%7C" ++ second ++ "&ratioLimit=3.75&seedingTimeLimit=60&inactiveSeedingTimeLimit=-1&shareLimitAction=Stop\n",
         s.daemon.log.items,
     );
 }

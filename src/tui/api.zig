@@ -29,6 +29,7 @@ pub const TorrentPatch = struct {
     ratio_limit: ?f64 = null,
     seeding_time_limit: ?i64 = null,
     inactive_seeding_time_limit: ?i64 = null,
+    share_limit_action: ?[]const u8 = null,
     added_on: ?i64 = null,
     amount_left: ?i64 = null,
     downloaded: ?i64 = null,
@@ -84,6 +85,7 @@ pub const Properties = struct {
     completion_date: i64 = -1,
     total_wasted: i64 = 0,
     share_ratio: f64 = 0,
+    share_limit_action: []const u8 = "Default",
 };
 
 pub const File = struct {
@@ -206,7 +208,7 @@ pub fn decode(arena: Allocator, kind: Kind, status: u16, body: []const u8) Alloc
     }
     if (status == 401 or status == 403) return .denied;
     if (!ok) return .{ .refused = try message(arena, status, body) };
-    // An add that added nothing has status 200, as in qBittorrent.
+    // Older replies say Fails. with 200; 5.3.2 uses HTTP 409.
     if (kind == .action and std.mem.eql(u8, body, "Fails.")) return .{ .refused = "nothing was added; the daemon may have the torrent already" };
     return parse(arena, kind, body) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
@@ -305,6 +307,7 @@ test "decode: login" {
     try testing.expect(try decode(a, .login, 204, "") == .login_ok);
     try testing.expect(try decode(a, .login, 200, "Fails.") == .login_failed);
     try testing.expect(try decode(a, .action, 200, "Fails.") == .refused);
+    try testing.expect(try decode(a, .action, 409, "Conflict") == .refused);
     try testing.expect(try decode(a, .login, 401, "") == .login_failed);
     const banned = try decode(a, .login, 403, "Your IP is banned");
     try testing.expectEqualStrings("HTTP 403: Your IP is banned", banned.login_failed);

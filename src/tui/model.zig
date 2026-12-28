@@ -195,6 +195,8 @@ pub const QueueControls = struct {
     pub const ShareLimits = struct {
         fields: [3]Field = @splat(.{}),
         focus: usize = 0,
+        action: queue_actions.ShareLimitAction = .default,
+        action_mixed: bool = false,
     };
 };
 
@@ -1321,10 +1323,26 @@ pub const State = struct {
                     m.share = null;
                     m.problem = "";
                 },
-                .tab, .down => share.focus = (share.focus + 1) % share.fields.len,
-                .backtab, .up => share.focus = (share.focus + share.fields.len - 1) % share.fields.len,
+                .tab, .down => share.focus = (share.focus + 1) % (share.fields.len + 1),
+                .backtab, .up => share.focus = (share.focus + share.fields.len) % (share.fields.len + 1),
                 .enter => try self.save_share_limits(),
-                else => if (share.fields[share.focus].key(key_)) {
+                .left, .right => {
+                    if (share.focus == share.fields.len) {
+                        const actions = std.enums.values(queue_actions.ShareLimitAction);
+                        const index: usize = @backingInt(share.action);
+                        share.action = actions[
+                            if (key_ == .right)
+                                (index + 1) % actions.len
+                            else
+                                (index + actions.len - 1) % actions.len
+                        ];
+                        share.action_mixed = false;
+                        m.problem = "";
+                    } else if (share.fields[share.focus].key(key_)) {
+                        m.problem = "";
+                    }
+                },
+                else => if (share.focus < share.fields.len and share.fields[share.focus].key(key_)) {
                     m.problem = "";
                 },
             }
@@ -1378,6 +1396,8 @@ pub const State = struct {
             },
             .share_limits => {
                 m.share = .{};
+                m.share.?.action = m.common.share_limit_action orelse .default;
+                m.share.?.action_mixed = m.common.share_limit_action == null;
                 var buf: [64]u8 = undefined;
                 if (m.common.ratio_limit) |v| {
                     const value = std.fmt.bufPrint(&buf, "{d}", .{v}) catch
@@ -1398,6 +1418,11 @@ pub const State = struct {
     fn save_share_limits(self: *State) Allocator.Error!void {
         const m = &self.modal.queue;
         const share = &m.share.?;
+        if (share.action_mixed) {
+            m.problem = "Choose an action for the selected torrents.";
+            share.focus = share.fields.len;
+            return;
+        }
         const ratio_text = std.mem.trim(u8, share.fields[0].text(), " \t");
         const time_text = std.mem.trim(u8, share.fields[1].text(), " \t");
         const inactive_text = std.mem.trim(u8, share.fields[2].text(), " \t");
@@ -1424,6 +1449,7 @@ pub const State = struct {
             .{ .name = "ratioLimit", .value = ratio_text },
             .{ .name = "seedingTimeLimit", .value = time_text },
             .{ .name = "inactiveSeedingTimeLimit", .value = inactive_text },
+            .{ .name = "shareLimitAction", .value = share.action.webapiName() },
         });
         self.closeModal();
     }

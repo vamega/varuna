@@ -5,6 +5,7 @@ const api = @import("api.zig");
 
 const Allocator = std.mem.Allocator;
 const Hash = api.Hash;
+const ShareLimitAction = @import("varuna").share_limit_action.ShareLimitAction;
 
 pub const State = enum {
     downloading,
@@ -83,6 +84,7 @@ pub const Torrent = struct {
     ratio_limit: ?f64 = null,
     seeding_time_limit: ?i64 = null,
     inactive_seeding_time_limit: ?i64 = null,
+    share_limit_action: ?ShareLimitAction = null,
     added_on: i64 = 0,
     amount_left: i64 = 0,
     downloaded: i64 = 0,
@@ -120,6 +122,7 @@ pub const Torrent = struct {
         inline for (.{ "force_start", "super_seeding", "seeding_time_limit", "inactive_seeding_time_limit" }) |f| {
             if (@field(patch, f)) |new| @field(self, f) = new;
         }
+        if (patch.share_limit_action) |new| self.share_limit_action = ShareLimitAction.parse(new);
     }
 
     /// Why the torrent is in the error state, or an empty string.

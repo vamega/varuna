@@ -1,12 +1,11 @@
 size 80x24
-cursor 30,10
+cursor 30,9
 --- text
  ◆ varuna  ● online  127.0.0.1:8080                  ↓ 15.3 MiB/s  ↑ 3.4 MiB/s
 ╭ 2 Torrents · 12 ─────────────────────────────────────────────────────────────╮
 │   Name ▲                                        Done        Down          Up │
 │ ↑ archlinux-2026.12.01-x86_64.iso               100%                         ┃
 │ ↑ Big Buck Bunny (2008) [1080p] 🐰 Director'…   100%              31.0 KiB/s ┃
-│ ! blender-open-movies-collection               40.0%                         ┃
 │ ╭ Share limits ────────────────────────────────────────────────────────────╮ ┃
 │ │   archlinux-2026.12.01-x86_64.iso                                        │ ┃
 │ │   -2 uses the server default. -1 means unlimited.                        │ ┃
@@ -14,10 +13,11 @@ cursor 30,10
 │ │ › Ratio                2.5                                               │ ┃
 │ │   Seeding time (min)   90                                                │ ┃
 │ │   Inactive time (min)  30                                                │ ┃
+│ │   Action               RemoveWithContent                                 │ ┃
 │ │                                                                          │ │
 ╰─│                                                                          │─╯
 ╭ │                                                                          │─╮
-│ │   enter set   tab next field   esc back                                  │ │
+│ │   enter set   tab next field   ←/→ choose action   esc back              │ │
 │ ╰──────────────────────────────────────────────────────────────────────────╯ │
 │ Down       0 B/s   1.2 GiB, no limit   Added      2026-11-30 02:53 UTC       │
 │ Up         0 B/s   15.0 GiB, no limit  Finished   never                      │
@@ -31,24 +31,24 @@ ffaaaaaaaaaaaaaaafffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
 f...aaaa.f........................................cccc........cccc..........cc.f
 fghggggggggggggggggggggggggggggggggggggggggggggggghhhhgggggggggggggggggggggggggf
 f.e...............................................cccc..............bbbbbbbbbb.f
-f.i.jjjjjjjjjjjjjjjjjjjjjjjjjjjjjj.............................................f
 f.ffaaaaaaaaaaaaffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff.f
-f.f...kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk........................................f.f
+f.f...iiiiiiiiiiiiiiiiiiiiiiiiiiiiiii........................................f.f
 f.f...ccccccccccccccccccccccccccccccccccccccccccccccc........................f.f
 f.f..........................................................................f.f
-f.f.a.aaaaa................llllllllllllllllllllllllllllllllllllllllllllllll..f.f
-f.f.a.cccccccccccccccccc...llllllllllllllllllllllllllllllllllllllllllllllll..f.f
-f.f.a.ccccccccccccccccccc..llllllllllllllllllllllllllllllllllllllllllllllll..f.f
+f.f.a.aaaaa................jjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj..f.f
+f.f.a.cccccccccccccccccc...jjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj..f.f
+f.f.a.ccccccccccccccccccc..jjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj..f.f
+f.f...cccccc...............ccccccccccccccccc.................................f.f
 f.f..........................................................................f.f
 fff..........................................................................fff
-mmf..........................................................................fmm
-m.f...aaaaa.ccc...aaa.cccccccccc...aaa.cccc..................................f.m
-m.ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff.m
-m.cccc.......nnnnnnnnnnnnnnnnnnnnnnnnn...ccccc.................................m
-m.cc.........bbbbbbbbbbbbbbbbbbbbbbbbbb..cccccccc..............................m
-m.ccccc..................................cccccc................................m
-m.ccccccccc..............................ccccccc...............................m
-mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm
+kkf..........................................................................fkk
+k.f...aaaaa.ccc...aaa.cccccccccc...aaa.ccccccccccccc...aaa.cccc..............f.k
+k.ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff.k
+k.cccc.......lllllllllllllllllllllllll...ccccc.................................k
+k.cc.........bbbbbbbbbbbbbbbbbbbbbbbbbb..cccccccc..............................k
+k.ccccc..................................cccccc................................k
+k.ccccccccc..............................ccccccc...............................k
+kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk
 
 --- legend
 a fg=#7aa2f7 bold
@@ -59,9 +59,7 @@ e fg=#9ece6a bold
 f fg=#7aa2f7
 g fg=#e4e9ff bg=#2f3f6b bold
 h fg=#7982a9 bg=#2f3f6b bold
-i fg=#f7768e bold
-j fg=#f7768e
-k bold
-l bg=#1f2335
-m fg=#414868
-n fg=#7dcfff
+i bold
+j bg=#1f2335
+k fg=#414868
+l fg=#7dcfff

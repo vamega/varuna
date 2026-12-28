@@ -506,7 +506,7 @@ test "ApiHandler dynamic endpoint responses stay in request arena" {
                 .path = path,
                 .body = body,
             });
-            try std.testing.expectEqual(@as(u16, 200), resp.status);
+            try std.testing.expectEqual(@as(u16, 204), resp.status);
             try std.testing.expect(resp.owned_extra_headers != null);
             try std.testing.expect(a.ownsSlice(resp.owned_extra_headers.?));
             try std.testing.expect(resp.extra_headers != null);

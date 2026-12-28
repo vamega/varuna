@@ -267,6 +267,32 @@ test "sync/maindata first call (rid=0) returns full_update=true with rid=1" {
     try std.testing.expect(std.mem.indexOf(u8, resp.body, &inserted.hash) != null);
 }
 
+test "sync/maindata revision includes per-torrent share limit action" {
+    var ctx = TestCtx.init();
+    defer ctx.deinit();
+    const inserted = try ctx.insertTorrent("sync-share-action.bin");
+    defer std.testing.allocator.free(inserted.meta_copy);
+
+    {
+        const first = ctx.handle("GET", "/api/v2/sync/maindata?rid=0", "");
+        defer freeBody(first);
+        try std.testing.expectEqual(@as(u16, 200), first.status);
+        try std.testing.expect(std.mem.indexOf(u8, first.body, "\"share_limit_action\":\"Default\"") != null);
+    }
+
+    ctx.sm.mutex.lock();
+    ctx.sm.sessions.get(&inserted.hash).?.share_limit_action = .remove_with_content;
+    ctx.sm.mutex.unlock();
+
+    {
+        const changed = ctx.handle("GET", "/api/v2/sync/maindata?rid=1", "");
+        defer freeBody(changed);
+        try std.testing.expectEqual(@as(u16, 200), changed.status);
+        try std.testing.expect(std.mem.indexOf(u8, changed.body, &inserted.hash) != null);
+        try std.testing.expect(std.mem.indexOf(u8, changed.body, "\"share_limit_action\":\"RemoveWithContent\"") != null);
+    }
+}
+
 test "sync/maindata server_state has the free space of the default save path" {
     var ctx = TestCtx.init();
     defer ctx.deinit();

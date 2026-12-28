@@ -426,8 +426,8 @@ test "ApiServer routing: GET /api/v2/auth/login is reachable without auth" {
     var resp = try doRequest(ctx.server, ctx.port, "POST", "/api/v2/auth/login", "Content-Type: application/x-www-form-urlencoded\r\n", "username=admin&password=adminadmin");
     defer resp.deinit(std.testing.allocator);
 
-    try std.testing.expectEqual(@as(u16, 200), resp.status);
-    try std.testing.expectEqualStrings("Ok.", resp.body);
+    try std.testing.expectEqual(@as(u16, 204), resp.status);
+    try std.testing.expectEqualStrings("", resp.body);
 
     const sid = extractCookieSid(resp.raw) orelse return error.NoCookieSet;
     try std.testing.expectEqual(@as(usize, 32), sid.len);
@@ -462,7 +462,7 @@ test "ApiServer routing: authed app/version, app/buildInfo, app/defaultSavePath 
         var resp = try doRequest(ctx.server, ctx.port, "GET", "/api/v2/app/version", cookie_hdr, "");
         defer resp.deinit(std.testing.allocator);
         try std.testing.expectEqual(@as(u16, 200), resp.status);
-        try std.testing.expectEqualStrings("v5.1.4", resp.body);
+        try std.testing.expectEqualStrings("v5.3.2", resp.body);
     }
     {
         var resp = try doRequest(ctx.server, ctx.port, "GET", "/api/v2/app/buildInfo", cookie_hdr, "");

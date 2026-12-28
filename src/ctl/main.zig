@@ -78,7 +78,8 @@ fn run(arena: std.mem.Allocator, init: std.process.Init.Minimal, stdout: *Writer
             return 1;
         },
         .ok => |response| {
-            // An add that added nothing has status 200, as in qBittorrent.
+            // Older qBittorrent-compatible servers report a no-op add in the body;
+            // newer servers use an HTTP conflict and were handled above.
             if (std.mem.eql(u8, response.body, "Fails.")) {
                 log.err("the daemon added nothing. Is the torrent there already?", .{});
                 return 1;

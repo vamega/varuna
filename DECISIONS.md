@@ -17,10 +17,7 @@ Use [STATUS.md](STATUS.md) for the running list of completed work, next work, an
 
 ### 2026-12-28 Target qBittorrent 5.3.2 for WebAPI compatibility
 
-The target comparison release for Varuna's qBittorrent-compatible WebAPI is now **qBittorrent 5.3.2** (the current latest release).
-
-- Keep reporting `v5.1.4` and WebAPI `2.11.4` until `flake.lock`'s `qbittorrent-nox` package, `zig build test-api-compat`, and the daemon's 5.3.x reply differences (such as login `204`, wrong password `401`, duplicate add `409`, tracker error fields, and per-torrent `share_limit_action` serialization) are upgraded and verified together.
-- Supersedes the follow-up target version noted in the 2026-12-23 `5.1.4` entry.
+The compatibility baseline is **qBittorrent 5.3.2 / WebAPI 2.16.2**. The performance shell uses an exact 5.3.2 source override, while other shells keep their nixpkgs package. Varuna reports the matching version pair, follows the 5.3.2 response forms, serializes per-torrent share actions in torrent info/properties/sync, and retains client support for older `200` login/add responses. The compatibility check and TUI selector cover this contract. This supersedes the 5.1.4 comparison baseline and the earlier 5.3.2 upgrade target.
 
 ### 2026-12-28 Split formal verification across Lean 4, TLA+, and Z3 by tool strength
 

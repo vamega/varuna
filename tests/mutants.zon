@@ -5452,6 +5452,12 @@
         .new = "            2 => .stop,\n            3 => .remove,",
     },
     .{
+        .name = "share-limit-action-webapi-name",
+        .file = "src/share_limit_action.zig",
+        .old = ".remove_with_content => \"RemoveWithContent\",",
+        .new = ".remove_with_content => \"Default\",",
+    },
+    .{
         .name = "super-seeding-limit-repeats",
         .file = "src/daemon/session_manager.zig",
         .old = ".enable_super_seeding => if (session.super_seeding) .none else .enable_super_seeding,",

@@ -145,7 +145,7 @@ const TorrentJsonBody = struct {
         try writeField(writer, "root_path", json_body.text(self.root_path));
         try writeField(writer, "download_path", json_body.text(stat.download_path));
         try writeField(writer, "pieces_have", stat.pieces_have);
-        try writeField(writer, "pieces_num", stat.pieces_total);
+        try writeField(writer, "pieces_num", if (stat.has_metadata) @as(i64, stat.pieces_total) else -1);
         try writeField(writer, "dl_limit", stat.dl_limit);
         try writeField(writer, "up_limit", stat.ul_limit);
         try writeField(writer, "eta", stat.eta orelse unknown_eta);
@@ -189,6 +189,13 @@ const TorrentJsonBody = struct {
         try writeField(writer, "ratio_limit", json_body.Fixed4{ .value = stat.ratio_limit });
         try writeField(writer, "seeding_time_limit", stat.seeding_time_limit);
         try writeField(writer, "inactive_seeding_time_limit", stat.inactive_seeding_time_limit);
+        try writeField(writer, "share_limit_action", stat.share_limit_action.webapiName());
+        try writeField(writer, "share_limits_mode", "Default");
+        if (!self.include_partial_seed) {
+            try writeField(writer, "has_tracker_error", stat.has_tracker_error);
+            try writeField(writer, "has_tracker_warning", stat.has_tracker_warning);
+            try writeField(writer, "has_other_announce_error", stat.has_other_announce_error);
+        }
         try writeField(writer, "popularity", json_body.Fixed4{ .value = stat.popularity });
         try writeField(writer, "magnet_uri", self.magnet_uri);
         // /torrents/info has one name for this, /sync/maindata the other.
@@ -303,6 +310,8 @@ test "serializeTorrentJson uses wanted size and completion separately from total
     try std.testing.expect(std.mem.indexOf(u8, body, "\"amount_left\":0") != null);
     try std.testing.expect(std.mem.indexOf(u8, body, "\"completed\":8") != null);
     try std.testing.expect(std.mem.indexOf(u8, body, "\"partial_seed\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"share_limit_action\":\"Default\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"share_limits_mode\":\"Default\"") != null);
 }
 
 test "buildContentPath joins save_path and name" {

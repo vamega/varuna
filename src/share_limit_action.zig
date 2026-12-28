@@ -19,7 +19,18 @@ pub const ShareLimitAction = enum(u8) {
         return .default;
     }
 
-    /// The global `max_ratio_act` code of qBittorrent 5.1.4.
+    /// qBittorrent's exact WebAPI enum name.
+    pub fn webapiName(self: ShareLimitAction) []const u8 {
+        return switch (self) {
+            .default => "Default",
+            .stop => "Stop",
+            .remove => "Remove",
+            .remove_with_content => "RemoveWithContent",
+            .enable_super_seeding => "EnableSuperSeeding",
+        };
+    }
+
+    /// The global `max_ratio_act` code of qBittorrent 5.
     pub fn fromGlobal(code: u8) ShareLimitAction {
         return switch (code) {
             0 => .stop,
@@ -43,4 +54,9 @@ test "share limit actions parse qBittorrent names and global codes" {
     try std.testing.expectEqual(ShareLimitAction.enable_super_seeding, ShareLimitAction.fromGlobal(2));
     try std.testing.expectEqual(ShareLimitAction.remove_with_content, ShareLimitAction.fromGlobal(3));
     try std.testing.expectEqual(ShareLimitAction.stop, ShareLimitAction.fromGlobal(9));
+    try std.testing.expectEqualStrings("Default", ShareLimitAction.default.webapiName());
+    try std.testing.expectEqualStrings("Stop", ShareLimitAction.stop.webapiName());
+    try std.testing.expectEqualStrings("Remove", ShareLimitAction.remove.webapiName());
+    try std.testing.expectEqualStrings("RemoveWithContent", ShareLimitAction.remove_with_content.webapiName());
+    try std.testing.expectEqualStrings("EnableSuperSeeding", ShareLimitAction.enable_super_seeding.webapiName());
 }

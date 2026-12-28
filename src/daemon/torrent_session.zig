@@ -302,6 +302,9 @@ pub const Stats = struct {
     inactive_seeding_time_limit: i64 = -2,
     /// Per-torrent action at a share limit; `.default` uses the global one.
     share_limit_action: ShareLimitAction = .default,
+    has_tracker_error: bool = false,
+    has_tracker_warning: bool = false,
+    has_other_announce_error: bool = false,
     /// Timestamp when the torrent completed downloading (0 if not yet complete).
     completion_on: i64 = 0,
     /// Seeding time in seconds (time since completion). Keeps its value while
@@ -2318,6 +2321,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         /// RPC deltas.
         fn syncRevisionLocked(self: *Self, sample: StatsSample, manager_seed: u64) u64 {
             const tracker_source = self.effectiveTrackerSourceHash() orelse return 0;
+            const tracker_flags = self.trackerErrorFlagsLocked();
             const loaded = if (self.session) |*session| session else null;
             const meta = if (loaded) |session| &session.metainfo else null;
             const files = if (loaded) |session| session.manifest.files else &.{};
@@ -2343,6 +2347,9 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 @bitCast(self.seeding_time_limit),
                 @bitCast(self.inactive_seeding_time_limit),
                 @backingInt(self.share_limit_action),
+                @intFromBool(tracker_flags.has_tracker_error),
+                @intFromBool(tracker_flags.has_tracker_warning),
+                @intFromBool(tracker_flags.has_other_announce_error),
                 @bitCast(self.added_on),
                 @bitCast(self.completion_on),
                 @bitCast(@max(self.last_activity, self.added_on)),
@@ -2415,6 +2422,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             const active_time: i64 = self.activeSeconds();
             const torrent_popularity = qbtPopularity(ratio, active_time);
             const now = Clock.realClock().now();
+            const tracker_flags = self.trackerErrorFlagsLocked();
 
             // Extract tracker and file metadata from parsed session (if available)
             const meta_opt = if (self.session) |*s| s.metainfo else null;
@@ -2475,6 +2483,9 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 .seeding_time_limit = self.seeding_time_limit,
                 .inactive_seeding_time_limit = self.inactive_seeding_time_limit,
                 .share_limit_action = self.share_limit_action,
+                .has_tracker_error = tracker_flags.has_tracker_error,
+                .has_tracker_warning = tracker_flags.has_tracker_warning,
+                .has_other_announce_error = tracker_flags.has_other_announce_error,
                 .completion_on = self.completion_on,
                 .seeding_time = self.seedingSeconds(),
                 .inactive_seeding_time = self.inactiveSeedingSeconds(),
@@ -3289,6 +3300,26 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         /// thread. Messages are borrowed until the next change to this tracker.
         pub fn trackerStatus(self: *const Self, url: []const u8) TrackerStatus {
             return self.tracker_statuses.get(url) orelse .{};
+        }
+
+        const TrackerErrorFlags = struct {
+            has_tracker_error: bool = false,
+            has_tracker_warning: bool = false,
+            has_other_announce_error: bool = false,
+        };
+
+        /// The caller holds the session mutex. qBittorrent exposes these
+        /// aggregate announce flags in sync/maindata.
+        fn trackerErrorFlagsLocked(self: *Self) TrackerErrorFlags {
+            if (self.effectiveTrackerSourceHash() == null) return .{};
+            var flags: TrackerErrorFlags = .{};
+            for (self.effective_trackers.items(.url)) |url| {
+                const status = self.trackerStatus(url);
+                flags.has_tracker_error = flags.has_tracker_error or status.announce.consecutive_failures > 0;
+                flags.has_tracker_warning = flags.has_tracker_warning or
+                    status.announce.warning.len > 0 or status.scrape.warning.len > 0;
+            }
+            return flags;
         }
 
         fn ensureTrackerStatus(self: *Self, url: []const u8) ![]const u8 {

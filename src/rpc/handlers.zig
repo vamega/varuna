@@ -28,8 +28,8 @@ const ipfilter_parser = @import("../net/ipfilter_parser.zig");
 
 /// The qBittorrent release whose API this follows, as `zig build test-api-compat`
 /// checks. Clients choose the names of requests by these. See DECISIONS.md.
-const app_version = "v5.1.4";
-const webapi_version = "2.11.4";
+const app_version = "v5.3.2";
+const webapi_version = "2.16.2";
 
 /// API handler that routes requests to the appropriate endpoint.
 /// Holds a reference to the SessionManager for state access.
@@ -293,7 +293,7 @@ pub fn ApiHandlerOf(comptime IO: type) type {
                 return withCors(.{ .status = 400, .body = "missing password" });
 
             if (!std.mem.eql(u8, username, self.api_username) or !std.mem.eql(u8, password, self.api_password)) {
-                return withCors(.{ .body = "Fails.", .content_type = "text/plain" });
+                return withCors(.{ .status = 401, .body = "Unauthorized", .content_type = "text/plain" });
             }
 
             // Pull the daemon-wide CSPRNG from the shared event loop. In
@@ -310,8 +310,7 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             const header = std.fmt.allocPrint(allocator, "Set-Cookie: SID={s}; HttpOnly; SameSite=Lax; path=/\r\n" ++ cors_headers, .{sid}) catch
                 return .{ .status = 500, .body = "{\"error\":\"internal\"}" };
             return .{
-                .body = "Ok.",
-                .content_type = "text/plain",
+                .status = 204,
                 .extra_headers = header,
                 .owned_extra_headers = header,
             };
@@ -648,9 +647,8 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             return BodyStream.respond(work, allocator, walk);
         }
 
-        /// Replies "Ok." if anything was added and "Fails." if nothing was, such
-        /// as for a torrent that is there already. Options that varuna does not
-        /// have are ignored; see docs/api-compatibility.md.
+        /// Adds torrents. A request that adds nothing returns qBittorrent's 409.
+        /// Options that varuna does not have are ignored; see docs/api-compatibility.md.
         fn handleTorrentsAdd(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
             const sm = self.session_manager;
             const save_path = blk: {
@@ -695,6 +693,13 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             const walk = torrent_add.AddWalk(SessionManager).create(sm.allocator, allocator, sm, params.get("urls") orelse "", params.files, save_path, options) catch |err|
                 return errorResponse(allocator, if (err == error.OutOfMemory) 500 else 400, err);
             var response = BodyStream.respond(sm.allocator, allocator, walk);
+            if (response.stream == null and std.mem.eql(u8, response.body, "Fails.")) {
+                if (response.owned_body) |body| allocator.free(body);
+                response.owned_body = null;
+                response.body = "Conflict";
+                response.status = 409;
+                response.content_type = "text/plain";
+            }
             if (response.status == 200) response.content_type = "text/plain";
             return response;
         }
@@ -1068,6 +1073,7 @@ pub fn ApiHandlerOf(comptime IO: type) type {
                 .ratio_limit = .{ .value = info.ratio_limit },
                 .seeding_time_limit = info.seeding_time_limit,
                 .inactive_seeding_time_limit = info.inactive_seeding_time_limit,
+                .share_limit_action = info.share_limit_action.webapiName(),
                 .availability = .{ .value = info.availability },
                 .popularity = .{ .value = info.popularity },
             });
@@ -1182,7 +1188,7 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             self.session_manager.editTracker(hash, orig_url, new_url) catch |err| {
                 return errorResponse(allocator, torrentErrorStatus(err), err);
             };
-            return .{ .body = "{\"status\":\"ok\"}" };
+            return .{ .status = 204 };
         }
 
         /// Starts to move the files and returns, as qBittorrent does. The state is
@@ -1494,7 +1500,7 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             defer self.session_manager.mutex.unlock();
 
             self.session_manager.category_store.edit(name, save_path) catch |err| {
-                return errorResponse(allocator, 409, err);
+                return errorResponse(allocator, if (err == error.CategoryNotFound) 404 else 409, err);
             };
 
             self.session_manager.saveShared(.{ .category_saved = .{ .name = name, .save_path = save_path } });
@@ -2083,7 +2089,7 @@ const PreferencesResponse = struct {
     send_buffer_low_watermark: u8 = 10,
     send_buffer_watermark_factor: u8 = 50,
     max_concurrent_http_announces: u8 = 50,
-    request_queue_size: u16 = 500,
+    request_queue_size: u16 = 1500,
     stop_tracker_timeout: u8 = 5,
     max_ratio_enabled: bool,
     max_ratio: json_response.Fixed4,
@@ -2182,6 +2188,7 @@ const TorrentPropertiesResponse = struct {
     ratio_limit: json_response.Fixed4,
     seeding_time_limit: i64,
     inactive_seeding_time_limit: i64 = -2,
+    share_limit_action: []const u8,
 };
 
 const MoveStartedResponse = struct {

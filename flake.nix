@@ -19,6 +19,17 @@
         let
           pkgs = import nixpkgs { inherit system; };
           zig = zig-overlay.packages.${system}."0.17.1";
+          # nixpkgs currently carries 5.3.1; pin only the compatibility-test
+          # daemon to the verified 5.3.2 release source.
+          qbittorrent532 = pkgs.qbittorrent-nox.overrideAttrs (_: {
+            version = "5.3.2";
+            src = pkgs.fetchFromGitHub {
+              owner = "qbittorrent";
+              repo = "qBittorrent";
+              rev = "release-5.3.2";
+              hash = "sha256-i58l3seyScSVgneXQsuJbv5Thc9Kjjsn5CmGfSXZ59Y=";
+            };
+          });
           defaultPackages = [
             zig
             pkgs.sqlite
@@ -107,7 +118,7 @@
             ] ++ defaultPackages ++ [
               pkgs.strace
               pkgs.perf
-              pkgs.qbittorrent-nox
+              qbittorrent532
             ];
             env = defaultEnv;
 

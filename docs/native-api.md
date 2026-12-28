@@ -1,10 +1,9 @@
 # Varuna native API use cases
 
 This is a design record. The proposed operations below have no public contract yet.
-REST, GraphQL and other designs are open. The target compatibility release is
-**qBittorrent 5.3.2** (currently pinned and tested at 5.1.4 / WebAPI 2.11.4 in
-the Nix shell), which existing clients can continue to use through Varuna's
-compatibility layer. See [current compatibility and extensions](api-compatibility.md).
+REST, GraphQL and other designs are open. Existing clients can continue to use
+Varuna's compatibility layer, which is tested against **qBittorrent 5.3.2 /
+WebAPI 2.16.2**. See [current compatibility and extensions](api-compatibility.md).
 
 ## First use cases
 

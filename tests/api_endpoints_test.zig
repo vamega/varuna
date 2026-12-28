@@ -130,15 +130,40 @@ test "RPC parser routes exact API endpoints with query strings" {
     try std.testing.expectEqualStrings("/tmp/test-downloads", resp.body);
 }
 
-test "RPC parser repeated form lookups ignore decoded delimiter bytes" {
+test "login uses qBittorrent 5.3.2 success and failure statuses" {
     var ctx = TestCtx.init();
     defer ctx.deinit();
     ctx.handler.api_username = "admin&password=evil";
     ctx.handler.api_password = "real";
 
-    const resp = ctx.handle("POST", "/api/v2/auth/login", "username=admin%26password%3Devil&password=real");
-    defer if (resp.owned_extra_headers) |h| std.testing.allocator.free(h);
-    try std.testing.expectEqualStrings("Ok.", resp.body);
+    const good = ctx.handle("POST", "/api/v2/auth/login", "username=admin%26password%3Devil&password=real");
+    defer if (good.owned_extra_headers) |h| std.testing.allocator.free(h);
+    try std.testing.expectEqual(@as(u16, 204), good.status);
+    try std.testing.expectEqualStrings("", good.body);
+
+    const bad = ctx.handle("POST", "/api/v2/auth/login", "username=admin&password=wrong");
+    try std.testing.expectEqual(@as(u16, 401), bad.status);
+    try std.testing.expectEqualStrings("Unauthorized", bad.body);
+}
+
+test "adding only an existing magnet returns qBittorrent conflict status and text" {
+    var el = varuna.io.event_loop.EventLoop.initBare(std.testing.allocator, 0) catch |err| {
+        if (err == error.SystemResources) return error.SkipZigTest;
+        return err;
+    };
+    defer el.deinit();
+    var ctx = TestCtx.init();
+    defer ctx.deinit();
+    ctx.sm.shared_event_loop = &el;
+    try addStoppedMagnets(&ctx, 1);
+    const hash = try std.fmt.allocPrint(std.testing.allocator, "{x:0>40}", .{1});
+    defer std.testing.allocator.free(hash);
+    var body_buf: [128]u8 = undefined;
+    const body = try std.fmt.bufPrint(&body_buf, "urls=magnet%3A%3Fxt%3Durn%3Abtih%3A{s}", .{hash});
+    const response = ctx.handle("POST", "/api/v2/torrents/add", body);
+    defer if (response.owned_body) |b| std.testing.allocator.free(b);
+    try std.testing.expectEqual(@as(u16, 409), response.status);
+    try std.testing.expectEqualStrings("Conflict", response.body);
 }
 
 test "toggleSpeedLimitsMode returns 501 Not Implemented" {

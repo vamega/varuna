@@ -629,6 +629,7 @@ sequential-skips-for-good	src.root	torrent.piece_tracker.test.sequential mode co
 serve-incomplete-piece	tests.all	peer_rules_test.test.a piece we have not verified is never served
 serve-past-piece-end	src.root	io.seed_handler.test.the last block of a v2 file is served with its padding
 session-downloaded-includes-baseline	src.root	daemon.torrent_session.test.transfer counters preserve transferred bytes and separate session totals
+share-limit-action-webapi-name	src.root	share_limit_action.test.share limit actions parse qBittorrent names and global codes
 short-bitfield-accepted	src.root	io.utp_handler.test.uTP body delivery does not re-arm a slot removed by message processing
 short-handshake-send-not-finished	tests.all	peer_rules_test.test.the upload limit delays answers, and peers take turns
 short-unchecked-file-is-disk-error	tests.all	restore_test.test.a wrong piece of a torrent added with skip_checking is never sent and leads to a check

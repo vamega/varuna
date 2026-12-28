@@ -63,7 +63,7 @@ pub const Client = struct {
             .ok => |response| response,
             .failed => return error.AuthenticationFailed,
         };
-        // Wrong credentials get status 200, but no session.
+        // Both legacy 200/"Fails." replies and modern 401 replies have no cookie.
         self.sid = sidFromSetCookie(response.headers) orelse return error.AuthenticationFailed;
     }
 
@@ -202,9 +202,22 @@ test "login escapes the password and stores the session id" {
     try testing.expectEqualStrings("abc", client.sid.?);
 }
 
+test "login accepts qBittorrent 5.3.2 204 with an empty body" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var client = Client{ .arena = arena.allocator(), .host = "127.0.0.1", .port = 0 };
+    const good = try TestServer.init(
+        "\r\n\r\nusername=u&password=p",
+        "HTTP/1.1 204 No Content\r\nSet-Cookie: SID=modern; HttpOnly\r\nContent-Length: 0\r\n\r\n",
+    );
+    try good.loginResult(&client, "p");
+    try testing.expectEqualStrings("modern", client.sid.?);
+}
+
 test "login reports refused credentials" {
     for ([_][]const u8{
         "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nFails.",
+        "HTTP/1.1 401 Unauthorized\r\nContent-Length: 12\r\n\r\nUnauthorized",
         "HTTP/1.1 403 Forbidden\r\nSet-Cookie: SID=abc\r\nContent-Length: 0\r\n\r\n",
     }) |reply| {
         var arena = std.heap.ArenaAllocator.init(testing.allocator);
