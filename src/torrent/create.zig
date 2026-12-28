@@ -340,6 +340,7 @@ pub fn createDirectory(
             const file = try fs.cwd().openFile(entry.full_path, .{});
             defer file.close();
             if (try computePieceLayers(allocator, file, entry.size, piece_length)) |ple| {
+                errdefer allocator.free(ple.layer_data);
                 try piece_layer_entries.append(allocator, ple);
             }
         }
@@ -525,8 +526,10 @@ fn hashPiecesParallel(
         spawned += 1;
     }
 
-    // Join all workers
+    // Join all workers once; clear `spawned` so a worker failure does not join
+    // the same threads a second time through the `errdefer` above.
     for (threads[0..spawned]) |t| t.join();
+    spawned = 0;
 
     if (ctx.error_flag.load(.acquire)) return error.HashWorkerFailed;
 }
@@ -598,9 +601,9 @@ fn collectFiles(
                 });
             },
             .directory => {
-                defer allocator.free(full);
                 try collectFiles(allocator, full, rel, files);
                 allocator.free(rel);
+                allocator.free(full);
             },
             else => {
                 allocator.free(rel);
@@ -1222,6 +1225,64 @@ test "hash workers free their buffers after any failure to start" {
     const result = hashInParallelForTest(std.testing.allocator, file);
     try std.posix.setrlimit(.NPROC, limit);
     if (result) |_| return error.SkipZigTest else |err| try std.testing.expect(err != error.HashWorkerFailed);
+}
+
+test "a worker that cannot read its piece is waited for once" {
+    var tmp = fs.tmpDir(.{});
+    defer tmp.cleanup();
+    // The file became shorter after its size was read.
+    const data: [100]u8 = @splat('d');
+    try tmp.dir.writeFile(.{ .sub_path = "data", .data = &data });
+    const file = try tmp.dir.openFile("data", .{});
+    defer file.close();
+    try std.testing.expectError(error.HashWorkerFailed, hashInParallelForTest(std.testing.allocator, file));
+}
+
+/// A folder in a folder, with files of several pieces.
+fn makeNestedFolder(tmp: *fs.TmpDir, buf: []u8) ![]const u8 {
+    try tmp.dir.makePath("dir/a/b");
+    const data: [40 * 1024]u8 = @splat('d');
+    try tmp.dir.writeFile(.{ .sub_path = "dir/a/b/one", .data = &data });
+    try tmp.dir.writeFile(.{ .sub_path = "dir/a/two", .data = &data });
+    return std.fmt.bufPrint(buf, ".zig-cache/tmp/{s}/dir", .{tmp.sub_path});
+}
+
+fn collectForTest(allocator: std.mem.Allocator, path: []const u8) !void {
+    var files = std.ArrayList(FileEntry).empty;
+    defer {
+        for (files.items) |entry| {
+            allocator.free(entry.relative_path);
+            allocator.free(entry.full_path);
+        }
+        files.deinit(allocator);
+    }
+    try collectFiles(allocator, path, "", &files);
+    try std.testing.expectEqual(2, files.items.len);
+}
+
+test "the files of nested folders are freed once after any allocation failure" {
+    var tmp = fs.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [100]u8 = undefined;
+    const path = try makeNestedFolder(&tmp, &buf);
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, collectForTest, .{path});
+}
+
+fn createHybridForTest(allocator: std.mem.Allocator, path: []const u8) !void {
+    allocator.free(try createDirectory(allocator, path, .{
+        .announce_url = "http://tracker.example/announce",
+        .piece_length = 16 * 1024,
+        .creation_date = 1700000000,
+        .hybrid = true,
+    }, null));
+}
+
+test "a hybrid torrent of a folder leaks nothing after any allocation failure" {
+    var tmp = fs.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [100]u8 = undefined;
+    const path = try makeNestedFolder(&tmp, &buf);
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, createHybridForTest, .{path});
 }
 
 test "auto piece length selection" {
