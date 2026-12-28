@@ -17,6 +17,7 @@ const posix = @import("posix_compat");
 const manager_mod = varuna.daemon.session_manager;
 const SessionManager = manager_mod.SessionManager;
 const State = varuna.daemon.torrent_session.State;
+const StopCondition = varuna.daemon.torrent_session.StopCondition;
 const TorrentSession = varuna.daemon.torrent_session.TorrentSession;
 const EventLoop = varuna.io.event_loop.EventLoop;
 const DhtEngine = varuna.dht.DhtEngine;
@@ -494,6 +495,76 @@ test "an incomplete download magnet chooses a location once its metadata arrives
     try testing.expectEqualStrings(world.path("final"), stats.save_path);
     try testing.expectEqualStrings(world.path("temp"), stats.storage_path.?);
     try testing.expect(world.exists("temp/magnet-temp/0"));
+}
+
+test "FilesChecked stops after checking existing files and resumes normally" {
+    var world = try World.init();
+    defer world.deinit();
+    const content = try Content.init(world.arena.allocator(), "files-checked");
+    try content.write(world.tmp.dir, "data");
+    const daemon = try Daemon.start(&world);
+    defer daemon.stop();
+
+    _ = try daemon.sm.addTorrent(content.metainfo, world.path("data"), .{ .stop_condition = .files_checked });
+    try daemon.settle();
+    const stopped = try daemon.sm.getStats(&content.hex);
+    try testing.expectEqual(State.paused, stopped.state);
+    try testing.expectEqual(@as(f64, 1), stopped.progress);
+    try testing.expectEqual(files_per_torrent, stopped.num_files);
+    try testing.expect(daemon.checks_seen);
+    try testing.expectEqual(StopCondition.none, (try daemon.get(content)).stop_condition);
+    try testing.expectEqual(store_mod.RunState.stopped, (try world.saved(content.info_hash)).run_state);
+
+    try daemon.sm.resumeTorrent(&content.hex);
+    try daemon.settle();
+    try testing.expectEqual(State.seeding, (try daemon.sm.getStats(&content.hex)).state);
+
+    // A torrent without files stops after startup without checking too.
+    const empty = try Content.init(world.arena.allocator(), "files-checked-empty");
+    _ = try daemon.sm.addTorrent(empty.metainfo, world.path("data"), .{ .stop_condition = .files_checked });
+    try daemon.settle();
+    const stopped_empty = try daemon.sm.getStats(&empty.hex);
+    try testing.expectEqual(State.paused, stopped_empty.state);
+    try testing.expectEqual(@as(f64, 0), stopped_empty.progress);
+    try testing.expectEqual(StopCondition.none, (try daemon.get(empty)).stop_condition);
+
+    try daemon.sm.resumeTorrent(&empty.hex);
+    try daemon.settle();
+    try testing.expectEqual(State.downloading, (try daemon.sm.getStats(&empty.hex)).state);
+}
+
+test "MetadataReceived stops a magnet link after its metadata arrives and resumes normally" {
+    var world = try World.init();
+    defer world.deinit();
+    const a = world.arena.allocator();
+    const content = try Content.init(a, "magnet-stop");
+    var peers = [_]fake_swarm.Peer{try content.servePeer()};
+    defer peers[0].server.deinit();
+    const uri = try std.fmt.allocPrint(a, "magnet:?xt=urn:btih:{s}", .{content.hex});
+    const daemon = try Daemon.start(&world);
+    defer daemon.stop();
+    daemon.peers = &peers;
+
+    _ = try daemon.sm.addMagnet(uri, world.path("data"), .{ .stop_condition = .metadata_received });
+    try daemon.settle();
+    try testing.expectEqual(State.metadata_fetching, (try daemon.sm.getStats(&content.hex)).state);
+    try testing.expect(!world.exists("data"));
+
+    try daemon.introduce(content, &peers[0]);
+    try daemon.settle();
+    const stopped = try daemon.sm.getStats(&content.hex);
+    try testing.expect(stopped.has_metadata);
+    try testing.expectEqual(@as(u64, files_per_torrent * file_size), stopped.total_size);
+    try testing.expectEqual(files_per_torrent, stopped.num_files);
+    try testing.expectEqual(State.paused, stopped.state);
+    try testing.expectEqual(@as(u64, 0), stopped.total_downloaded);
+    try testing.expect(!world.exists("data/magnet-stop/0"));
+    try testing.expectEqual(StopCondition.none, (try daemon.get(content)).stop_condition);
+    try testing.expectEqual(store_mod.RunState.stopped, (try world.saved(content.info_hash)).run_state);
+
+    try daemon.sm.resumeTorrent(&content.hex);
+    try daemon.settle();
+    try testing.expectEqual(State.downloading, (try daemon.sm.getStats(&content.hex)).state);
 }
 
 test "an incomplete download completion move preserves a conflicting file and can be retried" {

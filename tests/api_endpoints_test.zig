@@ -4,6 +4,7 @@ const varuna = @import("varuna");
 const handlers_mod = varuna.rpc.handlers;
 const server_mod = varuna.rpc.server;
 const SessionManager = varuna.daemon.session_manager.SessionManager;
+const State = varuna.daemon.torrent_session.State;
 
 // ── API endpoint tests ─────────────────────────────────────────
 //
@@ -769,6 +770,66 @@ test "torrents/add applies forced only when the torrent starts" {
         @memcpy(&key, hash);
         const saved = ctx.sm.sessions.get(&key) orelse return error.MissingTorrent;
         try std.testing.expectEqual(case.expected, saved.force_start);
+    }
+}
+
+test "torrents/add parses stopCondition and drops it when added stopped" {
+    var el = varuna.io.event_loop.EventLoop.initBare(std.testing.allocator, 0) catch |err| {
+        if (err == error.SystemResources) return error.SkipZigTest;
+        return err;
+    };
+    defer el.deinit();
+    var ctx = TestCtx.init();
+    defer ctx.deinit();
+    ctx.sm.shared_event_loop = &el;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const StopCondition = varuna.daemon.torrent_session.StopCondition;
+
+    for ([_]struct { text: []const u8, stopped: bool, expected: StopCondition }{
+        .{ .text = "MetadataReceived", .stopped = false, .expected = .metadata_received },
+        .{ .text = "FilesChecked", .stopped = false, .expected = .files_checked },
+        .{ .text = "None", .stopped = false, .expected = .none },
+        .{ .text = "Bogus", .stopped = false, .expected = .none },
+        .{ .text = "fileschecked", .stopped = false, .expected = .none },
+        .{ .text = "FilesChecked", .stopped = true, .expected = .none },
+    }, 1..) |case, index| {
+        const hash = try std.fmt.allocPrint(a, "{x:0>40}", .{index});
+        const body = try std.fmt.allocPrint(a, "urls=magnet%3A%3Fxt%3Durn%3Abtih%3A{s}&stopCondition={s}&stopped={}", .{
+            hash,
+            case.text,
+            case.stopped,
+        });
+        const resp = ctx.handle("POST", "/api/v2/torrents/add", body);
+        defer if (resp.owned_body) |b| std.testing.allocator.free(b);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        var key: [40]u8 = undefined;
+        @memcpy(&key, hash);
+        const session = ctx.sm.sessions.get(&key) orelse return error.MissingTorrent;
+        try std.testing.expectEqual(case.expected, session.stop_condition);
+    }
+
+    // A torrent file already has its metadata, so MetadataReceived stops it at once.
+    const multipart =
+        "--b\r\nContent-Disposition: form-data; name=\"torrents\"; filename=\"a.torrent\"\r\n\r\n" ++
+        "d4:infod6:lengthi4e4:name2:aa12:piece lengthi4e6:pieces20:xxxxxxxxxxxxxxxxxxxxee\r\n" ++
+        "--b\r\nContent-Disposition: form-data; name=\"stopCondition\"\r\n\r\nMetadataReceived\r\n--b--\r\n";
+    const response = ctx.handler.handle(std.testing.allocator, .{
+        .method = "POST",
+        .path = "/api/v2/torrents/add",
+        .content_type = "multipart/form-data; boundary=b",
+        .body = multipart,
+        .cookie_sid = &ctx.sid,
+    });
+    defer if (response.owned_body) |b| std.testing.allocator.free(b);
+    try std.testing.expectEqual(@as(u16, 200), response.status);
+    var iter = ctx.sm.sessions.valueIterator();
+    while (iter.next()) |session| {
+        if (session.*.is_magnet) continue;
+        try std.testing.expectEqual(State.paused, session.*.state);
+        try std.testing.expectEqual(StopCondition.none, session.*.stop_condition);
+        try std.testing.expect(session.*.stopped_by_user);
     }
 }
 

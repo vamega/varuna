@@ -683,6 +683,7 @@ pub fn ApiHandlerOf(comptime IO: type) type {
                 // `paused` is the name before qBittorrent 5.
                 .stopped = parseBoolParam(params, "stopped") orelse parseBoolParam(params, "paused") orelse false,
                 .forced = parseBoolParam(params, "forced") orelse false,
+                .stop_condition = TorrentSession.StopCondition.parse(params.get("stopCondition") orelse ""),
                 .skip_checking = parseBoolParam(params, "skip_checking") orelse false,
                 .sequential_download = parseBoolParam(params, "sequentialDownload") orelse false,
                 .first_last_piece_prio = parseBoolParam(params, "firstLastPiecePrio") orelse false,

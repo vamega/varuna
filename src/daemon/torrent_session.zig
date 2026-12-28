@@ -149,6 +149,21 @@ pub const State = enum {
     @"error",
 };
 
+/// qBittorrent's one-shot `torrents/add` stop conditions.
+pub const StopCondition = enum {
+    none,
+    metadata_received,
+    files_checked,
+
+    /// qBittorrent 5.3.2 matches these names case-sensitively. Any other
+    /// value, including an empty one, means `None`.
+    pub fn parse(text: []const u8) StopCondition {
+        if (std.mem.eql(u8, text, "MetadataReceived")) return .metadata_received;
+        if (std.mem.eql(u8, text, "FilesChecked")) return .files_checked;
+        return .none;
+    }
+};
+
 pub const TransferCounters = struct {
     download_speed: u64,
     upload_speed: u64,
@@ -560,6 +575,10 @@ pub fn TorrentSessionOf(comptime IO: type) type {
 
         /// Ignore the queue limits.
         force_start: bool = false,
+
+        /// One-shot add-time stop request. Not persisted: a daemon restart
+        /// before it fires keeps the torrent running under its stored state.
+        stop_condition: StopCondition = .none,
 
         /// A stop that came while the torrent was being checked. The main loop
         /// applies it when the check ends, before any announce.
@@ -1102,6 +1121,20 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             self.pause();
         }
 
+        /// The one-shot stop condition was met. Caller holds the mutex and
+        /// the torrent is not attached to the event loop.
+        fn finishStopConditionLocked(self: *Self) void {
+            self.stop_condition = .none;
+            self.stopped_by_user = true;
+            self.endSeeding();
+            self.endActive();
+            self.state = .paused;
+            self.leaveTrackers();
+            self.cancelTrackerRequests();
+            self.stopDhtSearch();
+            self.savePatch(.{ .run_state = .stopped });
+        }
+
         fn seedingClock(self: *const Self) Clock {
             return if (self.shared_event_loop) |el| el.clock else .real;
         }
@@ -1581,6 +1614,10 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             const session = &(self.session orelse return false);
 
             const bytes_complete = self.trackKnownPieces() catch return false;
+            if (self.stop_condition == .files_checked) {
+                self.finishStopConditionLocked();
+                return true;
+            }
             if (bytes_complete == session.totalSize()) {
                 self.beginSeeding();
                 self.pending_seed_setup = true;
@@ -1764,6 +1801,11 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             if (self.resume_pieces) |*rp| {
                 rp.deinit(self.allocator);
                 self.resume_pieces = null;
+            }
+
+            if (self.stop_condition == .files_checked) {
+                self.finishStopConditionLocked();
+                return;
             }
 
             if (recheck_bytes_complete == session.totalSize()) {
@@ -3962,6 +4004,12 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             // such as finished pieces, are saved after this one.
             self.savePatch(.{ .metainfo = torrent_bytes, .name = self.name });
             log.info("received magnet metadata", .{ .info_hash = self.info_hash_hex, .name = self.name, .bytes = self.total_size });
+
+            if (self.stop_condition == .metadata_received) {
+                self.magnet_peers.clearAndFree(self.allocator);
+                self.finishStopConditionLocked();
+                return;
+            }
 
             // Whoever had the metadata has the data too.
             var peers: std.ArrayList(PendingPeer) = .empty;

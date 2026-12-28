@@ -102,6 +102,8 @@ pub const AddOptions = struct {
     stopped: bool = false,
     /// Ignore the queue limits when starting. Ignored with `stopped`.
     forced: bool = false,
+    /// One-shot stop after metadata arrives or the first check finishes.
+    stop_condition: torrent_session_mod.StopCondition = .none,
     /// Believe that the files are complete and right. See `skipCheck`.
     skip_checking: bool = false,
     sequential_download: bool = false,
@@ -1119,6 +1121,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
                     session.resume_db_path = self.resume_db_path;
                 session.state = .paused;
                 session.stopped_by_user = options.stopped;
+                session.stop_condition = if (options.stopped) .none else options.stop_condition;
                 session.sequential_download = options.sequential_download;
                 session.first_last_piece_prio = options.first_last_piece_prio;
                 if (options.skip_checking) try session.skipCheck();
@@ -1134,12 +1137,18 @@ pub fn SessionManagerOf(comptime IO: type) type {
 
             self.mutex.lock();
             defer self.mutex.unlock();
-            self.saveNewTorrentLocked(session, options) catch |err| {
+            const stop_immediately = session.stop_condition == .metadata_received and session.torrent_bytes.len > 0;
+            if (stop_immediately) {
+                session.stop_condition = .none;
+                session.stopped_by_user = true;
+                session.state = .paused;
+            }
+            self.saveNewTorrentLocked(session, options, stop_immediately) catch |err| {
                 self.queue_manager.removeTorrent(session.info_hash_hex);
                 _ = self.sessions.remove(hash);
                 return err;
             };
-            if (!options.stopped) self.startSessionLocked(session, options.forced);
+            if (!options.stopped and !stop_immediately) self.startSessionLocked(session, options.forced);
             return session;
         }
 
@@ -1157,11 +1166,11 @@ pub fn SessionManagerOf(comptime IO: type) type {
             return false;
         }
 
-        fn saveNewTorrentLocked(self: *Self, session: *TorrentSession, options: AddOptions) !void {
+        fn saveNewTorrentLocked(self: *Self, session: *TorrentSession, options: AddOptions, stopped_now: bool) !void {
             const writer = self.store_writer orelse return;
             var arena = std.heap.ArenaAllocator.init(self.allocator);
             defer arena.deinit();
-            const run_state: torrent_store.RunState = if (options.stopped)
+            const run_state: torrent_store.RunState = if (options.stopped or stopped_now)
                 .stopped
             else if (options.forced)
                 .forced
