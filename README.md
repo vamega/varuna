@@ -70,7 +70,7 @@ zig build build-tui -Doptimize=ReleaseSafe
 
 Useful build flags:
 - `-Dsqlite=system|bundled|amalgamation` — SQLite linking strategy (default `system` for local builds, `amalgamation` for `dist`).
-- `-Dtls=boringssl|system_boringssl|none` — TLS backend for HTTPS trackers, web seeds, and HTTPS proxies (default `boringssl`; `nix develop` sets `VARUNA_DEBUG_TLS=system_boringssl` for faster debug builds).
+- `-Dtls=boringssl|system_boringssl|none` — TLS backend for HTTPS trackers, web seeds, HTTPS proxies, and `varuna-tui` connections (default `boringssl`; `nix develop` sets `VARUNA_DEBUG_TLS=system_boringssl` for faster debug builds).
 - `-Dcares=bundled|system` — c-ares linking strategy for Linux DNS (`system` requires c-ares 1.34+).
 - `-Ddns=linux|threadpool` — DNS resolver implementation (default `linux` on Linux, `threadpool` on macOS).
 - `-Dcrypto=varuna|stdlib|boringssl` — SHA-1 / crypto implementation (default `varuna`, which uses runtime x86-64 SHA-NI / Arm64 SHA1 hardware detection with software fallback).
@@ -151,11 +151,19 @@ The WebAPI listens on `http://127.0.0.1:8080` by default (default login: `admin`
 # Connects using the address and credentials from your Varuna config:
 ./zig-out/bin/varuna-tui
 
-# Or connect to a specific host and port (HTTP only):
+# Or connect to a specific daemon over plain HTTP:
 VARUNA_PASSWORD="change-this-password" ./zig-out/bin/varuna-tui 127.0.0.1:8080
+
+# Connect to a remote daemon behind a TLS reverse proxy, optionally mounted at a path prefix:
+VARUNA_PASSWORD="change-this-password" ./zig-out/bin/varuna-tui https://box.example/varuna
+
+# Trust a private or self-signed reverse proxy CA. Host name/IP and certificate verification stay enabled:
+./zig-out/bin/varuna-tui --ca-file /etc/ssl/private/proxy-ca.pem https://box.example/varuna
 ```
 
-You can also pass `--username NAME`, `--password-file FILE`, or `--colour rgb|256|none|auto`. Press `?` inside the interface for the key list (`j`/`k` to move, `space` to pause/resume, `a` to add, `d` to remove, `/` to search, `P` for server preferences, `x` for torrent actions, `Q` for queue and seeding controls, `q` to quit).
+The target may be `host:port` (HTTP, port 8080 when omitted), `http://host[:port][/prefix]` (default port 80), or `https://host[:port][/prefix]` (default port 443, including `[::1]` IPv6 addresses). HTTPS also reads `SSL_CERT_FILE` / `NIX_SSL_CERT_FILE`; an invalid or untrusted certificate is refused before login.
+
+You can also pass `--username NAME`, `--password-file FILE`, `--ca-file FILE`, or `--colour rgb|256|none|auto`. Press `?` inside the interface for the key list (`j`/`k` to move, `space` to pause/resume, `a` to add, `d` to remove, `/` to search, `P` for server preferences, `x` for torrent actions, `Q` for queue and seeding controls, `q` to quit).
 
 **Command-line client (`varuna-ctl`)**:
 

@@ -159,9 +159,9 @@ An agent can look at `varuna-tui` without a terminal:
 - `--daemon empty|many|offline|silent|login|error` shows other situations.
 - `--real 127.0.0.1:8080` starts the real program in a pseudo-terminal and reads its output with Ghostty's emulator. Set `VARUNA_PASSWORD` to sign in, and begin the keys with `wait:"online"`.
 - `zig build test-tui` checks the logic and compares whole screens with `tests/tui/snapshots/`. A failure shows the changed rows, columns and styles. After an intended change: `TUI_ACCEPT=1 zig build test-tui`, then read the diff of the snapshots before you commit.
-- `zig build test-tui-pty` runs the real program against two daemons and a tracker on the loopback interface.
+- `zig build test-tui-pty` runs the real program against two daemons and a tracker on the loopback interface, including HTTPS through a path-prefixed reverse proxy and refused untrusted or mismatched certificates.
 - `zig build measure-tui -Doptimize=safe -- 10000` reports the time and memory that the real program needs for a long list. `test-tui-pty` runs it with two deltas of each kind.
-- `zig build build-tui` installs `zig-out/bin/varuna-tui`; `zig build run-tui -- 127.0.0.1:8080` runs it.
+- `zig build build-tui` installs `zig-out/bin/varuna-tui`; `zig build run-tui -- 127.0.0.1:8080` or `-- --ca-file FILE https://host/prefix` runs it.
 
 Press `P` for [server preferences](progress-reports/2026-12-25-tui-server-preferences.md). Use `[` and `]` to switch groups, Enter to stage edits, and `w` to apply them.
 
@@ -226,6 +226,7 @@ See [docs/io_uring_static_violation_analysis.md](docs/io_uring_static_violation_
 
 ## Key Docs
 - [Canonical version identity](progress-reports/2026-12-28-version-identity.md) - `build.zig.zon` as the single version source for binaries, peer IDs, HTTP `User-Agent` and BEP 10 client identification
+- [varuna-tui HTTPS](progress-reports/2026-12-28-tui-https.md) - URL targets, path prefixes, custom CA bundles, fail-closed certificate and host verification, and live reverse-proxy tests
 - [Lean 4 formal verification suite and audit fixes](progress-reports/2026-12-28-formal-lean-and-audit-fixes.md) - 18 std-only Lean 4 modules (unified `io_uring` `LoanHolder`, BEP 52 Merkle, layout bijection, file ownership, uTP seq/SACK, DHT `PeerStore`, allocators), `BlockingOpPool.tla`, sharpened `QF_BV` Z3 suite, and real fixes in `peer_store`, `file_owners`, `ledbat`, `layout`, and `mutants`
 - [Share limits](progress-reports/2026-12-28-share-limits.md) - inactive seeding limits, per-torrent share-limit actions and schema v8 persistence
 - [Transfer accounting](progress-reports/2026-12-28-transfer-accounting.md) - wire bytes vs verified bytes, daemon-run session totals, qBittorrent share ratios and persisted monotonic active time
