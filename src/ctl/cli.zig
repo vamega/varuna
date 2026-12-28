@@ -6,6 +6,7 @@ const printReport = @import("logging").report;
 const varuna = @import("varuna");
 const net = @import("net_compat");
 const api_client = @import("api_client.zig");
+const target = @import("target.zig");
 
 const Allocator = std.mem.Allocator;
 const Request = api_client.Request;
@@ -18,6 +19,10 @@ pub const GlobalOptions = struct {
     username: []const u8,
     password: []const u8,
     format: Format = .json,
+    /// Raw `--url` target; `resolveTarget` parses and validates it.
+    url: ?[]const u8 = null,
+    /// Optional CA bundle for HTTPS, in addition to the default roots.
+    ca_file: ?[]const u8 = null,
 };
 
 pub const UsageError = error{
@@ -125,9 +130,20 @@ pub fn parseGlobalOptions(args: []const []const u8, options: *GlobalOptions) Usa
             options.password = value;
         } else if (std.mem.eql(u8, args[i], "--format")) {
             options.format = std.meta.stringToEnum(Format, value) orelse return error.InvalidValue;
+        } else if (std.mem.eql(u8, args[i], "--url")) {
+            options.url = value;
+        } else if (std.mem.eql(u8, args[i], "--ca-file")) {
+            if (value.len == 0) return error.InvalidValue;
+            options.ca_file = value;
         } else return error.UnknownOption;
     }
     return i;
+}
+
+/// The `--url` target, or the daemon config file's HTTP address.
+pub fn resolveTarget(options: GlobalOptions, default_host: []const u8, default_port: u16) target.Error!target.Target {
+    if (options.url) |raw| return target.parse(raw);
+    return .{ .host = default_host, .port = default_port };
 }
 
 /// `args` follows the command name. An argument that the command does not use
@@ -385,4 +401,67 @@ test "parseGlobalOptions stops at the command" {
     try testing.expectError(error.InvalidValue, parseGlobalOptions(&.{ "", "--format", "xml" }, &options));
     try testing.expectError(error.MissingValue, parseGlobalOptions(&.{ "", "--password" }, &options));
     try testing.expectError(error.UnknownOption, parseGlobalOptions(&.{ "", "--user", "x" }, &options));
+}
+
+test "parseGlobalOptions parses --url and --ca-file" {
+    var options = GlobalOptions{ .username = "admin", .password = "adminadmin" };
+    const args = [_][]const u8{
+        "varuna-ctl", "--url", "https://box.example:8443/varuna", "--ca-file", "proxy-ca.pem", "list",
+    };
+    try testing.expectEqual(5, try parseGlobalOptions(&args, &options));
+    try testing.expectEqualStrings("https://box.example:8443/varuna", options.url.?);
+    try testing.expectEqualStrings("proxy-ca.pem", options.ca_file.?);
+
+    try testing.expectError(error.MissingValue, parseGlobalOptions(&.{ "", "--url" }, &options));
+    try testing.expectError(error.MissingValue, parseGlobalOptions(&.{ "", "--ca-file" }, &options));
+    try testing.expectError(error.InvalidValue, parseGlobalOptions(&.{ "", "--ca-file", "" }, &options));
+}
+
+test "resolveTarget uses --url or the config file address" {
+    const fallback_options = GlobalOptions{ .username = "u", .password = "p" };
+    const fallback = try resolveTarget(fallback_options, "127.0.0.1", 8080);
+    try testing.expectEqual(target.Scheme.http, fallback.scheme);
+    try testing.expectEqualStrings("127.0.0.1", fallback.host);
+    try testing.expectEqual(@as(u16, 8080), fallback.port);
+    try testing.expectEqualStrings("", fallback.base_path);
+
+    const https_options = GlobalOptions{ .username = "u", .password = "p", .url = "https://box.example:8443/varuna/" };
+    const https = try resolveTarget(https_options, "ignored", 1);
+    try testing.expectEqual(target.Scheme.https, https.scheme);
+    try testing.expectEqualStrings("box.example", https.host);
+    try testing.expectEqual(@as(u16, 8443), https.port);
+    try testing.expectEqualStrings("/varuna", https.base_path);
+
+    const http_options = GlobalOptions{ .username = "u", .password = "p", .url = "http://box.example/prefix" };
+    const http = try resolveTarget(http_options, "ignored", 1);
+    try testing.expectEqual(target.Scheme.http, http.scheme);
+    try testing.expectEqual(@as(u16, 80), http.port);
+    try testing.expectEqualStrings("/prefix", http.base_path);
+
+    const ipv6_options = GlobalOptions{ .username = "u", .password = "p", .url = "https://[::1]:8443/varuna" };
+    const ipv6 = try resolveTarget(ipv6_options, "ignored", 1);
+    try testing.expectEqual(target.Scheme.https, ipv6.scheme);
+    try testing.expectEqualStrings("::1", ipv6.host);
+    try testing.expectEqual(@as(u16, 8443), ipv6.port);
+    try testing.expectEqualStrings("/varuna", ipv6.base_path);
+
+    const bad_options = [_]GlobalOptions{
+        .{ .username = "u", .password = "p", .url = "" },
+        .{ .username = "u", .password = "p", .url = "ftp://box.example" },
+        .{ .username = "u", .password = "p", .url = "http://user:pass@box.example" },
+        .{ .username = "u", .password = "p", .url = "https://box.example/varuna?x=1" },
+        .{ .username = "u", .password = "p", .url = "https://box.example:99999" },
+        .{ .username = "u", .password = "p", .url = "http://[::1" },
+    };
+    const expected = [_]target.Error{
+        error.EmptyTarget,
+        error.UnsupportedScheme,
+        error.UserInfoNotAllowed,
+        error.QueryOrFragmentNotAllowed,
+        error.InvalidPort,
+        error.InvalidHost,
+    };
+    for (bad_options, expected) |options, err| {
+        try testing.expectError(err, resolveTarget(options, "ignored", 1));
+    }
 }

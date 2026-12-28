@@ -135,6 +135,8 @@ contradictory-torrent-blames-peers	src.root	io.peer_policy.test.a hybrid piece n
 contradictory-torrent-passes-recheck	tests.all	recheck_test.test.a recheck of a hybrid torrent checks both hashes
 control-message-misses-reuse	src.root	io.buffer_pools.test.message buffers reuse within each class and allocate oversized messages exactly
 creator-piece-length-unlimited	src.root	torrent.create.test.the creator refuses a piece that no client would load
+ctl-ca-file-option-dropped	src.ctl.root	cli.test.parseGlobalOptions parses --url and --ca-file
+ctl-url-option-ignored	src.ctl.root	cli.test.resolveTarget uses --url or the config file address
 current-buffer-takes-part-of-block	src.root	io.protocol.test.a PIECE that is not one whole block is ignored without a DownloadingPiece too
 dead-tracker-holds-up-the-stop	tests.all	magnet_test.test.an idle daemon that stops says goodbye to its tracker, but not for long
 delayed-hash-lets-loop-sleep	src.root	io.hasher.test.SimHasher: verify results can be delayed by drain ticks

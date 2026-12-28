@@ -2,6 +2,7 @@ const std = @import("std");
 const varuna = @import("varuna");
 const api_client = @import("api_client.zig");
 const cli = @import("cli.zig");
+const target = @import("target.zig");
 const fs = @import("fs_compat");
 
 const Writer = std.Io.Writer;
@@ -71,13 +72,28 @@ fn run(arena: std.mem.Allocator, init: std.process.Init.Minimal, stdout: *Writer
         log.err("invalid arguments", .{ .reason = err, .command = command.name, .usage = command.args });
         return 1;
     };
-
-    var client = api_client.Client{ .arena = arena, .host = cfg.apiHost(), .port = cfg.api_port };
-    client.login(options.username, options.password) catch |err| {
-        log.err("login failed", .{ .reason = err });
+    const resolved = cli.resolveTarget(options, cfg.apiHost(), cfg.api_port) catch |err| {
+        log.err("invalid --url", .{ .reason = target.describe(err), .value = options.url orelse "" });
         return 1;
     };
-    switch (try client.send(request)) {
+
+    var client = api_client.Client{
+        .arena = arena,
+        .scheme = resolved.scheme,
+        .host = resolved.host,
+        .port = resolved.port,
+        .base_path = resolved.base_path,
+        .ca_file = options.ca_file,
+    };
+    client.login(options.username, options.password) catch |err| {
+        log.err("login failed", .{ .reason = reason(err) });
+        return 1;
+    };
+    const reply = client.send(request) catch |err| {
+        log.err("request failed", .{ .reason = reason(err) });
+        return 1;
+    };
+    switch (reply) {
         .failed => |response| {
             log.err("HTTP request failed", .{ .status = response.status, .body = response.body });
             return 1;
@@ -97,6 +113,19 @@ fn run(arena: std.mem.Allocator, init: std.process.Init.Minimal, stdout: *Writer
             return 0;
         },
     }
+}
+
+fn reason(err: anyerror) []const u8 {
+    return switch (err) {
+        error.TlsCertVerifyFailed => "the daemon's TLS certificate could not be verified",
+        error.TlsHandshakeFailed => "the TLS handshake with the daemon failed",
+        error.TlsInitFailed, error.TlsSslFailed => "TLS could not be started",
+        error.CertificateLoadFailed => "the CA certificate file could not be loaded",
+        error.HttpsNotSupported, error.TlsNotAvailable => "this build does not support HTTPS",
+        error.TlsReadFailed, error.TlsWriteFailed => "the encrypted connection failed",
+        error.AuthenticationFailed => "authentication failed",
+        else => @errorName(err),
+    };
 }
 
 fn readFile(arena: std.mem.Allocator, path: []const u8) anyerror![]const u8 {
@@ -125,7 +154,14 @@ fn printUsage(w: *Writer) !void {
         \\  -V, --version          print the program version
         \\  --username <user>      API username (default: from the config file)
         \\  --password <pass>      API password (default: from the config file)
+        \\  --url <target>         daemon address: host[:port] (HTTP, default 8080),
+        \\                         http://host[:port][/prefix], or
+        \\                         https://host[:port][/prefix] (default: config file)
+        \\  --ca-file <file>       trust certificates signed by the CAs in FILE (PEM)
         \\  --format <json|human>  human indents the JSON (default: json)
+        \\
+        \\HTTPS verifies the server certificate and host name/IP; SSL_CERT_FILE and
+        \\NIX_SSL_CERT_FILE are read too.
         \\
         \\commands:
         \\

@@ -1908,9 +1908,108 @@ fn runCtl(shell: *Shell) !void {
             else => return err,
         }
     }
+
+    // HTTPS through a path-prefixed reverse proxy, and fail-closed rejection
+    // of untrusted, mismatched or unloadable certificates.
+    const proxy_port = try shell.portOrFree(null);
+    const https_dir = try shell.path(&.{ work_dir, "https" });
+    try shell.makePath(https_dir);
+    const request_log = try shell.path(&.{ https_dir, "requests.log" });
+    try shell.writeFile(request_log, "");
+    var proxy = try shell.spawnLogged(&.{
+        "python3",
+        try shell.absPath("scripts/tui_https_proxy.py"),
+        "--port",
+        try shell.fmt("{d}", .{proxy_port}),
+        "--bind",
+        "127.0.0.1",
+        "--bind",
+        "127.0.0.2",
+        "--backend",
+        try shell.fmt("127.0.0.1:{d}", .{api_port}),
+        "--prefix",
+        "/varuna",
+        "--cert",
+        try shell.absPath("testdata/tls/test-leaf.pem"),
+        "--key",
+        try shell.absPath("testdata/tls/test-leaf-key.pem"),
+        "--request-log",
+        request_log,
+    }, .{
+        .stdout_log = try shell.path(&.{ https_dir, "proxy.out" }),
+        .stderr_log = try shell.path(&.{ https_dir, "proxy.err" }),
+    });
+    defer proxy.stop();
+    try shell.waitForService(&proxy, proxy_port, 10_000);
+    const ca = try shell.absPath("testdata/tls/test-ca.pem");
+    const target_url = try shell.fmt("https://127.0.0.1:{d}/varuna", .{proxy_port});
+
+    try ctlExpect(shell, work_dir, &.{ "--url", target_url, "--ca-file", ca, "list" }, "\"name\":\"AT&T\"");
+    try ctlExpect(shell, work_dir, &.{ "--url", target_url, "--ca-file", ca, "stats" }, "\"connection_status\"");
+    try ctlExpect(shell, work_dir, &.{ "--url", target_url, "--ca-file", ca, "version" }, "2.16.2");
+    try ctlExpect(shell, work_dir, &.{ "--url", target_url, "--ca-file", ca, "metrics" }, "varuna_torrents 1\n");
+
+    // Nothing below may reach the proxy with an HTTP request.
+    try shell.writeFile(request_log, "");
+    try ctlExpectFailure(shell, work_dir, &.{ "--url", target_url, "list" }, "TLS certificate could not be verified");
+    try ctlExpectFailure(shell, work_dir, &.{
+        "--url", try shell.fmt("https://127.0.0.2:{d}/varuna", .{proxy_port}), "--ca-file", ca, "list",
+    }, "TLS certificate could not be verified");
+    try ctlExpectFailure(shell, work_dir, &.{
+        "--url", target_url, "--ca-file", try shell.absPath("testdata/tls/missing-ca.pem"), "list",
+    }, "CA certificate file could not be loaded");
+    proxy.stop();
+    const request_bytes = try fs.cwd().readFileAlloc(shell.allocator, request_log, 1 << 20);
+    defer shell.allocator.free(request_bytes);
+    if (request_bytes.len != 0) {
+        printReport("refused HTTPS clients reached the proxy:\n{s}\n", .{request_bytes});
+        return error.RequestAfterRefusedTls;
+    }
+
     try ctlExpect(shell, work_dir, &.{ "shutdown", "--timeout", "0" }, "Shutdown initiated");
     daemon.asked_to_end = true;
     printReport("varuna-ctl scenarios PASSED\n", .{});
+}
+
+const CtlRun = struct {
+    stdout: []u8,
+    stderr: []u8,
+    code: u8,
+
+    fn deinit(self: CtlRun, allocator: std.mem.Allocator) void {
+        allocator.free(self.stdout);
+        allocator.free(self.stderr);
+    }
+};
+
+fn ctlRun(shell: *Shell, config_dir: []const u8, args: []const []const u8) !CtlRun {
+    const exe = try shell.path(&.{ shell.root, "zig-out/bin/varuna-ctl" });
+    const argv = try std.mem.concat(shell.allocator, []const u8, &.{ &.{exe}, args });
+    defer shell.allocator.free(argv);
+    const result = try std.process.run(shell.allocator, shell.io, .{
+        .argv = argv,
+        .cwd = .{ .path = config_dir },
+        .environ_map = &shell.env,
+        .stdout_limit = .limited(16 * 1024 * 1024),
+        .stderr_limit = .limited(16 * 1024 * 1024),
+    });
+    const code: u8 = switch (result.term) {
+        .exited => |code| code,
+        .signal, .stopped, .unknown => 255,
+    };
+    return .{ .stdout = result.stdout, .stderr = result.stderr, .code = code };
+}
+
+fn ctlExpectFailure(shell: *Shell, config_dir: []const u8, args: []const []const u8, needle: []const u8) !void {
+    const result = try ctlRun(shell, config_dir, args);
+    defer result.deinit(shell.allocator);
+    if (result.code == 0) {
+        printReport("expected varuna-ctl to fail, but it succeeded:\n{s}\n", .{result.stdout});
+        return error.CtlHidAnError;
+    }
+    if (std.mem.indexOf(u8, result.stderr, needle) != null) return;
+    printReport("expected {s} in varuna-ctl stderr, got:\n{s}\n", .{ needle, result.stderr });
+    return error.UnexpectedCtlDiagnostic;
 }
 
 fn expectCliVersion(shell: *Shell, exe: []const u8, cwd: []const u8, expected: []const u8) !void {

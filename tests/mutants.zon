@@ -5559,4 +5559,16 @@
         .old = "        if (ca_file) |path| {\n            if (!loadVerifyFile(ctx, path)) return error.CertificateLoadFailed;\n            loaded = true;\n        }",
         .new = "        if (ca_file) |_| {\n            loaded = true;\n        }",
     },
+    .{
+        .name = "ctl-url-option-ignored",
+        .file = "src/ctl/cli.zig",
+        .old = "if (options.url) |raw| return target.parse(raw);",
+        .new = "if (options.url) |_| {}",
+    },
+    .{
+        .name = "ctl-ca-file-option-dropped",
+        .file = "src/ctl/cli.zig",
+        .old = "options.ca_file = value;",
+        .new = "options.ca_file = null;",
+    },
 }
