@@ -1,6 +1,6 @@
 # Native macOS development
 
-The native macOS daemon uses `kqueue_posix` by default. `kqueue_mmap` is also available for testing; as on the other mmap backends, a disk fault can raise `SIGBUS` and stop the daemon. macOS uses the system resolver, and TLS defaults to the pinned vendored BoringSSL.
+The native macOS daemon uses `kqueue_posix` by default. `kqueue_mmap` is also available for testing. As on the other mmap backends, a disk fault can raise `SIGBUS` and stop the daemon. macOS uses the system resolver, and TLS defaults to the pinned vendored BoringSSL.
 
 ## Toolchain and checkout
 
@@ -53,8 +53,6 @@ Run the native integration checks when changing daemon or backend behavior:
 /opt/homebrew/bin/mise exec -- zig build test-ctl-e2e
 ~~~
 
-The native backend matrix exercises both `kqueue_posix` and `kqueue_mmap`. Restart coverage sends both `SIGTERM` and `SIGKILL` through each backend. The swarm uses the repository's local tracker fixture, so it does not need a public tracker or a separate tracker installation. `test-tui` checks the snapshots. The repository's `test-tui-pty` Ghostty harness is Linux-only; on the Mac, a manual SSH PTY run checked resize, quit, and SIGTERM terminal restoration.
+The Mac integration run passed the native swarm matrix across `kqueue_posix` and `kqueue_mmap`, restart checks with `SIGTERM` and `SIGKILL` on both backends, web-seed, selective-download, and `varuna-ctl` checks. The `test-tui` snapshot check passed too. The swarm uses the repository's local tracker fixture, so it does not need a public tracker or a separate tracker installation. The repository's `test-tui-pty` Ghostty harness is Linux-only. A manual SSH PTY run on the Mac checked resize, quit, and SIGTERM terminal restoration.
 
-The latest full native `zig build test -j2` run still had two crashes in HTTP proxy SimIO DNS poll teardown; the failing path is under investigation. This is separate from the native integration checks listed above.
-
-Run the repository verifier with `zig build verify`. Its platform-specific checks depend on the host, and `-- --full` adds longer and optional checks. On the Mac used for the native integration work, `qbittorrent-nox`, `tlc`, `z3`, and `valgrind` were unavailable, so real qBittorrent comparison and formal verification were not part of that run. Syscall tracing with `strace` is Linux-specific. Check the verifier summary for checks that require a different host or optional tools. See [formal verification setup](../formal/README.md) for those tools.
+Run the repository verifier with `zig build verify`. Its platform-specific checks depend on the host, and `-- --full` adds longer and optional checks. On the Mac used for the native integration work, `qbittorrent-nox`, `tlc`, `z3`, and `valgrind` were unavailable, so real qBittorrent comparison and formal verification were not part of that run. Syscall tracing with `strace` is Linux-specific. Check the verifier summary for checks that require a different host or optional tools. The latest full suite result is recorded in the [progress report](../progress-reports/2026-12-28-macos-native-onboarding.md). See [formal verification setup](../formal/README.md) for those tools.
