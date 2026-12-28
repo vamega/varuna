@@ -97,6 +97,8 @@ fn repeat(win: Window, x: usize, y: usize, glyph: []const u8, n: usize, style: S
     for (0..n) |i| cell(win, x + i, y, .{ .bytes = glyph, .width = 1 }, style);
 }
 
+const OverlayLine = struct { text: []const u8, style: Style };
+
 /// How a list row is highlighted.
 const Pen = struct {
     theme: Theme,
@@ -181,6 +183,12 @@ const Context = struct {
         if (x + 4 < end) {
             x += put(win, x, 0, "● ", status.style, 2);
             x += put(win, x, 0, status.text, if (s.connection == .online) t.dim() else status.style, end - x);
+        }
+        const warning_count = s.warningCount();
+        if (warning_count > 0 and x + 3 < end) {
+            const badge = self.fmt("! {d} {s}", .{ warning_count, if (warning_count == 1) "warn" else "warns" });
+            const style = bold(if (s.hasCriticalWarning()) t.bad() else t.warn());
+            if (x + 2 + badge.len < end) x += 2 + put(win, x + 2, 0, badge, style, end - x - 2);
         }
         if (s.address.len > 0 and x + 2 + s.address.len < end) x += 2 + put(win, x + 2, 0, s.address, t.dim(), end - x - 2);
         if (s.connection == .online) {
@@ -914,6 +922,7 @@ const Context = struct {
             .queue => |*m| self.queue_controls(win, m),
             .tracker => |*m| self.tracker_dialog(win, m),
             .help => |*m| self.help(win, &m.scroll),
+            .warnings => |*m| self.warningsDialog(win, &m.scroll),
             .login => |*m| {
                 const in = self.dialog(win, "Sign in", 64, 10, false);
                 _ = put(in, 3, 0, self.fmt("The daemon at {s} asks for a login.", .{s.address}), t.dim(), in.width -| 4);
@@ -940,7 +949,9 @@ const Context = struct {
                 self.keys(in, 7, &.{ .{ "enter", "add" }, .{ "tab", "next field" }, .{ "space", "toggle" }, .{ "esc", "cancel" } });
             },
             .remove => |m| {
-                const in = self.dialog(win, if (m.targets.count == 1) "Remove a torrent" else self.fmt("Remove {d} torrents", .{m.targets.count}), 76, 10, m.with_data);
+                const rich = m.with_data and (m.preview != null or m.preview_pending);
+                const extra = m.with_data and m.preview != null and (m.preview.?.blocked.len > 0 or m.preview.?.will_keep.len > 0);
+                const in = self.dialog(win, if (m.targets.count == 1) "Remove a torrent" else self.fmt("Remove {d} torrents", .{m.targets.count}), 76, if (extra) 13 else 10, m.with_data);
                 self.targetName(in, m.targets);
                 const choices = [_][]const u8{ "Remove from the list, keep the files", "Remove from the list and delete the files" };
                 for (choices, 0..) |choice, i| {
@@ -952,7 +963,39 @@ const Context = struct {
                     _ = put(in, 3, 5, self.fmt("Up to {s} on disk WILL BE DELETED. This cannot be undone.", .{self.with(text.size, m.targets.size)}), bold(t.bad()), in.width -| 4)
                 else
                     _ = put(in, 3, 5, "No data will be deleted.", t.up(), in.width -| 4);
-                self.keys(in, 7, &.{ .{ "enter", if (m.with_data) "remove and delete files" else "remove, keep files" }, .{ "↑↓", "choose" }, .{ "esc", "cancel" } });
+                if (rich) {
+                    if (m.preview) |p| {
+                        _ = put(in, 3, 6, self.fmt("Will delete {d} exclusive {s} ({s}); will keep {d} shared ({s}).", .{
+                            p.will_delete_count,
+                            if (p.will_delete_count == 1) "file" else "files",
+                            self.with(text.size, p.will_delete_bytes),
+                            p.will_keep_count,
+                            self.with(text.size, p.will_keep_bytes),
+                        }), bold(t.bad()), in.width -| 4);
+                        if (extra) {
+                            var y: usize = 7;
+                            if (p.blocked.len > 0 and y <= 8) {
+                                _ = put(in, 3, y, self.fmt("Blocked: {s} ({s})", .{ p.blocked[0].name, p.blocked[0].reason }), t.bad(), in.width -| 4);
+                                y += 1;
+                            }
+                            if (p.will_keep.len > 0 and y <= 8) {
+                                const keep = p.will_keep[0];
+                                _ = put(in, 3, y, self.fmt("Kept: {s}", .{keep.path}), .{}, in.width -| 4);
+                                y += 1;
+                                if (y <= 8) {
+                                    const owners = self.ownersText(keep.other_owners);
+                                    _ = put(in, 3, y, if (owners.len > 0)
+                                        self.fmt("  used by: {s}", .{owners})
+                                    else
+                                        self.fmt("  {s}", .{keep.reason}), t.dim(), in.width -| 4);
+                                }
+                            }
+                        }
+                    } else if (m.preview_pending) {
+                        _ = put(in, 3, 6, "Checking which files will be deleted…", t.dim(), in.width -| 4);
+                    }
+                }
+                self.keys(in, in.height -| 1, &.{ .{ "enter", if (m.with_data) "remove and delete files" else "remove, keep files" }, .{ "↑↓", "choose" }, .{ "esc", "cancel" } });
             },
             .recheck => |m| {
                 const in = self.dialog(win, "Recheck", 76, 7, false);
@@ -1002,7 +1045,8 @@ const Context = struct {
     fn manage(self: *Context, win: Window, m: *model.Manage) void {
         const t = self.theme;
         if (m.editing) {
-            const in = self.dialog(win, m.action.label(), 84, 9, false);
+            const has_preview = m.action == .move and (m.preview != null or m.preview_pending);
+            const in = self.dialog(win, m.action.label(), 84, if (has_preview) 12 else 9, false);
             _ = put(in, 3, 0, m.name, bold(.{}), in.width -| 5);
             const detail = switch (m.action) {
                 .rename => "Display name",
@@ -1015,13 +1059,50 @@ const Context = struct {
             line.fill(.{ .style = .{ .bg = t.color(0x1f2335) } });
             _ = self.field(line, &m.field, true, "");
             if (m.problem.len != 0) _ = put(in, 3, 4, m.problem, t.bad(), in.width -| 5);
+            if (has_preview) {
+                if (m.preview) |loaded| {
+                    const p = loaded.data;
+                    var y: usize = 5;
+                    if (!p.can_move and y <= 8) {
+                        _ = put(in, 3, y, self.fmt("Cannot move: {s}", .{moveReason(p.reason)}), t.bad(), in.width -| 5);
+                        y += 1;
+                    }
+                    if (p.conflicts.len > 0 and y <= 8) {
+                        const issue = p.conflicts[0];
+                        _ = put(in, 3, y, self.fmt("Conflict: {s}", .{issue.path}), t.bad(), in.width -| 5);
+                        y += 1;
+                        if (y <= 8) {
+                            const owners = self.ownersText(issue.other_owners);
+                            _ = put(in, 3, y, if (owners.len > 0)
+                                self.fmt("  used by: {s}", .{owners})
+                            else
+                                self.fmt("  {s}", .{issue.reason}), t.dim(), in.width -| 5);
+                            y += 1;
+                        }
+                    }
+                    if (p.shared_sources.len > 0 and y <= 8) {
+                        const issue = p.shared_sources[0];
+                        _ = put(in, 3, y, self.fmt("Shared source: {s}", .{issue.path}), t.warn(), in.width -| 5);
+                        y += 1;
+                        if (y <= 8) {
+                            const owners = self.ownersText(issue.other_owners);
+                            _ = put(in, 3, y, if (owners.len > 0)
+                                self.fmt("  used by: {s}", .{owners})
+                            else
+                                self.fmt("  {s}", .{issue.reason}), t.dim(), in.width -| 5);
+                        }
+                    }
+                } else if (m.preview_pending) {
+                    _ = put(in, 3, 5, "Checking destination…", t.dim(), in.width -| 5);
+                }
+            }
             const verb = switch (m.action) {
                 .rename => "rename",
                 .move => "request move",
                 .export_torrent => "save",
                 .copy_magnet => unreachable,
             };
-            self.keys(in, 6, &.{ .{ "enter", verb }, .{ "esc", "back" } });
+            self.keys(in, in.height -| 1, &.{ .{ "enter", verb }, .{ "esc", "back" } });
             return;
         }
 
@@ -1166,6 +1247,18 @@ const Context = struct {
             self.keys(in, keys_y, &.{.{ "esc", "back" }});
     }
 
+    fn ownersText(self: *Context, owners: []const api.NamedOwner) []const u8 {
+        if (owners.len == 0) return "";
+        var out: std.ArrayList(u8) = .empty;
+        const a = self.arena;
+        for (owners[0..@min(owners.len, 3)], 0..) |owner, i| {
+            if (i > 0) out.appendSlice(a, ", ") catch break;
+            out.appendSlice(a, owner.name) catch break;
+        }
+        if (owners.len > 3) out.appendSlice(a, ", …") catch {};
+        return out.items;
+    }
+
     fn targetName(self: *Context, in: Window, x: model.Targets) void {
         const w = in.width -| 4;
         if (x.count == 1) {
@@ -1219,6 +1312,81 @@ const Context = struct {
             self.keys(in, y, &.{ .{ "space", "toggle" }, .{ "n", "new" }, .{ "esc", "close" } });
     }
 
+    fn wrapOverlay(self: *Context, lines: *std.ArrayList(OverlayLine), input_text: []const u8, style: Style) void {
+        const width = 88;
+        var current: std.ArrayList(u8) = .empty;
+        var words = std.mem.tokenizeAny(u8, input_text, " \t");
+        var any = false;
+        while (words.next()) |word| {
+            const word_width = text.width(word, .unicode);
+            const separated = current.items.len > 0;
+            if (separated and current.items.len + 1 + word_width > width) {
+                lines.append(self.arena, .{ .text = current.items, .style = style }) catch return;
+                current = .empty;
+            }
+            if (current.items.len > 0) current.append(self.arena, ' ') catch return;
+            current.appendSlice(self.arena, word) catch return;
+            any = true;
+        }
+        if (any) lines.append(self.arena, .{ .text = current.items, .style = style }) catch {};
+    }
+
+    fn warningsDialog(self: *Context, win: Window, scroll: *usize) void {
+        const s = self.state;
+        const t = self.theme;
+        var lines: std.ArrayList(OverlayLine) = .empty;
+        const push = struct {
+            fn add(self_: *Context, list: *std.ArrayList(OverlayLine), line_text: []const u8, style: Style) void {
+                list.append(self_.arena, .{ .text = line_text, .style = style }) catch {};
+            }
+        }.add;
+        if (s.warnings) |loaded| {
+            const data = loaded.data;
+            const dns = data.dns;
+            var dns_line = self.fmt("DNS: {s} · binding {s}", .{
+                if (dns.backend.len > 0) dns.backend else "unknown",
+                if (dns.binding_enforced) "enforced" else "NOT enforced",
+            });
+            if (dns.bind_device.len > 0) dns_line = self.fmt("{s} · device {s}", .{ dns_line, dns.bind_device });
+            if (dns.bind_address.len > 0) dns_line = self.fmt("{s} · address {s}", .{ dns_line, dns.bind_address });
+            push(self, &lines, dns_line, if (dns.binding_enforced) Style{} else t.warn());
+            const pool = data.file_pool;
+            push(self, &lines, self.fmt("File pool: {d} open of {d} · {d} waiting", .{ pool.open, pool.limit, pool.waiting }), if (pool.waiting > 0) t.warn() else t.dim());
+            push(self, &lines, "", .{});
+            if (data.warnings.len == 0) {
+                push(self, &lines, "No active warnings.", t.good());
+            } else {
+                push(self, &lines, self.fmt("Active warnings ({d}):", .{data.warnings.len}), bold(t.warn()));
+                const shown = @min(data.warnings.len, 32);
+                for (data.warnings[0..shown]) |warning| {
+                    const critical = std.mem.eql(u8, warning.severity, "critical");
+                    push(self, &lines, self.fmt("[{s}] {s}", .{
+                        if (warning.severity.len > 0) warning.severity else "warning",
+                        if (warning.code.len > 0) warning.code else "warning",
+                    }), bold(if (critical) t.bad() else t.warn()));
+                    if (warning.message.len > 0) self.wrapOverlay(&lines, self.fmt("  {s}", .{warning.message}), .{});
+                    if (warning.action.len > 0) self.wrapOverlay(&lines, self.fmt("  Action: {s}", .{warning.action}), t.dim());
+                    push(self, &lines, "", .{});
+                }
+                if (data.warnings.len > shown) push(self, &lines, self.fmt("… and {d} more", .{data.warnings.len - shown}), t.dim());
+            }
+        } else if (s.warnings_unsupported) {
+            push(self, &lines, "This daemon does not provide runtime health.", t.dim());
+            push(self, &lines, "No active warnings.", t.good());
+        } else {
+            push(self, &lines, "Loading runtime health…", t.dim());
+        }
+        const in = self.dialog(win, "Warnings and runtime health", 96, @max(4, @min(lines.items.len + 3, @as(usize, win.height))), false);
+        const rows = in.height -| 1;
+        scroll.* = @min(scroll.*, lines.items.len -| rows);
+        for (0..rows) |y| {
+            const i = scroll.* + y;
+            if (i >= lines.items.len) break;
+            _ = put(in, 2, y, lines.items[i].text, lines.items[i].style, in.width -| 4);
+        }
+        self.keys(in, in.height -| 1, &.{ .{ "esc", "close" }, .{ "j/k", "scroll" } });
+    }
+
     fn help(self: *Context, win: Window, scroll: *usize) void {
         const t = self.theme;
         const lines = [_]Hint{
@@ -1251,6 +1419,7 @@ const Context = struct {
             .{ "a", "add a magnet link, URL or file (or paste one)" },
             .{ "B", "speed limits of the daemon" },
             .{ "P", "server preferences" },
+            .{ "W", "active warnings and runtime health" },
             .{ "ctrl-r ctrl-l", "refresh now, repaint" },
             .{ "q", "quit" },
         };
@@ -1271,6 +1440,19 @@ const Context = struct {
         self.scrollbar(outer, 1, in.height, scroll.*, lines.len, true);
     }
 };
+
+fn moveReason(reason: []const u8) []const u8 {
+    if (std.mem.eql(u8, reason, "destination_conflict")) return "destination is used by another torrent";
+    if (std.mem.eql(u8, reason, "shared_source")) return "source files are shared with another torrent";
+    if (std.mem.eql(u8, reason, "already_moving")) return "the torrent is already moving";
+    if (std.mem.eql(u8, reason, "checking")) return "the torrent is checking its files";
+    if (std.mem.eql(u8, reason, "unloadable")) return "the torrent cannot be loaded";
+    if (std.mem.eql(u8, reason, "move_unfinished")) return "the last move did not finish";
+    if (std.mem.eql(u8, reason, "source_not_absolute")) return "the source path is not absolute";
+    if (std.mem.eql(u8, reason, "ownership_unknown")) return "file ownership cannot be determined";
+    if (std.mem.eql(u8, reason, "metadata_unavailable")) return "the torrent metadata is unavailable";
+    return reason;
+}
 
 fn bold(s: Style) Style {
     var out = s;

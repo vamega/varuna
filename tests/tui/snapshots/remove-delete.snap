@@ -20,7 +20,7 @@ size 120x36
 │  linux           5 ┃│   (•) Remove from the list and delete the files                          │                     │
 │  video           3 ┃│                                                                          │                     │
 │                    ┃│   Up to 2.1 GiB on disk WILL BE DELETED. This cannot be undone.          │                     │
-│ TAGS               ││                                                                          │                     │
+│ TAGS               ││   Will delete 2 exclusive files (2.1 GiB); will keep 0 shared (0 B).     │                     │
 │  untagged        5 ││   enter remove and delete files   ↑↓ choose   esc cancel                 │─────────────────────╯
 │  books           1 │╰──────────────────────────────────────────────────────────────────────────╯─────────────────────╮
 │  cc              2 ││ blender-open-movies-collection                                                                 │
@@ -57,7 +57,7 @@ f..................c.fu...ccc...................................................
 f..................c.fu...aaa.xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx..........................u.....................g
 f..................c.fu..........................................................................u.....................g
 f....................fu...wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww..........u.....................g
-f.cccc...............fu..........................................................................u.....................g
+f.cccc...............fu...wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww.....u.....................g
 f..cccccccc........c.fu...aaaaa.ccccccccccccccccccccccc...aa.cccccc...aaa.cccccc.................ugggggggggggggggggggggg
 f..................c.fuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuffffffffffffffffffffff
 f..................c.ff.xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.................................................................f

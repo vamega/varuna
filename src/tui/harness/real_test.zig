@@ -82,6 +82,8 @@ const Test = struct {
         try self.payload(try sh.path(&.{ content, evil_name }), 100_000);
         try self.payload(try sh.path(&.{ album, "one.flac" }), 300_000);
         try self.payload(try sh.path(&.{ album, "two.flac" }), 200_000);
+        const shared_source = try sh.path(&.{ content, "shared.bin" });
+        try self.payload(shared_source, 128 << 10);
 
         const tracker_port = try sh.portOrFree(null);
         const seeder: Daemon = .{ .dir = try sh.path(&.{ self.dir, "seed" }), .data = content, .api = try sh.portOrFree(null), .peer = try sh.portOrFree(null) };
@@ -94,17 +96,22 @@ const Test = struct {
         defer whitelist.deinit(self.gpa);
         for (names, files, &torrents) |source, file, *path| {
             path.* = try sh.path(&.{ self.dir, file });
-            try sh.exec(&.{ self.tools, "create", "-a", try sh.fmt("http://127.0.0.1:{d}/announce", .{tracker_port}), "-o", path.*, source }, .{});
-            const info = try sh.execCapture(&.{ self.tools, "inspect", path.* }, .{});
-            defer info.deinit(self.gpa);
-            const at = std.mem.indexOf(u8, info.stdout, "info_hash=") orelse return error.NoInfoHash;
-            try whitelist.print(self.gpa, "{s}\n", .{info.stdout[at + 10 ..][0..40]});
+            const hash = try self.createTorrent(source, tracker_port, path.*, null);
+            try whitelist.print(self.gpa, "{s}\n", .{hash[0..]});
         }
+        const shared_a = try sh.path(&.{ self.dir, "shared-a.torrent" });
+        const shared_b = try sh.path(&.{ self.dir, "shared-b.torrent" });
+        const shared_hash_a = try self.createTorrent(shared_source, tracker_port, shared_a, 16 * 1024);
+        const shared_hash_b = try self.createTorrent(shared_source, tracker_port, shared_b, 32 * 1024);
+        try whitelist.print(self.gpa, "{s}\n{s}\n", .{ shared_hash_a[0..], shared_hash_b[0..] });
+        const shared_hashes = [_][40]u8{ shared_hash_a, shared_hash_b };
 
         try self.withoutDaemon(daemon);
         try self.startTracker(tracker_port, whitelist.items);
         try self.startDaemon(1, seeder);
         for (torrents) |path| try self.seed(seeder, path);
+        try self.seed(seeder, shared_a);
+        try self.seed(seeder, shared_b);
         try self.waitForSeeds(seeder, whitelist.items);
         try self.startDaemon(2, daemon);
         try self.signIn();
@@ -121,6 +128,7 @@ const Test = struct {
         try self.slowDaemon();
         try self.https(daemon);
         try self.restart(daemon);
+        try self.warningsAndCrossSeedPreview(daemon, shared_source, shared_a, shared_b, &shared_hashes);
         try self.endings(daemon);
         for (&self.processes) |*slot| if (slot.*) |*x| x.stop();
     }
@@ -181,6 +189,25 @@ const Test = struct {
             .stderr_log = try sh.path(&.{ d.dir, "err.log" }),
         });
         try sh.waitForService(&self.processes[slot].?, d.api, 20_000);
+    }
+
+    fn createTorrent(self: *Test, source: []const u8, tracker_port: u16, output: []const u8, piece_length: ?u64) ![40]u8 {
+        const sh = self.shell;
+        var argv: std.ArrayList([]const u8) = .empty;
+        defer argv.deinit(self.gpa);
+        try argv.appendSlice(self.gpa, &.{
+            self.tools,
+            "create",
+            "-a",
+            try sh.fmt("http://127.0.0.1:{d}/announce", .{tracker_port}),
+        });
+        if (piece_length) |len| try argv.appendSlice(self.gpa, &.{ "-l", try sh.fmt("{d}", .{len}) });
+        try argv.appendSlice(self.gpa, &.{ "-o", output, source });
+        try sh.exec(argv.items, .{});
+        const info = try sh.execCapture(&.{ self.tools, "inspect", output }, .{});
+        defer info.deinit(self.gpa);
+        const at = std.mem.indexOf(u8, info.stdout, "info_hash=") orelse return error.NoInfoHash;
+        return info.stdout[at + 10 ..][0..40].*;
     }
 
     /// Adds a torrent to the seeding daemon with curl, so that a fault of the
@@ -576,6 +603,69 @@ const Test = struct {
         try self.startDaemon(2, d);
         // The daemon does not load its torrents again, so wait for the category.
         try p.run("wait:\"● online\" wait:\"isos & más\" gone:\"Sign in\"");
+    }
+
+    fn warningsAndCrossSeedPreview(
+        self: *Test,
+        d: Daemon,
+        shared_source: []const u8,
+        shared_a: []const u8,
+        shared_b: []const u8,
+        hashes: *const [2][40]u8,
+    ) !void {
+        const sh = self.shell;
+        const p = self.p.?;
+        self.step("active warnings overlay works against a healthy daemon");
+        try p.run("W wait:\"Warnings and runtime health\" wait:\"No active warnings.\" wait:\"DNS:\" wait:\"File pool:\" esc");
+
+        self.step("add two cross-seeded torrents that share one file and preview deleting one");
+        const jar = try sh.path(&.{ self.dir, try sh.fmt("cookies-{d}", .{d.api}) });
+        const base = try sh.fmt("http://127.0.0.1:{d}/api/v2", .{d.api});
+        try sh.exec(&.{ "curl", "-sf", "-c", jar, try sh.fmt("{s}/auth/login", .{base}), "--data-urlencode", "username=admin", "--data-urlencode", "password=" ++ password }, .{});
+        const target = try sh.path(&.{ d.data, "shared.bin" });
+        try sh.exec(&.{ "cp", shared_source, target }, .{});
+        for ([_][]const u8{ shared_a, shared_b }) |torrent| {
+            try sh.exec(&.{ "curl", "-sf", "-b", jar, try sh.fmt("{s}/torrents/add", .{base}), "-F", try sh.fmt("torrents=@{s}", .{torrent}) }, .{});
+        }
+        const joined = try sh.fmt("{s}|{s}", .{ hashes.*[0], hashes.*[1] });
+        try sh.exec(&.{ "curl", "-sf", "-b", jar, try sh.fmt("{s}/torrents/recheck", .{base}), "--data-urlencode", try sh.fmt("hashes={s}", .{joined}) }, .{});
+        try self.renameViaCurl(d, jar, hashes.*[0], "Shared A");
+        try self.renameViaCurl(d, jar, hashes.*[1], "Shared B");
+        try self.waitForProgress(d, jar, hashes);
+
+        try p.run("ctrl-r / \"Shared\" wait:\"Shared A\" wait:\"Shared B\" enter");
+        try p.run("wait:\"Shared A\" d j wait:\"Will delete 0 exclusive files\" wait:\"will keep 1 shared\" wait:\"used by: Shared B\"");
+        try self.picture("preview");
+        try p.run("enter wait:\"Removed with its data\"");
+        if (!sh.fileExists(target)) return error.SharedFileWasDeleted;
+        try p.run("ctrl-r wait:\"Shared B\" esc");
+    }
+
+    fn renameViaCurl(self: *Test, d: Daemon, jar: []const u8, hash: [40]u8, name: []const u8) !void {
+        const sh = self.shell;
+        const base = try sh.fmt("http://127.0.0.1:{d}/api/v2", .{d.api});
+        try sh.exec(&.{ "curl", "-sf", "-b", jar, try sh.fmt("{s}/torrents/rename", .{base}), "--data-urlencode", try sh.fmt("hash={s}", .{hash[0..]}), "--data-urlencode", try sh.fmt("name={s}", .{name}) }, .{});
+    }
+
+    fn waitForProgress(self: *Test, d: Daemon, jar: []const u8, hashes: *const [2][40]u8) !void {
+        const sh = self.shell;
+        const base = try sh.fmt("http://127.0.0.1:{d}/api/v2", .{d.api});
+        const Row = struct { hash: []const u8, progress: f64 = 0 };
+        for (0..300) |_| {
+            const r = try sh.execCapture(&.{ "curl", "-sf", "-b", jar, try sh.fmt("{s}/torrents/info", .{base}) }, .{});
+            defer r.deinit(self.gpa);
+            const all = try std.json.parseFromSlice([]const Row, self.gpa, r.stdout, .{ .ignore_unknown_fields = true });
+            defer all.deinit();
+            var ready: usize = 0;
+            for (all.value) |row| {
+                for (hashes.*) |hash| {
+                    if (std.ascii.eqlIgnoreCase(row.hash, hash[0..]) and row.progress >= 1) ready += 1;
+                }
+            }
+            if (ready == hashes.*.len) return;
+            try sh.io.sleep(.fromMilliseconds(200), .awake);
+        }
+        return error.CrossSeedNotReady;
     }
 
     fn endings(self: *Test, d: Daemon) !void {

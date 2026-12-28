@@ -606,6 +606,100 @@ test "ten thousand torrents" {
     }
 }
 
+fn expectAbsent(s: *Session, text: []const u8) !void {
+    const g = try s.frame();
+    if (!try g.contains(s.arena.allocator(), text)) return;
+    return error.TextUnexpectedlyFound;
+}
+
+test "active warnings show a badge and overlay, and clear when the condition heals" {
+    var s = try start(.{ .daemon = .{ .warnings_body = fixture.sample_warnings } });
+    defer s.deinit();
+    try expectText(&s, "2 warns");
+    try s.run("W");
+    try expectText(&s, "Warnings and runtime health");
+    try expectText(&s, "network_binding_unavailable");
+    try expectText(&s, "critical");
+    try expectText(&s, "File pool: 512 open of 512");
+    try expectText(&s, "wg0");
+    try expectText(&s, "Action: Increase storage.file_pool_size");
+    try s.run("esc");
+    try expectAbsent(&s, "Warnings and runtime health");
+
+    s.daemon.warnings_body = fixture.healthy_warnings;
+    try s.advance(1100);
+    try testing.expectEqual(@as(usize, 0), s.state.warningCount());
+    try expectAbsent(&s, "2 warns");
+    try s.run("W");
+    try expectText(&s, "No active warnings.");
+    try expectText(&s, "DNS: c_ares");
+}
+
+test "a daemon without runtime warnings still works and the overlay says so" {
+    var s = try start(.{ .daemon = .{ .unsupported_extensions = true } });
+    defer s.deinit();
+    for (0..3) |_| try s.advance(2000);
+    try testing.expect(s.state.warnings_unsupported);
+    try testing.expectEqual(@as(usize, 0), s.state.warningCount());
+    var requests: usize = 0;
+    for (s.state.outbox.items) |r| requests += @intFromBool(r.kind == .warnings);
+    try testing.expectEqual(@as(usize, 0), requests);
+    try s.run("W");
+    try expectText(&s, "does not provide runtime health");
+    try expectText(&s, "No active warnings.");
+}
+
+test "delete preview shows exclusive and shared files and keeps the action unchanged" {
+    var s = try start(.{ .daemon = .{ .delete_preview_body = fixture.preview_shared } });
+    defer s.deinit();
+    try s.run("d j");
+    try expectText(&s, "Will delete 1 exclusive file");
+    try expectText(&s, "will keep 1 shared");
+    try expectText(&s, "Kept: /srv/torrents/main/shared.mkv");
+    try expectText(&s, "used by: debian-13.2.0-amd64-netinst.iso");
+    try testing.expectEqualStrings("", s.daemon.log.items);
+    try s.run("enter");
+    try testing.expectEqualStrings("torrents/delete hashes=" ++ first ++ "&deleteFiles=true\n", s.daemon.log.items);
+}
+
+test "delete preview falls back to the ordinary confirmation on a 404" {
+    var s = try start(.{ .daemon = .{ .unsupported_extensions = true } });
+    defer s.deinit();
+    try s.run("d j");
+    try expectText(&s, "WILL BE DELETED");
+    try expectAbsent(&s, "Will delete");
+    try s.run("enter");
+    try testing.expectEqualStrings("torrents/delete hashes=" ++ first ++ "&deleteFiles=true\n", s.daemon.log.items);
+}
+
+test "move preview blocks a conflicting destination and falls back when unsupported" {
+    var s = try start(.{ .daemon = .{ .move_preview_body = fixture.preview_move_conflict } });
+    defer s.deinit();
+    try s.run("x m ctrl-u \"/srv/movies\" enter");
+    try testing.expectEqualStrings("", s.daemon.log.items);
+    try expectText(&s, "Cannot move: destination is used by another torrent");
+    try expectText(&s, "Conflict: /srv/movies/empty/ubuntu.iso");
+    try expectText(&s, "used by: debian-13.2.0-amd64-netinst.iso");
+    try s.run("esc esc");
+    try testing.expect(s.state.modal == .none);
+
+    var fallback = try start(.{ .daemon = .{ .unsupported_extensions = true } });
+    defer fallback.deinit();
+    try fallback.run("x m ctrl-u \"/srv/new location\" enter");
+    try testing.expectEqualStrings(
+        "torrents/setLocation hashes=" ++ first ++ "&location=%2Fsrv%2Fnew%20location\n",
+        fallback.daemon.log.items,
+    );
+}
+
+test "move preview stops at the current location without sending an action" {
+    var s = try start(.{});
+    defer s.deinit();
+    try s.run("x m ctrl-u \"/srv/torrents\" enter");
+    try expectText(&s, "already at that location");
+    try testing.expectEqualStrings("", s.daemon.log.items);
+}
+
 test "text fields handle multi-byte characters" {
     var f: model.Field = .{};
     f.set("日本");

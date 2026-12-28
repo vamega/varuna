@@ -31,10 +31,10 @@ size 120x36
 │ ↓ 15.3 MiB/s       ││ Ra│   a               add a magnet link, URL or file (or paste one)  │4, 1.0 MiB each          │
 │                  █ ││ Ti│   B               speed limits of the daemon                     │rent.ubuntu.com/announce │
 │                  █ ││ Sw│   P               server preferences                             │00000000000000000000000… │
-│ ↑ 3.4 MiB/s        ││ Ca│   ctrl-r ctrl-l   refresh now, repaint                           │                         │
-│                  █ ││ Ta│   q               quit                                           │.1                       │
-│                  █ ││ Sa╰──────────────────────────────────────────────────────────────────╯eleases.ubuntu.com       │
-╰────────────────────╯╰────────────────────────────────────────────────────────────────────────────────────────────────╯
+│ ↑ 3.4 MiB/s        ││ Ca│   W               active warnings and runtime health             │                         │
+│                  █ ││ Ta│   ctrl-r ctrl-l   refresh now, repaint                           │.1                       │
+│                  █ ││ Sa│   q               quit                                           │eleases.ubuntu.com       │
+╰────────────────────╯╰───╰──────────────────────────────────────────────────────────────────╯─────────────────────────╯
 
 --- styles
 .aaaaaaaa..bbcccccc..cccccccccccccc...cccccccccccccccccccccc...................d.ddddddddddcccccccccccccc..e.eeeeeeeee
@@ -68,10 +68,10 @@ ffcccccffffffffffffffff.ccg.aaaaaaa.............................................
 f.d.dddddddddd.......ff.ccg...l...............ccccccccccccccccccccccccccccccccccccccccccccc..g.........................f
 f..................s.ff.ccg...l...............cccccccccccccccccccccccccc.....................g.........................f
 f..................s.ff.ccg...l...............cccccccccccccccccc.............................g.........................f
-f.e.eeeeeeeee........ff.ccg...lllllllllllll...cccccccccccccccccccc...........................g.........................f
+f.e.eeeeeeeee........ff.ccg...l...............cccccccccccccccccccccccccccccccccc.............g.........................f
+f..................b.ff.ccg...lllllllllllll...cccccccccccccccccccc...........................g.........................f
 f..................b.ff.ccg...l...............cccc...........................................g.........................f
-f..................b.ff.ccgggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg.........................f
-ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+ffffffffffffffffffffffffffggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggffffffffffffffffffffffffff
 
 --- legend
 a fg=#7aa2f7 bold

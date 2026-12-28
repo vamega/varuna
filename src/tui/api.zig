@@ -130,10 +130,102 @@ pub const Kind = enum {
     set_preferences,
     export_torrent,
     magnet,
+    warnings,
+    delete_preview,
+    move_preview,
 
     pub fn is_user_action(self: Kind) bool {
         return self == .action or self == .export_torrent or self == .magnet;
     }
+
+    pub fn is_varuna_extension(self: Kind) bool {
+        return self == .warnings or self == .delete_preview or self == .move_preview;
+    }
+};
+
+pub const Warning = struct {
+    code: []const u8 = "",
+    severity: []const u8 = "warning",
+    message: []const u8 = "",
+    action: []const u8 = "",
+};
+
+pub const WarningDns = struct {
+    backend: []const u8 = "",
+    binding_enforced: bool = true,
+    bind_device: []const u8 = "",
+    bind_address: []const u8 = "",
+};
+
+pub const WarningFilePool = struct {
+    open: u64 = 0,
+    limit: u64 = 0,
+    waiting: u64 = 0,
+};
+
+pub const Warnings = struct {
+    dns: WarningDns = .{},
+    file_pool: WarningFilePool = .{},
+    warnings: []const Warning = &.{},
+};
+
+pub const NamedOwner = struct {
+    hash: []const u8 = "",
+    name: []const u8 = "",
+};
+
+pub const BlockedTorrent = struct {
+    hash: []const u8 = "",
+    name: []const u8 = "",
+    reason: []const u8 = "",
+};
+
+pub const DeletePreviewFile = struct {
+    path: []const u8 = "",
+    size: i64 = 0,
+    torrent_hash: []const u8 = "",
+    torrent_name: []const u8 = "",
+};
+
+pub const DeletePreviewKeep = struct {
+    path: []const u8 = "",
+    size: i64 = 0,
+    reason: []const u8 = "",
+    other_owners: []const NamedOwner = &.{},
+};
+
+pub const DeletePreview = struct {
+    selected_count: usize = 0,
+    blocked: []const BlockedTorrent = &.{},
+    will_delete: []const DeletePreviewFile = &.{},
+    will_delete_count: usize = 0,
+    will_delete_bytes: i64 = 0,
+    will_keep: []const DeletePreviewKeep = &.{},
+    will_keep_count: usize = 0,
+    will_keep_bytes: i64 = 0,
+};
+
+pub const MoveIssue = struct {
+    path: []const u8 = "",
+    size: i64 = 0,
+    reason: []const u8 = "",
+    other_owners: []const NamedOwner = &.{},
+};
+
+pub const MovePreview = struct {
+    hash: []const u8 = "",
+    name: []const u8 = "",
+    source: []const u8 = "",
+    destination: []const u8 = "",
+    same_destination: bool = false,
+    file_count: usize = 0,
+    total_bytes: i64 = 0,
+    can_move: bool = true,
+    reason: []const u8 = "",
+    conflicts: []const MoveIssue = &.{},
+    conflict_count: usize = 0,
+    shared_sources: []const MoveIssue = &.{},
+    shared_source_count: usize = 0,
 };
 
 pub const Magnet = struct {
@@ -157,6 +249,7 @@ pub const Request = struct {
     fields: []const Field = &.{},
     hash: Hash = @splat('0'),
     settings_id: u64 = 0,
+    tag: u64 = 0,
     /// Shown when an action succeeds.
     note: []const u8 = "",
 
@@ -170,6 +263,9 @@ pub const Field = struct { name: []const u8, value: []const u8 };
 pub const Result = union(enum) {
     login_ok,
     login_failed: []const u8,
+    warnings: Warnings,
+    delete_preview: DeletePreview,
+    move_preview: MovePreview,
     sync: Maindata,
     general: Properties,
     files: []const File,
@@ -184,6 +280,8 @@ pub const Result = union(enum) {
     refused: []const u8,
     /// No answer.
     offline: []const u8,
+    /// A Varuna extension that this daemon does not provide.
+    unsupported,
 };
 
 pub const Response = struct {
@@ -207,7 +305,10 @@ pub fn decode(arena: Allocator, kind: Kind, status: u16, body: []const u8) Alloc
         return .{ .login_failed = try message(arena, status, body) };
     }
     if (status == 401 or status == 403) return .denied;
-    if (!ok) return .{ .refused = try message(arena, status, body) };
+    if (!ok) {
+        if (status == 404 and kind.is_varuna_extension()) return .unsupported;
+        return .{ .refused = try message(arena, status, body) };
+    }
     // Older replies say Fails. with 200; 5.3.2 uses HTTP 409.
     if (kind == .action and std.mem.eql(u8, body, "Fails.")) return .{ .refused = "nothing was added; the daemon may have the torrent already" };
     return parse(arena, kind, body) catch |err| switch (err) {
@@ -220,6 +321,9 @@ fn parse(arena: Allocator, kind: Kind, body: []const u8) !Result {
     const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true, .allocate = .alloc_always };
     return switch (kind) {
         .login, .action, .set_preferences => .done,
+        .warnings => .{ .warnings = try std.json.parseFromSliceLeaky(Warnings, arena, body, options) },
+        .delete_preview => .{ .delete_preview = try std.json.parseFromSliceLeaky(DeletePreview, arena, body, options) },
+        .move_preview => .{ .move_preview = try std.json.parseFromSliceLeaky(MovePreview, arena, body, options) },
         .export_torrent => if (body.len > 0 and body[0] == 'd') .done else .{ .refused = "The daemon did not return a .torrent file." },
         .magnet => blk: {
             const rows = try std.json.parseFromSliceLeaky([]const Magnet, arena, body, options);

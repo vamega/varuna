@@ -88,6 +88,19 @@ pub const disk_full = "disk full: could not write /srv/torrents/blender-open-mov
 pub const disk_gone = "storage unavailable: could not write /srv/torrents/blender-open-movies-collection/extras/\x1b[2J" ++
     "日本語の長い名前のフォルダ/second folder with a long name/third folder with an even longer name/scenes/making-of/Elephants Dream - Interviews with the Team (Director's Cut).mkv (piece 12345): StaleFileHandle after 3 retries";
 
+pub const healthy_warnings =
+    \\{"dns":{"backend":"c_ares","binding_enforced":true,"bind_device":"","bind_address":""},"file_pool":{"open":12,"limit":512,"waiting":0},"warnings":[]}
+;
+pub const sample_warnings =
+    \\{"dns":{"backend":"c_ares","binding_enforced":true,"bind_device":"wg0","bind_address":""},"file_pool":{"open":512,"limit":512,"waiting":3},"warnings":[{"code":"network_binding_unavailable","severity":"critical","message":"Torrent network binding is unavailable (BindDeviceUnavailable); peers, trackers, web seeds and DHT cannot connect until it works again.","action":"Check network.bind_device and network.bind_address, and whether that interface or address is available."},{"code":"file_pool_pressure","severity":"warning","message":"The data file handle pool is full; 3 file request(s) are waiting for capacity.","action":"Increase storage.file_pool_size or reduce concurrent transfers."}]}
+;
+pub const preview_shared =
+    \\{"selected_count":1,"blocked":[],"will_delete":[{"path":"/srv/torrents/main/unique.srt","size":1048576,"torrent_hash":"0000000000000000000000000000000000000001","torrent_name":"ubuntu-26.10-desktop-amd64.iso"}],"will_delete_count":1,"will_delete_bytes":1048576,"will_keep":[{"path":"/srv/torrents/main/shared.mkv","size":4194304,"reason":"shared","other_owners":[{"hash":"0000000000000000000000000000000000000002","name":"debian-13.2.0-amd64-netinst.iso"}]}],"will_keep_count":1,"will_keep_bytes":4194304}
+;
+pub const preview_move_conflict =
+    \\{"hash":"0000000000000000000000000000000000000001","name":"ubuntu-26.10-desktop-amd64.iso","source":"/srv/torrents","destination":"/srv/movies","same_destination":false,"file_count":2,"total_bytes":2097152,"can_move":false,"reason":"destination_conflict","conflicts":[{"path":"/srv/movies/empty/ubuntu.iso","size":1048576,"reason":"owned_by_torrent","other_owners":[{"hash":"0000000000000000000000000000000000000002","name":"debian-13.2.0-amd64-netinst.iso"}]}],"conflict_count":1,"shared_sources":[],"shared_source_count":0}
+;
+
 pub const Daemon = struct {
     mode: Mode = .normal,
     password: []const u8 = "",
@@ -105,6 +118,11 @@ pub const Daemon = struct {
     log: std.ArrayList(u8) = .empty,
     preference_overrides: std.json.ObjectMap = .{},
     preferences_arena: std.heap.ArenaAllocator.State = .{},
+    warnings_body: ?[]const u8 = null,
+    delete_preview_body: ?[]const u8 = null,
+    move_preview_body: ?[]const u8 = null,
+    /// Answer Varuna's extension endpoints with 404, like qBittorrent.
+    unsupported_extensions: bool = false,
 
     pub fn deinit(self: *Daemon, gpa: Allocator) void {
         self.log.deinit(gpa);
@@ -133,8 +151,13 @@ pub const Daemon = struct {
                 break :blk try api.decode(a, .login, 200, if (self.signed_in) "Ok." else "Fails.");
             }
             if (self.password.len > 0 and (!self.signed_in or self.forgetful)) break :blk try api.decode(a, request.kind, 403, "Forbidden");
+            if (self.unsupported_extensions and request.kind.is_varuna_extension())
+                break :blk try api.decode(a, request.kind, 404, "{\"error\":\"not found\"}");
             const body: []const u8 = switch (request.kind) {
                 .login => unreachable,
+                .warnings => self.warnings_body orelse healthy_warnings,
+                .delete_preview => self.delete_preview_body orelse try self.defaultDeletePreview(a, request.body),
+                .move_preview => self.move_preview_body orelse try self.defaultMovePreview(a, request.body),
                 .sync => try self.maindata(a),
                 .general => properties,
                 .files => files,
@@ -180,6 +203,84 @@ pub const Daemon = struct {
             break :blk try api.decode(a, request.kind, 200, body);
         };
         return .{ .request = request, .arena = arena.state, .result = result };
+    }
+
+    fn formValue(a: Allocator, body: []const u8, key: []const u8) Allocator.Error!?[]const u8 {
+        var parts = std.mem.splitScalar(u8, body, '&');
+        while (parts.next()) |part| {
+            const eq = std.mem.indexOfScalar(u8, part, '=') orelse continue;
+            if (!std.mem.eql(u8, part[0..eq], key)) continue;
+            const raw = try a.dupe(u8, part[eq + 1 ..]);
+            return std.Uri.percentDecodeInPlace(raw);
+        }
+        return null;
+    }
+
+    fn torrentByHash(hash: []const u8) ?struct { t: T, hash: []const u8 } {
+        const number = std.fmt.parseInt(u64, hash, 16) catch return null;
+        if (number == 0) return null;
+        const index: usize = @intCast(number - 1);
+        return .{ .t = torrents[index % torrents.len], .hash = hash };
+    }
+
+    fn defaultDeletePreview(self: *const Daemon, a: Allocator, body: []const u8) Allocator.Error![]const u8 {
+        _ = self;
+        const hashes = (try formValue(a, body, "hashes")) orelse "all";
+        var entries: std.ArrayList(api.DeletePreviewFile) = .empty;
+        var total: i64 = 0;
+        var count: usize = 0;
+        if (std.mem.eql(u8, hashes, "all")) {
+            for (torrents, 0..) |t, i| {
+                count += 1;
+                total +|= @intCast(@max(0, t.size));
+                if (entries.items.len < 200) try entries.append(a, .{
+                    .path = try std.fmt.allocPrint(a, "/srv/torrents/{s}", .{t.name}),
+                    .size = t.size,
+                    .torrent_hash = try std.fmt.allocPrint(a, "{x:0>40}", .{i + 1}),
+                    .torrent_name = t.name,
+                });
+            }
+        } else {
+            var parts = std.mem.splitScalar(u8, hashes, '|');
+            while (parts.next()) |hash| {
+                if (hash.len != 40) continue;
+                const found = torrentByHash(hash) orelse continue;
+                count += 1;
+                total +|= @intCast(@max(0, found.t.size));
+                if (entries.items.len < 200) try entries.append(a, .{
+                    .path = try std.fmt.allocPrint(a, "/srv/torrents/{s}", .{found.t.name}),
+                    .size = found.t.size,
+                    .torrent_hash = found.hash,
+                    .torrent_name = found.t.name,
+                });
+            }
+        }
+        const preview: api.DeletePreview = .{
+            .selected_count = count,
+            .will_delete = entries.items,
+            .will_delete_count = count,
+            .will_delete_bytes = total,
+        };
+        return std.json.Stringify.valueAlloc(a, preview, .{});
+    }
+
+    fn defaultMovePreview(self: *const Daemon, a: Allocator, body: []const u8) Allocator.Error![]const u8 {
+        _ = self;
+        const hash = (try formValue(a, body, "hashes")) orelse "";
+        const location = (try formValue(a, body, "location")) orelse "";
+        const found = torrentByHash(hash);
+        const t: T = if (found) |f| f.t else torrents[0];
+        const preview: api.MovePreview = .{
+            .hash = hash,
+            .name = t.name,
+            .source = "/srv/torrents",
+            .destination = location,
+            .same_destination = std.mem.eql(u8, location, "/srv/torrents"),
+            .file_count = 1,
+            .total_bytes = t.size,
+            .can_move = true,
+        };
+        return std.json.Stringify.valueAlloc(a, preview, .{});
     }
 
     fn applyPreferences(self: *Daemon, gpa: Allocator, body: []const u8) Allocator.Error!void {

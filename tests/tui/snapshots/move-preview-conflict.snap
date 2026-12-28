@@ -1,0 +1,83 @@
+size 100x30
+cursor 23,13
+--- text
+ ◆ varuna  ● online  127.0.0.1:8080                        ↓ 15.3 MiB/s of 20.0 MiB/s  ↑ 3.4 MiB/s
+╭ 1 Filters ─────────╮╭ 2 Torrents · 12 ───────────────────────────────────────────────────────────╮
+│ STATUS             ┃│   Name ▲                                      Done        Down          Up │
+│  All            12 ┃│ ↑ archlinux-2026.12.01-x86_64.iso             100%                         │
+│  Downloading     6 ┃│ ↑ Big Buck Bunny (2008) [1080p] 🐰 Directo…   100%              31.0 KiB/s │
+│  Seeding         3 ┃│ ! blender-open-movies-collection             40.0%                         │
+│  Completed       4 ┃│ ↑ debian-13.2.0-amd64-netinst.iso             100%               2.0 MiB/s │
+│  Active          4 ┃│ ◇ evil�[2J�]0;owned��31m name �gpj.exe        0.0%                         │
+│  Stalled         2 ┃│ ‖ fedora-workstation-43-x86_64               12.0%                         │
+│  Pause╭ Move data ───────────────────────────────────────────────────────────────────────╮       │
+│  Check│   archlinux-2026.12.01-x86_64.iso                                                │       │
+│  Error│                                                                                  │ MiB/s │
+│       │   Server directory                                                               │ KiB/s │
+│ CATEGO│   /srv/movies                                                                    │       │
+│  no ca│                                                                                  │       │
+│  archi│   Cannot move: destination is used by another torrent                            │       │
+│  audio│   Conflict: /srv/movies/empty/ubuntu.iso                                         │       │
+│  linux│     used by: debian-13.2.0-amd64-netinst.iso                                     │───────╯
+│  video│                                                                                  │───────╮
+│       │   enter request move   esc back                                                  │       │
+╰───────╰──────────────────────────────────────────────────────────────────────────────────╯.2 GiB │
+╭ Speed ─────────────╮│ Down       0 B/s   1.2 GiB, no limit  Added      2026-11-30 02:53 UTC      │
+│ ↓ 15.3 MiB/s       ││ Up         0 B/s   15.0 GiB, no lim…  Finished   never                     │
+│                  █ ││ Ratio      12.80                      Pieces     2598 of 6144, 1.0 MiB ea… │
+│                  █ ││ Time left  done                       Tracker    https://torrent.ubuntu.c… │
+│ ↑ 3.4 MiB/s        ││ Swarm      12 connected, 81 seeds, …  Info hash  000000000000000000000000… │
+│                  █ ││ Category   linux                      Wasted     64.0 KiB                  │
+│                  █ ││ Tags       iso                        Created by mktorrent 1.1             │
+╰────────────────────╯╰────────────────────────────────────────────────────────────────────────────╯
+
+--- styles
+.aaaaaaaa..bbcccccc..cccccccccccccc........................d.ddddddddddcccccccccccccc..e.eeeeeeeee
+ffcccccccccfffffffffffggaaaaaaaaaaaaaaaggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
+f.cccccc.............fg...aaaa.g......................................cccc........cccc..........cc.g
+fhhhhhhhhhhhhhhhhhiihfgjkjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjkkkkjjjjjjjjjjjjjjjjjjjjjjjjjg
+f..................c.fg.e.............................................cccc..............bbbbbbbbbb.g
+f..................c.fg.l.mmmmmmmmmmmmmmmmmmmmmmmmmmmmmm...........................................g
+f..................c.fg.e.............................................cccc...............bbbbbbbbb.g
+f..................c.fg.n..........................................................................g
+f..................c.fg.o..........................................................................g
+f.......ggaaaaaaaaaggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg.......g
+f.......g...ppppppppppppppppppppppppppppppp................................................g.......g
+f..mmmmmg..................................................................................gbbbbbb.g
+f.......g...aaaaaaaaaaaaaaaa...............................................................gbbbbbb.g
+f.ccccccg...qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq...g.......g
+f..cccccg..................................................................................g.......g
+f.......g...mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm............................g.......g
+f.......g...mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm.........................................g.......g
+f.......g...cccccccccccccccccccccccccccccccccccccccccc.....................................ggggggggg
+f.......g..................................................................................gffffffff
+f.......g...aaaaa.cccccccccccc...aaa.cccc..................................................g.......f
+ffffffffgggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg.......f
+ffcccccffffffffffffffff.cccc.......rrrrrrrrrrrrrrrrrrrrrrrrr..ccccc................................f
+f.d.dddddddddd.......ff.cc.........bbbbbbbbbbbbbbbbbbbbbbbbb..cccccccc.............................f
+f..................r.ff.ccccc.................................cccccc...............................f
+f..................r.ff.ccccccccc.............................ccccccc..............................f
+f.e.eeeeeeeee........ff.ccccc.................................ccccccccc............................f
+f..................b.ff.cccccccc..............................cccccc...............................f
+f..................b.ff.cccc..................................cccccccccc...........................f
+ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+
+--- legend
+a fg=#7aa2f7 bold
+b fg=#9ece6a
+c fg=#7982a9
+d fg=#7dcfff bold
+e fg=#9ece6a bold
+f fg=#414868
+g fg=#7aa2f7
+h fg=#e4e9ff bg=#24283b
+i fg=#7982a9 bg=#24283b
+j fg=#e4e9ff bg=#2f3f6b bold
+k fg=#7982a9 bg=#2f3f6b bold
+l fg=#f7768e bold
+m fg=#f7768e
+n fg=#bb9af7 bold
+o fg=#e0af68 bold
+p bold
+q bg=#1f2335
+r fg=#7dcfff

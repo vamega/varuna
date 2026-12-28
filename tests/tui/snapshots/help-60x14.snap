@@ -2,10 +2,10 @@ size 60x14
 --- text
  ◆ varuna  ● online              ↓ 15.3 MiB/s  ↑ 3.4 MiB/s
 ╭ Keys ────────────────────────────────────────────────────╮
-│   ctrl-d ctrl-u   half a page                            │
+│   ctrl-d ctrl-u   half a page                            ┃
 │   tab h l 1 2 3   change the pane                        ┃
 │   [ ]             change the details tab                 ┃
-│ List                                                     ┃
+│ List                                                     │
 │   /               search in name, category, tags, track… │
 │   s S             next sort order, reverse               │
 │   m M             mark, mark all shown                   │

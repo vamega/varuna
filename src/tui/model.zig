@@ -110,9 +110,21 @@ pub const FilterItem = union(enum) {
 
 pub const Field = input.Line([2048]u8);
 
+fn Loaded(comptime T: type) type {
+    return struct {
+        arena: std.heap.ArenaAllocator.State = .{},
+        data: T,
+        const Self = @This();
+        fn deinit(self: Self, gpa: Allocator) void {
+            self.arena.promote(gpa).deinit();
+        }
+    };
+}
+
 pub const Modal = union(enum) {
     none,
     help: struct { scroll: usize = 0 },
+    warnings: struct { scroll: usize = 0 },
     settings: *settings.Screen,
     manage: Manage,
     queue: QueueControls,
@@ -130,7 +142,15 @@ pub const Modal = union(enum) {
 
         pub const labels = [_][]const u8{ "Magnet, URL or file", "Save path", "Category", "Tags" };
     },
-    remove: struct { targets: Targets, with_data: bool = false },
+    remove: struct {
+        targets: Targets,
+        with_data: bool = false,
+        preview: ?api.DeletePreview = null,
+        preview_arena: std.heap.ArenaAllocator.State = .{},
+        preview_tag: u64 = 0,
+        preview_pending: bool = false,
+        preview_unavailable: bool = false,
+    },
     recheck: struct { targets: Targets },
     limits: struct {
         /// Null for the limits of the whole daemon.
@@ -156,6 +176,10 @@ pub const Manage = struct {
     editing: bool = false,
     field: input.Line([std.Io.Dir.max_path_bytes]u8) = .{},
     problem: []const u8 = "",
+    preview: ?Loaded(api.MovePreview) = null,
+    preview_tag: u64 = 0,
+    preview_pending: bool = false,
+    preview_unavailable: bool = false,
 
     pub const Action = enum {
         rename,
@@ -228,17 +252,6 @@ pub const Targets = struct {
 };
 
 pub const Connection = enum { connecting, online, offline, signing_in, needs_login };
-
-fn Loaded(comptime T: type) type {
-    return struct {
-        arena: std.heap.ArenaAllocator.State = .{},
-        data: T,
-        const Self = @This();
-        fn deinit(self: Self, gpa: Allocator) void {
-            self.arena.promote(gpa).deinit();
-        }
-    };
-}
 
 /// Details of the selected torrent. Null means "not loaded yet".
 pub const Details = struct {
@@ -322,6 +335,11 @@ pub const State = struct {
     sync_since: ?i64 = null,
     next_details: i64 = 0,
     details_busy: bool = false,
+    warnings: ?Loaded(api.Warnings) = null,
+    warnings_pending: bool = false,
+    warnings_unsupported: bool = false,
+    next_warnings: i64 = 0,
+    preview_seq: u64 = 0,
 
     toast_buf: [200]u8 = undefined,
     toast_len: usize = 0,
@@ -344,6 +362,7 @@ pub const State = struct {
 
     pub fn deinit(self: *State) void {
         self.closeModal();
+        self.clearWarnings();
         self.details.clear(self.gpa);
         if (self.clipboard) |link| self.gpa.free(link);
         for (self.outbox.items) |r| r.deinit(self.gpa);
@@ -382,6 +401,27 @@ pub const State = struct {
         return self.store.get(self.selected orelse return null);
     }
 
+    pub fn warningCount(self: *const State) usize {
+        const loaded = self.warnings orelse return 0;
+        return loaded.data.warnings.len;
+    }
+
+    pub fn hasCriticalWarning(self: *const State) bool {
+        const loaded = self.warnings orelse return false;
+        for (loaded.data.warnings) |warning| {
+            if (std.mem.eql(u8, warning.severity, "critical")) return true;
+        }
+        return false;
+    }
+
+    fn clearWarnings(self: *State) void {
+        if (self.warnings) |loaded| {
+            var old = loaded;
+            old.deinit(self.gpa);
+            self.warnings = null;
+        }
+    }
+
     pub fn at(self: *const State, row: usize) *Torrent {
         return &self.store.torrents.items[self.visible[row]];
     }
@@ -408,6 +448,13 @@ pub const State = struct {
             var r = try self.request(.sync);
             errdefer r.arena.deinit();
             try self.send(&r, .{ .path = try r.fmt("/api/v2/sync/maindata?rid={d}", .{self.store.rid}) });
+        }
+        if (self.connection == .online and !self.warnings_unsupported and !self.warnings_pending and now >= self.next_warnings) {
+            self.warnings_pending = true;
+            self.next_warnings = now + poll_ms;
+            var r = try self.request(.warnings);
+            errdefer r.arena.deinit();
+            try self.send(&r, .{ .path = "/api/v2/varuna/warnings" });
         }
         if (self.connection == .online and !self.details_busy and now >= self.next_details) {
             const hash = self.selected orelse return;
@@ -436,9 +483,11 @@ pub const State = struct {
                 self.details_busy = false;
                 self.next_details = self.now + detail_poll_ms;
             },
-            .login, .action, .export_torrent, .magnet => {},
+            .warnings => self.warnings_pending = false,
+            .login, .action, .export_torrent, .magnet, .delete_preview, .move_preview => {},
             .preferences, .set_preferences => if (try self.receiveSettings(&response)) return,
         }
+        if (try self.receiveExtension(&response)) return;
         switch (response.result) {
             .login_ok => {
                 self.login_unproven = true;
@@ -448,6 +497,10 @@ pub const State = struct {
                 self.store.rid = 0;
                 self.next_sync = 0;
                 self.next_details = 0;
+                self.warnings_pending = false;
+                self.warnings_unsupported = false;
+                self.next_warnings = 0;
+                self.clearWarnings();
                 if (self.modal == .login) self.closeModal();
             },
             .login_failed => |why| {
@@ -456,6 +509,7 @@ pub const State = struct {
                 self.askLogin(why);
             },
             .denied => {
+                self.warnings_pending = false;
                 if (self.connection == .signing_in or self.connection == .needs_login) return;
                 if (self.login_unproven) return self.askLogin("The daemon accepted the login but not the session.");
                 if (self.has_login) {
@@ -479,6 +533,8 @@ pub const State = struct {
                     self.next_sync = self.now + retryDelay(self.failures);
                     self.store.dl_speed = 0;
                     self.store.up_speed = 0;
+                    self.warnings_pending = false;
+                    self.clearWarnings();
                 }
             },
             .refused => |why| {
@@ -489,6 +545,7 @@ pub const State = struct {
                     self.store.rid = 0;
                     self.connection = .offline;
                     self.problem_len = printCut(&self.problem_buf, "{s}", .{why}).len;
+                    self.clearWarnings();
                 }
             },
             .sync => |data| {
@@ -507,6 +564,7 @@ pub const State = struct {
                 try self.refresh();
             },
             .preferences => unreachable,
+            .warnings, .delete_preview, .move_preview, .unsupported => unreachable,
             .magnet => |magnet| {
                 if (!std.ascii.eqlIgnoreCase(magnet.hash, &response.request.hash)) {
                     self.say(true, "Not done: the daemon did not return the selected torrent.", .{});
@@ -543,6 +601,98 @@ pub const State = struct {
                 response.arena = .{};
                 self.detail_cursor = @min(self.detail_cursor, self.details.rows(self.tab) -| 1);
             },
+        }
+    }
+
+    fn receiveExtension(self: *State, response: *api.Response) Allocator.Error!bool {
+        const kind = response.request.kind;
+        switch (kind) {
+            .warnings => {
+                if (response.result == .denied) {
+                    self.warnings_pending = false;
+                    return false;
+                }
+                switch (response.result) {
+                    .warnings => |data| {
+                        self.clearWarnings();
+                        self.warnings = .{ .arena = response.arena, .data = data };
+                        response.arena = .{};
+                        self.warnings_unsupported = false;
+                        self.next_warnings = self.now + poll_ms;
+                    },
+                    .unsupported => {
+                        self.clearWarnings();
+                        self.warnings_unsupported = true;
+                    },
+                    .offline, .refused => {
+                        self.next_warnings = self.now + retryDelay(1);
+                    },
+                    else => {},
+                }
+                self.warnings_pending = false;
+                return true;
+            },
+            .delete_preview => {
+                if (self.modal == .remove and self.modal.remove.preview_tag == response.request.tag) {
+                    const m = &self.modal.remove;
+                    m.preview_pending = false;
+                    if (response.result == .denied) return false;
+                    switch (response.result) {
+                        .delete_preview => |data| {
+                            if (m.preview != null) {
+                                var old = m.preview_arena;
+                                old.promote(self.gpa).deinit();
+                            }
+                            m.preview = data;
+                            m.preview_arena = response.arena;
+                            response.arena = .{};
+                            m.preview_unavailable = false;
+                        },
+                        .unsupported => {
+                            self.clearRemovePreview(m);
+                            m.preview_unavailable = true;
+                        },
+                        .refused, .offline => {
+                            self.clearRemovePreview(m);
+                            m.preview_unavailable = true;
+                        },
+                        else => {},
+                    }
+                }
+                return response.result != .denied;
+            },
+            .move_preview => {
+                const same_request = self.modal == .manage and self.modal.manage.action == .move and
+                    self.modal.manage.preview_tag == response.request.tag;
+                if (same_request) {
+                    const m = &self.modal.manage;
+                    m.preview_pending = false;
+                    if (response.result == .denied) return false;
+                    switch (response.result) {
+                        .move_preview => |data| {
+                            if (m.preview) |old| old.deinit(self.gpa);
+                            m.preview = .{ .arena = response.arena, .data = data };
+                            response.arena = .{};
+                            m.preview_unavailable = false;
+                            if (data.same_destination) {
+                                m.problem = "The torrent is already at that location.";
+                            } else if (data.can_move and data.conflicts.len == 0 and data.shared_sources.len == 0) {
+                                try self.sendMoveAction();
+                            } else {
+                                m.problem = "";
+                            }
+                        },
+                        .unsupported => try self.sendMoveAction(),
+                        .refused, .offline => |why| {
+                            self.say(true, "Not done: {s}", .{why});
+                            m.problem = "";
+                        },
+                        else => {},
+                    }
+                }
+                return response.result != .denied;
+            },
+            else => return false,
         }
     }
 
@@ -595,6 +745,7 @@ pub const State = struct {
         fields: []const api.Field = &.{},
         hash: Hash = @splat('0'),
         settings_id: u64 = 0,
+        tag: u64 = 0,
         note: []const u8 = "",
     };
 
@@ -616,6 +767,7 @@ pub const State = struct {
             .fields = rest.fields,
             .hash = rest.hash,
             .settings_id = rest.settings_id,
+            .tag = rest.tag,
             .note = rest.note,
         });
     }
@@ -897,7 +1049,7 @@ pub const State = struct {
             .limits => |*m| &m.fields[m.focus],
             .pick => |*m| if (m.typing) &m.new else null,
             .queue => |*m| if (m.share) |*share| &share.fields[share.focus] else null,
-            .help, .remove, .recheck, .settings, .manage, .tracker => null,
+            .help, .warnings, .remove, .recheck, .settings, .manage, .tracker => null,
         };
     }
 
@@ -965,6 +1117,7 @@ pub const State = struct {
             .char => |c| switch (c) {
                 'q' => self.quit = true,
                 '?' => self.modal = .{ .help = .{} },
+                'W' => self.modal = .{ .warnings = .{} },
                 'P' => try self.openSettings(),
                 'x' => try self.open_manage(),
                 'Q' => try self.open_queue(),
@@ -1143,11 +1296,20 @@ pub const State = struct {
 
     fn closeModal(self: *State) void {
         switch (self.modal) {
-            .remove => |m| m.targets.deinit(self.gpa),
+            .remove => |m| {
+                m.targets.deinit(self.gpa);
+                if (m.preview != null) {
+                    var old = m.preview_arena;
+                    old.promote(self.gpa).deinit();
+                }
+            },
             .recheck => |m| m.targets.deinit(self.gpa),
             .limits => |m| if (m.targets) |t| t.deinit(self.gpa),
             .pick => |m| m.targets.deinit(self.gpa),
-            .manage => |m| self.gpa.free(m.name),
+            .manage => |m| {
+                self.gpa.free(m.name);
+                if (m.preview) |old| old.deinit(self.gpa);
+            },
             .queue => |m| m.targets.deinit(self.gpa),
             .tracker => |m| {
                 self.gpa.free(m.name);
@@ -1157,7 +1319,7 @@ pub const State = struct {
                 m.deinit(self.gpa);
                 self.gpa.destroy(m);
             },
-            .none, .help, .login, .add => {},
+            .none, .help, .warnings, .login, .add => {},
         }
         self.modal = .none;
     }
@@ -1167,6 +1329,17 @@ pub const State = struct {
         switch (self.modal) {
             .none => unreachable,
             .help => |*m| switch (k) {
+                .down => m.scroll += 1,
+                .up => m.scroll -|= 1,
+                .pgdn => m.scroll += self.page,
+                .pgup => m.scroll -|= self.page,
+                else => if (k.is('j')) {
+                    m.scroll += 1;
+                } else if (k.is('k')) {
+                    m.scroll -|= 1;
+                } else self.closeModal(),
+            },
+            .warnings => |*m| switch (k) {
                 .down => m.scroll += 1,
                 .up => m.scroll -|= 1,
                 .pgdn => m.scroll += self.page,
@@ -1202,7 +1375,7 @@ pub const State = struct {
                 },
             },
             .remove => |*m| switch (k) {
-                .up, .down, .tab, .backtab => m.with_data = !m.with_data,
+                .up, .down, .tab, .backtab => try self.toggleRemoveData(),
                 .enter => {
                     try self.action("torrents/delete", null, describe(&b, if (m.with_data) "Removed with its data" else "Removed, files kept", m.targets), &.{
                         .{ .name = "hashes", .value = m.targets.hashes },
@@ -1212,7 +1385,7 @@ pub const State = struct {
                 },
                 .esc => self.closeModal(),
                 else => if (k.is('j') or k.is('k') or k.is(' ')) {
-                    m.with_data = !m.with_data;
+                    try self.toggleRemoveData();
                 } else if (k.is('n') or k.is('q')) self.closeModal(),
             },
             .recheck => |m| if (k == .enter or k.is('y')) {
@@ -1234,6 +1407,27 @@ pub const State = struct {
             .queue => try self.queue_key(k),
             .tracker => try self.tracker_key(k),
         }
+    }
+
+    fn toggleRemoveData(self: *State) Allocator.Error!void {
+        self.modal.remove.with_data = !self.modal.remove.with_data;
+        if (self.modal.remove.with_data) try self.requestDeletePreview();
+    }
+
+    fn requestDeletePreview(self: *State) Allocator.Error!void {
+        const m = &self.modal.remove;
+        if (m.preview != null or m.preview_pending or m.preview_unavailable) return;
+        self.preview_seq += 1;
+        m.preview_tag = self.preview_seq;
+        m.preview_pending = true;
+        var r = try self.request(.delete_preview);
+        errdefer r.arena.deinit();
+        try self.send(&r, .{
+            .method = .POST,
+            .path = "/api/v2/varuna/torrents/delete/preview",
+            .body = try api.form(r.arena.allocator(), &.{.{ .name = "hashes", .value = m.targets.hashes }}),
+            .tag = m.preview_tag,
+        });
     }
 
     fn open_tracker(self: *State, operation: TrackerDialog.Action) Allocator.Error!void {
@@ -1467,6 +1661,24 @@ pub const State = struct {
         self.modal = .{ .manage = .{ .hash = torrent.hash, .name = try self.gpa.dupe(u8, name) } };
     }
 
+    fn clearManagePreview(self: *State, m: anytype) void {
+        if (m.preview) |old| old.deinit(self.gpa);
+        m.preview = null;
+        m.preview_tag = 0;
+        m.preview_pending = false;
+    }
+
+    fn clearRemovePreview(self: *State, m: anytype) void {
+        if (m.preview != null) {
+            var old = m.preview_arena;
+            old.promote(self.gpa).deinit();
+        }
+        m.preview = null;
+        m.preview_arena = .{};
+        m.preview_tag = 0;
+        m.preview_pending = false;
+    }
+
     fn manage_key(self: *State, k: Key) Allocator.Error!void {
         const m = &self.modal.manage;
         if (m.editing) {
@@ -1475,6 +1687,7 @@ pub const State = struct {
                 .enter => try self.submit_manage(),
                 else => if (m.field.key(k)) {
                     m.problem = "";
+                    self.clearManagePreview(m);
                 },
             }
             return;
@@ -1520,6 +1733,8 @@ pub const State = struct {
             .export_torrent => std.fmt.bufPrint(&filename, "{s}.torrent", .{m.hash}) catch unreachable,
             .copy_magnet => unreachable,
         };
+        self.clearManagePreview(m);
+        m.preview_unavailable = false;
         m.field.set(initial);
         m.problem = "";
         m.editing = true;
@@ -1537,13 +1752,13 @@ pub const State = struct {
                 .{ .name = "hash", .value = &m.hash }, .{ .name = "name", .value = value },
             }),
             .move => {
-                if (!preferences.validPath(std.mem.trim(u8, value, " \t"))) {
+                const location = std.mem.trim(u8, value, " \t");
+                if (!preferences.validPath(location)) {
                     m.problem = "Enter an absolute directory on the server.";
                     return;
                 }
-                try self.action("torrents/setLocation", null, "Move requested. Check the torrent status.", &.{
-                    .{ .name = "hashes", .value = &m.hash }, .{ .name = "location", .value = value },
-                });
+                try self.requestMovePreview(location);
+                return;
             },
             .export_torrent => {
                 if (std.mem.endsWith(u8, value, "/") or value.len >= std.Io.Dir.max_path_bytes) {
@@ -1560,6 +1775,37 @@ pub const State = struct {
             },
             .copy_magnet => unreachable,
         }
+        self.closeModal();
+    }
+
+    fn requestMovePreview(self: *State, location: []const u8) Allocator.Error!void {
+        const m = &self.modal.manage;
+        if (m.preview_unavailable) return self.sendMoveAction();
+        if (m.preview) |old| old.deinit(self.gpa);
+        m.preview = null;
+        self.preview_seq += 1;
+        m.preview_tag = self.preview_seq;
+        m.preview_pending = true;
+        m.problem = "";
+        var r = try self.request(.move_preview);
+        errdefer r.arena.deinit();
+        try self.send(&r, .{
+            .method = .POST,
+            .path = "/api/v2/varuna/torrents/move/preview",
+            .body = try api.form(r.arena.allocator(), &.{
+                .{ .name = "hashes", .value = &m.hash },
+                .{ .name = "location", .value = location },
+            }),
+            .tag = m.preview_tag,
+        });
+    }
+
+    fn sendMoveAction(self: *State) Allocator.Error!void {
+        const m = &self.modal.manage;
+        const location = std.mem.trim(u8, m.field.text(), " \t");
+        try self.action("torrents/setLocation", null, "Move requested. Check the torrent status.", &.{
+            .{ .name = "hashes", .value = &m.hash }, .{ .name = "location", .value = location },
+        });
         self.closeModal();
     }
 

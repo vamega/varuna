@@ -47,9 +47,9 @@ pub const Net = struct {
     pub fn send(self: *Net, request: api.Request) Allocator.Error!void {
         const q = &self.queues[
             switch (request.kind) {
-                .login, .sync => 0,
+                .login, .sync, .warnings => 0,
                 .general, .files, .trackers, .peers => 1,
-                .action, .preferences, .set_preferences, .export_torrent, .magnet => 2,
+                .action, .preferences, .set_preferences, .export_torrent, .magnet, .delete_preview, .move_preview => 2,
             }
         ];
         self.mutex.lockUncancelable(self.io);

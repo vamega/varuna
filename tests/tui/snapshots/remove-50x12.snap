@@ -8,7 +8,7 @@ size 50x12
 │   (•) Remove from the list and delete the files│
 │                                                │
 │   Up to 1.2 GiB on disk WILL BE DELETED. This… │
-│                                                │
+│   Will delete 1 exclusive file (1.2 GiB); wil… │
 │   enter remove and delete files   ↑↓ choose   …│
 ╰────────────────────────────────────────────────╯
 
@@ -21,7 +21,7 @@ f...ccc..........................................f
 f...aaa.hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhf
 f................................................f
 f...gggggggggggggggggggggggggggggggggggggggggggg.f
-f................................................f
+f...gggggggggggggggggggggggggggggggggggggggggggg.f
 f...aaaaa.ccccccccccccccccccccccc...aa.cccccc...af
 ffffffffffffffffffffffffffffffffffffffffffffffffff
 

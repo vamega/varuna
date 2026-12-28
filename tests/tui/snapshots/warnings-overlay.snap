@@ -1,0 +1,94 @@
+size 120x36
+--- text
+ ◆ varuna  ● online  ! 2 warns  127.0.0.1:8080   DHT 384   free 812 GiB        ↓ 15.3 MiB/s of 20.0 MiB/s  ↑ 3.4 MiB/s
+╭ 1 Filters ─────────╮╭ 2 Torrents · 12 ───────────────────────────────────────────────────────────────────────────────╮
+│ STATUS             ┃│   Name ▲                                    Progress     Done        Down          Up     Left │
+│  All            12 ┃│ ↑ archlinux-2026.12.01-x86_64.iso           ━━━━━━━━━━   100%                                  │
+│  Downloading     6 ┃│ ↑ Big Buck Bunny (2008) [1080p] 🐰 Direct…  ━━━━━━━━━━   100%              31.0 KiB/s          │
+│  Seeding         3 ┃│ ! blender-open-movies-collection            ━━━━━━━━━━  40.0%                                  │
+│  Completed       4 ┃│ ↑ debian-13.2.0-amd64-netinst.iso           ━━━━━━━━━━   100%               2.0 MiB/s          │
+│  Active          4 ┃│ ◇ evil�[2J�]0;owned��31m name �gpj.exe      ━━━━━━━━━━   0.0%                                  │
+│  Stalled         2 ┃│ ‖ fedora-workstation-43-x86_64              ━━━━━━━━━━  12.0%                                  │
+│  Paused   ╭ Warnings and runtime health ─────────────────────────────────────────────────────────────────╮           │
+│  Checking │  DNS: c_ares · binding enforced · device wg0                                                 │           │
+│  Errored  │  File pool: 512 open of 512 · 3 waiting                                                      │s    2h 7m │
+│           │                                                                                              │s   5m 12s │
+│ CATEGORIES│  Active warnings (2):                                                                        │           │
+│  no catego│  [critical] network_binding_unavailable                                                      │         ∞ │
+│  archive  │  Torrent network binding is unavailable (BindDeviceUnavailable); peers, trackers, web        │           │
+│  audio    │  seeds and DHT cannot connect until it works again.                                          │           │
+│  linux    │  Action: Check network.bind_device and network.bind_address, and whether that interface      │           │
+│  video    │  or address is available.                                                                    │           │
+│           │                                                                                              │           │
+│ TAGS      │  [warning] file_pool_pressure                                                                │           │
+│  untagged │  The data file handle pool is full; 3 file request(s) are waiting for capacity.              │───────────╯
+│  books    │  Action: Increase storage.file_pool_size or reduce concurrent transfers.                     │───────────╮
+│  cc       │                                                                                              │           │
+│  iso      │   esc close   j/k scroll                                                                     │of 1.2 GiB │
+│  lts      ╰──────────────────────────────────────────────────────────────────────────────────────────────╯           │
+╰────────────────────╯│ Down       0 B/s   1.2 GiB, no limit            Added      2026-11-30 02:53 UTC                │
+╭ Speed ─────────────╮│ Up         0 B/s   15.0 GiB, no limit           Finished   never                               │
+│ ↓ 15.3 MiB/s       ││ Ratio      12.80                                Pieces     2598 of 6144, 1.0 MiB each          │
+│                  █ ││ Time left  done                                 Tracker    https://torrent.ubuntu.com/announce │
+│                  █ ││ Swarm      12 connected, 81 seeds, 93 peers     Info hash  0000000000000000000000000000000000… │
+│ ↑ 3.4 MiB/s        ││ Category   linux                                Wasted     64.0 KiB                            │
+│                  █ ││ Tags       iso                                  Created by mktorrent 1.1                       │
+│                  █ ││ Save path  /srv/torrents                        Comment    Ubuntu CD releases.ubuntu.com       │
+╰────────────────────╯╰────────────────────────────────────────────────────────────────────────────────────────────────╯
+
+--- styles
+.aaaaaaaa..bbcccccc..ddddddddd..cccccccccccccc...cccccccccccccccccccccc........e.eeeeeeeeeecccccccccccccc..f.fffffffff
+ggcccccccccggggggggggghhaaaaaaaaaaaaaaahhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh
+g.cccccc.............gh...aaaa.h....................................cccccccc.....cccc........cccc..........cc.....cccc.h
+giiiiiiiiiiiiiiiiijjighklkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkllllllllllkkkllllkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkh
+g..................c.gh.f...........................................bbbbbbbbbb...cccc..............bbbbbbbbbb..........h
+g..................c.gh.d.mmmmmmmmmmmmmmmmmmmmmmmmmmmmmm............mmmmnnnnnn.........................................h
+g..................c.gh.f...........................................bbbbbbbbbb...cccc...............bbbbbbbbb..........h
+g..................c.gh.o...........................................nnnnnnnnnn.........................................h
+g..................c.gh.p...........................................qnnnnnnnnn.........................................h
+g...........hhaaaaaaaaaaaaaaaaaaaaaaaaaaahhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh...........h
+g...........h..............................................................................................h...........h
+g..mmmmmmm..h..qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq......................................................hb..........h
+g...........h..............................................................................................hb..........h
+g.cccccccccch..pppppppppppppppppppp........................................................................h...........h
+g..ccccccccch..dddddddddddddddddddddddddddddddddddddd......................................................h...........h
+g...........h..............................................................................................h...........h
+g...........h..............................................................................................h...........h
+g...........h..cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc......h...........h
+g...........h..cccccccccccccccccccccccc....................................................................h...........h
+g...........h..............................................................................................h...........h
+g.cccc......h..pppppppppppppppppppppppppppp................................................................h...........h
+g..cccccccc.h..............................................................................................hhhhhhhhhhhhh
+g...........h..ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc.....................hgggggggggggg
+g...........h..............................................................................................h...........g
+g...........h...aaa.ccccc...aaa.cccccc.....................................................................h...........g
+g...........hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh...........g
+ggggggggggggggggggggggg.cccc.......rrrrrrrrrrrrrrrrrrrrrrrrr............ccccc..........................................g
+ggcccccgggggggggggggggg.cc.........bbbbbbbbbbbbbbbbbbbbbbbbbb...........cccccccc.......................................g
+g.e.eeeeeeeeee.......gg.ccccc...........................................cccccc.........................................g
+g..................r.gg.ccccccccc.......................................ccccccc........................................g
+g..................r.gg.ccccc...........................................ccccccccc......................................g
+g.f.fffffffff........gg.cccccccc........................................cccccc.........................................g
+g..................b.gg.cccc............................................cccccccccc.....................................g
+g..................b.gg.ccccccccc.......................................ccccccc........................................g
+gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
+
+--- legend
+a fg=#7aa2f7 bold
+b fg=#9ece6a
+c fg=#7982a9
+d fg=#f7768e bold
+e fg=#7dcfff bold
+f fg=#9ece6a bold
+g fg=#414868
+h fg=#7aa2f7
+i fg=#e4e9ff bg=#24283b
+j fg=#7982a9 bg=#24283b
+k fg=#e4e9ff bg=#2f3f6b bold
+l fg=#7982a9 bg=#2f3f6b bold
+m fg=#f7768e
+n fg=#3b4261
+o fg=#bb9af7 bold
+p fg=#e0af68 bold
+q fg=#e0af68
+r fg=#7dcfff
