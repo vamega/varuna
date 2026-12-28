@@ -71,9 +71,10 @@ pub fn PieceStoreOf(comptime IO: type) type {
         /// The event loop uses the keys to look up its open handles.
         identities: []Identity = &.{},
         pool_keys: []posix.fd_t = &.{},
-        /// A backend failed while it had operations on `files`. It may still
-        /// run them, so the descriptors stay open for good.
-        files_in_flight: bool = false,
+        /// Shared descriptor owner created lazily when an async `sync` is
+        /// abandoned on a failing backend, so descriptors close once both the
+        /// store and all in-flight operations have finished with them.
+        shared_files: ?*FileHandles = null,
 
         pub fn init(
             allocator: std.mem.Allocator,
@@ -171,7 +172,7 @@ pub fn PieceStoreOf(comptime IO: type) type {
                 try requireSpace(batch, batch_entries, priorities);
                 try sizeFiles(allocator, io, batch, batch_entries, priorities, &in_flight);
                 if (drop_page_cache) {
-                    try syncFiles(allocator, io, batch, &in_flight);
+                    try syncFiles(allocator, io, batch, null, &in_flight);
                     for (batch) |file| posix.dropCleanPages(file.handle);
                 }
                 for (batch, batch_entries, batch_identities, 0..) |file, entry, *identity, index| {
@@ -185,7 +186,11 @@ pub fn PieceStoreOf(comptime IO: type) type {
         }
 
         pub fn deinit(self: *Self) void {
-            if (!self.files_in_flight) for (self.files) |file| file.close();
+            if (self.shared_files) |shared| {
+                shared.release();
+            } else {
+                for (self.files) |file| file.close();
+            }
             self.allocator.free(self.files);
             self.allocator.free(self.identities);
             self.allocator.free(self.pool_keys);
@@ -466,7 +471,14 @@ pub fn PieceStoreOf(comptime IO: type) type {
         /// fan-out on the long-lived loop's `IO`. This method is reached
         /// from CLI verify and tests today.
         pub fn sync(self: *Self, io: *IO) !void {
-            return syncFiles(self.allocator, io, self.files, &self.files_in_flight);
+            if (self.files.len == 0) return;
+            const shared = self.shared_files orelse blk: {
+                const created = try FileHandles.create(self.allocator, self.files);
+                self.shared_files = created;
+                break :blk created;
+            };
+            var abandoned = false;
+            return syncFiles(self.allocator, io, self.files, shared, &abandoned);
         }
 
         /// Return the raw fd_t values for sharing with other threads.
@@ -558,6 +570,38 @@ fn drainPiece(io: anytype, pending: *const usize) void {
     if (drain(io, pending)) |err| std.debug.panic("backend failed with piece operations in flight: {t}", .{err});
 }
 
+/// Reference-counted file descriptor set shared between a `PieceStore` and any
+/// abandoned async `sync` waits so descriptors close as soon as both the store
+/// and the last in-flight operation finish with them.
+const FileHandles = struct {
+    allocator: std.mem.Allocator,
+    files: []fs.File,
+    owners: usize = 1,
+
+    fn create(allocator: std.mem.Allocator, files: []const fs.File) !*FileHandles {
+        const copy = try allocator.dupe(fs.File, files);
+        errdefer allocator.free(copy);
+        const self = try allocator.create(FileHandles);
+        self.* = .{ .allocator = allocator, .files = copy };
+        return self;
+    }
+
+    fn retain(self: *FileHandles) void {
+        std.debug.assert(self.owners > 0);
+        self.owners += 1;
+    }
+
+    fn release(self: *FileHandles) void {
+        std.debug.assert(self.owners > 0);
+        self.owners -= 1;
+        if (self.owners != 0) return;
+        for (self.files) |file| file.close();
+        const allocator = self.allocator;
+        allocator.free(self.files);
+        allocator.destroy(self);
+    }
+};
+
 /// What gives one file its length.
 const Sizing = struct {
     batch: *Batch,
@@ -572,13 +616,20 @@ const Sizing = struct {
     const Batch = struct {
         allocator: std.mem.Allocator,
         all: []Sizing = &.{},
+        /// Open descriptors transferred on abandonment so the final callback
+        /// closes them instead of leaking them permanently.
+        owned_files: []fs.File = &.{},
         pending: usize = 0,
         first_error: ?anyerror = null,
-        /// Nobody waits any more. The last operation frees everything.
+        /// Nobody waits any more. The last operation closes `owned_files` and frees everything.
         abandoned: bool = false,
 
         fn destroy(self: *Batch) void {
             const allocator = self.allocator;
+            if (self.abandoned) {
+                for (self.owned_files) |file| file.close();
+            }
+            allocator.free(self.owned_files);
             allocator.free(self.all);
             allocator.destroy(self);
         }
@@ -607,7 +658,8 @@ const Sizing = struct {
 /// systems), all files get only their length. No file becomes shorter.
 ///
 /// Sets `in_flight` if the backend failed and may still run operations on
-/// `files`. The caller must then leave them open.
+/// `files`. The caller must then leave them open; the batch closes them once
+/// the last operation completes.
 fn sizeFiles(
     allocator: std.mem.Allocator,
     io: anytype,
@@ -620,6 +672,7 @@ fn sizeFiles(
     batch.* = .{ .allocator = allocator };
     defer if (!batch.abandoned) batch.destroy();
     batch.all = try allocator.alloc(Sizing, files.len);
+    batch.owned_files = try allocator.dupe(fs.File, files);
     const all = batch.all;
     var count: usize = 0;
     for (files, entries, 0..) |file, entry, index| {
@@ -664,27 +717,48 @@ fn sizeFiles(
 const SyncContext = struct {
     allocator: std.mem.Allocator,
     completions: []io_interface.Completion = &.{},
+    /// For live `PieceStore.sync`, retains the shared handle set until the
+    /// last abandoned completion finishes.
+    shared_files: ?*FileHandles = null,
+    /// For transient `initPooled` batches, closes descriptors on abandonment.
+    owned_files: []fs.File = &.{},
     pending: usize = 0,
     first_error: ?anyerror = null,
-    /// Nobody waits any more. The last operation frees everything.
+    /// Nobody waits any more. The last operation releases descriptors and frees everything.
     abandoned: bool = false,
 
     fn destroy(self: *SyncContext) void {
         const allocator = self.allocator;
+        if (self.shared_files) |shared| {
+            shared.release();
+        } else if (self.abandoned) {
+            for (self.owned_files) |file| file.close();
+        }
+        allocator.free(self.owned_files);
         allocator.free(self.completions);
         allocator.destroy(self);
     }
 };
 
 /// Sets `in_flight` if the backend failed and may still run operations on
-/// `files`. The caller must then leave them open.
-fn syncFiles(allocator: std.mem.Allocator, io: anytype, files: []const fs.File, in_flight: *bool) !void {
+/// `files`. The caller must then leave them open; the context releases or
+/// closes them once the last operation completes.
+fn syncFiles(
+    allocator: std.mem.Allocator,
+    io: anytype,
+    files: []const fs.File,
+    shared_files: ?*FileHandles,
+    in_flight: *bool,
+) !void {
     if (files.len == 0) return;
     const ctx = try allocator.create(SyncContext);
     ctx.* = .{ .allocator = allocator };
     defer if (!ctx.abandoned) ctx.destroy();
     ctx.completions = try allocator.alloc(io_interface.Completion, files.len);
     @memset(ctx.completions, .{});
+    if (shared_files == null) {
+        ctx.owned_files = try allocator.dupe(fs.File, files);
+    }
 
     var submit_error: ?anyerror = null;
     for (files, ctx.completions) |file, *completion| {
@@ -701,6 +775,10 @@ fn syncFiles(allocator: std.mem.Allocator, io: anytype, files: []const fs.File, 
     }
 
     if (drain(io, &ctx.pending)) |err| {
+        if (shared_files) |shared| {
+            shared.retain();
+            ctx.shared_files = shared;
+        }
         ctx.abandoned = true;
         in_flight.* = true;
         return err;

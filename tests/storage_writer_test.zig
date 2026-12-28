@@ -167,13 +167,24 @@ test "PieceStoreOf(SimIO): init leaves its operations alone when the backend fai
     defer sim.deinit();
 
     // The backend still has both files, and the memory of both operations.
+    const files_before = try openFileCount();
     sim.fail_all_ticks = true;
     try std.testing.expectError(error.InjectedTickFailure, PieceStoreOfSim.init(allocator, &session, &sim));
     try std.testing.expectEqual(2, sim.loans.items.len);
+    try std.testing.expectEqual(files_before + 2, try openFileCount());
     try std.testing.expectError(error.FileNotFound, tmp.dir.access("download/root/alpha", .{}));
-    // The operations free their memory when they end.
+    // The last operation closes the files and frees the memory.
     sim.fail_all_ticks = false;
     while (sim.loans.items.len > 0) try sim.tick(1);
+    try std.testing.expectEqual(files_before, try openFileCount());
+
+    // Also those of a batch for the pool.
+    sim.fail_all_ticks = true;
+    try std.testing.expectError(error.InjectedTickFailure, PieceStoreOfSim.initPooled(allocator, &session, &sim, null, false, 2));
+    try std.testing.expectEqual(files_before + 2, try openFileCount());
+    sim.fail_all_ticks = false;
+    while (sim.loans.items.len > 0) try sim.tick(1);
+    try std.testing.expectEqual(files_before, try openFileCount());
 
     // One failure is not the end of the backend.
     sim.fail_next_tick = true;
@@ -196,19 +207,42 @@ test "PieceStoreOf(SimIO): sync leaves its operations alone when the backend fai
 
     var sim = try SimIO.init(std.testing.allocator, .{ .seed = 0x7ea5f });
     defer sim.deinit();
-    var store = try PieceStoreOfSim.init(allocator, &session, &sim);
-    errdefer store.deinit();
+    const files_before = try openFileCount();
+    {
+        var store = try PieceStoreOfSim.init(allocator, &session, &sim);
+        defer store.deinit();
 
-    sim.fail_next_tick = true;
-    try store.sync(&sim);
+        sim.fail_next_tick = true;
+        try store.sync(&sim);
 
-    sim.fail_all_ticks = true;
-    try std.testing.expectError(error.InjectedTickFailure, store.sync(&sim));
-    try std.testing.expectEqual(2, sim.loans.items.len);
-    // The backend still has the files, so the store may not close them.
-    store.deinit();
+        // The files stay open while the store or an operation needs them.
+        for (0..2) |_| {
+            sim.fail_all_ticks = true;
+            try std.testing.expectError(error.InjectedTickFailure, store.sync(&sim));
+            try std.testing.expectEqual(2, sim.loans.items.len);
+            sim.fail_all_ticks = false;
+            while (sim.loans.items.len > 0) try sim.tick(1);
+            try std.testing.expectEqual(files_before + 2, try openFileCount());
+            for (store.files) |file| _ = try file.stat();
+            try store.sync(&sim);
+        }
+
+        sim.fail_all_ticks = true;
+        try std.testing.expectError(error.InjectedTickFailure, store.sync(&sim));
+    }
+    try std.testing.expectEqual(files_before + 2, try openFileCount());
     sim.fail_all_ticks = false;
     while (sim.loans.items.len > 0) try sim.tick(1);
+    try std.testing.expectEqual(files_before, try openFileCount());
+}
+
+fn openFileCount() !usize {
+    var dir = fs.openDirAbsolute("/dev/fd", .{ .iterate = true }) catch return error.SkipZigTest;
+    defer dir.close();
+    var count: usize = 0;
+    var iter = dir.iterate();
+    while (try iter.next()) |_| count += 1;
+    return count;
 }
 
 test "PieceStoreOf(SimIO): do_not_download priority skips fallocate" {
