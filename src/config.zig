@@ -1095,6 +1095,28 @@ test "default share ratio limits are disabled" {
     try std.testing.expectEqual(@as(i64, -1), config.daemon.max_inactive_seeding_time);
 }
 
+test "inactive seeding limits load from TOML and saved preferences" {
+    var loaded = try loadText("[daemon]\nmax_inactive_seeding_time_enabled = true\nmax_inactive_seeding_time = 30\nmax_ratio_act = 3\n");
+    defer loaded.deinit();
+    try std.testing.expect(loaded.value.daemon.max_inactive_seeding_time_enabled);
+    try std.testing.expectEqual(@as(i64, 30), loaded.value.daemon.max_inactive_seeding_time);
+    try std.testing.expectEqual(@as(u8, 3), loaded.value.daemon.max_ratio_act);
+    try std.testing.expect(loaded.value.configuredPreferences().contains(.max_inactive_seeding_time_enabled));
+    try std.testing.expect(loaded.value.configuredPreferences().contains(.max_inactive_seeding_time));
+
+    try loaded.value.applySavedPreferences(.{
+        .max_inactive_seeding_time_enabled = false,
+        .max_inactive_seeding_time = -1,
+        .max_ratio_act = 2,
+    });
+    try std.testing.expect(!loaded.value.daemon.max_inactive_seeding_time_enabled);
+    try std.testing.expectEqual(@as(i64, -1), loaded.value.daemon.max_inactive_seeding_time);
+    try std.testing.expectEqual(@as(u8, 2), loaded.value.daemon.max_ratio_act);
+
+    try loaded.value.applySavedPreferences(.{ .max_ratio_act = 9 });
+    try std.testing.expectEqual(@as(u8, 0), loaded.value.daemon.max_ratio_act);
+}
+
 test "default enable_utp is true" {
     const config = Config{};
     try std.testing.expect(config.network.enable_utp);
