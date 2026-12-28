@@ -93,9 +93,8 @@ const left_out = [_]LeftOut{
         "test-web-seed",
         "test-web-seed-buggify",
     } },
-    .{ .reason = "Linux-only c-ares resolver test", .steps = &.{"test-dns-cares"}, .exist_here = builtin.os.tag == .linux },
-    .{ .reason = "Linux-only Ghostty PTY harness", .steps = &.{"test-tui-pty"}, .exist_here = builtin.os.tag == .linux },
-    .{ .reason = "Linux-only strace syscall tracing", .steps = &.{"test-syscalls"}, .exist_here = builtin.os.tag == .linux },
+    .{ .reason = "Kqueue bridge operations run only on native kqueue; macOS runs these directly", .steps = if (builtin.os.tag == .linux) &.{ "test-kqueue-posix-io-bridge", "test-kqueue-mmap-io-bridge" } else &.{}, .exist_here = builtin.os.tag == .linux },
+    .{ .reason = "syscall tracing needs Linux strace", .steps = if (builtin.os.tag == .macos) &.{"test-syscalls"} else &.{}, .exist_here = builtin.os.tag == .macos },
     .{ .reason = "exists only on aarch64", .steps = &.{"test-sha1-aarch64"}, .exist_here = builtin.cpu.arch == .aarch64 },
     .{ .reason = "a part of `zig build test`; `sim-daemon` runs more seeds", .steps = &.{"test-sim-daemon"}, .exist_here = builtin.os.tag == .linux },
     .{ .reason = "looks for new bugs as long as it may; `sim-daemon` runs fixed seeds", .steps = &.{ "sim-daemon-long", "sim-daemon-build" }, .exist_here = builtin.os.tag == .linux },
@@ -200,8 +199,12 @@ fn checksFor(shell: *Shell, zig_exe: []const u8, mode: Mode) ![]const checks.Che
 
     // Code that the default options leave out of the build.
     const macos_target = if (builtin.os.tag == .macos and builtin.cpu.arch == .aarch64) "-Dtarget=x86_64-macos" else "-Dtarget=aarch64-macos";
-    // The host SQLite library cannot link a different macOS architecture.
-    try list.zigBuild("macos-types", &.{ "check-all", macos_target, "-Dsqlite=amalgamation", "-Dtls=none" });
+    if (builtin.os.tag == .macos) {
+        // The host SQLite library cannot link a different macOS architecture.
+        try list.zigBuild("macos-types", &.{ "check-all", macos_target, "-Dsqlite=amalgamation", "-Dtls=none" });
+    } else {
+        try list.zigBuild("macos-types", &.{ "check-all", macos_target, "-Dtls=none" });
+    }
     if (builtin.os.tag == .linux) {
         try list.zigBuild("epoll-posix-types", &.{ "check-all", "-Dio=epoll_posix" });
         try list.zigBuild("epoll-mmap-types", &.{ "check-all", "-Dio=epoll_mmap" });
@@ -213,8 +216,10 @@ fn checksFor(shell: *Shell, zig_exe: []const u8, mode: Mode) ![]const checks.Che
     try list.zigBuild("threadpool-types", &.{ "check-all", "-Ddns=threadpool" });
     if (builtin.os.tag == .linux) try list.zigBuild("varlink-types", &.{ "check-all", "-Ddns=varlink", "-Dcares=system" });
     try list.zigBuild("boringssl-hashes", &.{ "test", "-Dcrypto=boringssl", if (builtin.os.tag == .macos) "-Dtls=boringssl" else "-Dtls=system_boringssl", "-Dtest-filter=SHA" });
-    try list.step("test-kqueue-posix-io-bridge");
-    try list.step("test-kqueue-mmap-io-bridge");
+    if (builtin.os.tag == .macos) {
+        try list.step("test-kqueue-posix-io-bridge");
+        try list.step("test-kqueue-mmap-io-bridge");
+    }
     if (builtin.os.tag == .linux) try list.step("test-tui-pty");
     try list.step("test-daemon-swarm");
     try list.step("test-selective-download");
