@@ -26,37 +26,55 @@ pub const TlsHandshakeResult = enum {
     want_write,
 };
 
+pub const TlsStreamError = error{
+    TlsInitFailed,
+    TlsSslFailed,
+    TlsHandshakeFailed,
+    TlsReadFailed,
+    TlsWriteFailed,
+    TlsBioWriteFailed,
+    TlsNotAvailable,
+    TlsCertVerifyFailed,
+    CertificateLoadFailed,
+};
+
 /// Stub for builds without TLS support.
 const TlsStreamStub = struct {
-    pub fn init(_: std.mem.Allocator, _: []const u8) !TlsStreamStub {
+    pub fn init(_: std.mem.Allocator, _: []const u8) TlsStreamError!TlsStreamStub {
+        return error.TlsNotAvailable;
+    }
+    pub fn initWithCaFile(_: std.mem.Allocator, _: []const u8, _: []const u8) TlsStreamError!TlsStreamStub {
         return error.TlsNotAvailable;
     }
     pub const Trust = struct {
-        pub fn init(_: std.mem.Allocator) !Trust {
+        pub fn init(_: std.mem.Allocator) TlsStreamError!Trust {
+            return error.TlsNotAvailable;
+        }
+        pub fn initWithCaFile(_: std.mem.Allocator, _: []const u8) TlsStreamError!Trust {
             return error.TlsNotAvailable;
         }
         pub fn deinit(_: Trust) void {}
-        pub fn verified_stream(_: Trust, _: []const u8) !TlsStreamStub {
+        pub fn verified_stream(_: Trust, _: []const u8) TlsStreamError!TlsStreamStub {
             return error.TlsNotAvailable;
         }
     };
-    pub fn read_plaintext_or_eof(_: *TlsStreamStub, _: []u8) !?usize {
+    pub fn read_plaintext_or_eof(_: *TlsStreamStub, _: []u8) TlsStreamError!?usize {
         return error.TlsNotAvailable;
     }
     pub fn deinit(_: *TlsStreamStub) void {}
-    pub fn feedRecv(_: *TlsStreamStub, _: []const u8) !void {
+    pub fn feedRecv(_: *TlsStreamStub, _: []const u8) TlsStreamError!void {
         return error.TlsNotAvailable;
     }
-    pub fn readPlaintext(_: *TlsStreamStub, _: []u8) !usize {
+    pub fn readPlaintext(_: *TlsStreamStub, _: []u8) TlsStreamError!usize {
         return error.TlsNotAvailable;
     }
-    pub fn writePlaintext(_: *TlsStreamStub, _: []const u8) !usize {
+    pub fn writePlaintext(_: *TlsStreamStub, _: []const u8) TlsStreamError!usize {
         return error.TlsNotAvailable;
     }
-    pub fn pendingSend(_: *TlsStreamStub, _: []u8) !usize {
+    pub fn pendingSend(_: *TlsStreamStub, _: []u8) TlsStreamError!usize {
         return 0;
     }
-    pub fn doHandshake(_: *TlsStreamStub) !HandshakeResult {
+    pub fn doHandshake(_: *TlsStreamStub) TlsStreamError!HandshakeResult {
         return error.TlsNotAvailable;
     }
 
@@ -115,29 +133,25 @@ const TlsStreamImpl = struct {
 
     pub const HandshakeResult = TlsHandshakeResult;
 
-    pub const Error = error{
-        TlsInitFailed,
-        TlsSslFailed,
-        TlsHandshakeFailed,
-        TlsReadFailed,
-        TlsWriteFailed,
-        TlsBioWriteFailed,
-        TlsNotAvailable,
-        TlsCertVerifyFailed,
-    };
+    pub const Error = TlsStreamError;
 
     /// Preload CA certificates before serving asynchronous requests.
     pub const Trust = struct {
         ctx: *ssl_c.SSL_CTX,
 
         pub fn init(allocator: std.mem.Allocator) (Error || error{OutOfMemory})!Trust {
-            return init_with_paths(allocator, false);
+            return init_with_paths(allocator, false, null);
         }
 
-        fn init_with_paths(allocator: std.mem.Allocator, use_default_paths: bool) (Error || error{OutOfMemory})!Trust {
+        /// Trust the default roots and the CA bundle in `ca_file`.
+        pub fn initWithCaFile(allocator: std.mem.Allocator, ca_file: []const u8) (Error || error{OutOfMemory})!Trust {
+            return init_with_paths(allocator, true, ca_file);
+        }
+
+        fn init_with_paths(allocator: std.mem.Allocator, use_default_paths: bool, ca_file: ?[]const u8) (Error || error{OutOfMemory})!Trust {
             const ctx = ssl_c.SSL_CTX_new(ssl_c.TLS_method()) orelse return error.TlsInitFailed;
             errdefer ssl_c.SSL_CTX_free(ctx);
-            if (!(try loadVerifyPaths(allocator, ctx, use_default_paths))) return error.TlsInitFailed;
+            if (!(try loadVerifyPaths(allocator, ctx, use_default_paths, ca_file))) return error.TlsInitFailed;
             ssl_c.SSL_CTX_set_verify(ctx, ssl_c.SSL_VERIFY_PEER, null);
             return .{ .ctx = ctx };
         }
@@ -154,7 +168,15 @@ const TlsStreamImpl = struct {
     /// Create a new TLS client stream. The server must have a certificate for
     /// `hostname`, which may be an IP address.
     pub fn init(allocator: std.mem.Allocator, hostname: []const u8) (Error || error{OutOfMemory})!TlsStreamImpl {
-        const trust = try Trust.init_with_paths(allocator, true);
+        const trust = try Trust.init_with_paths(allocator, true, null);
+        defer trust.deinit();
+        return init_on_context(trust.ctx, hostname);
+    }
+
+    /// Create a new TLS client stream that also trusts the CA bundle in
+    /// `ca_file`. Certificate and host name verification stay enabled.
+    pub fn initWithCaFile(allocator: std.mem.Allocator, hostname: []const u8, ca_file: []const u8) (Error || error{OutOfMemory})!TlsStreamImpl {
+        const trust = try Trust.init_with_paths(allocator, true, ca_file);
         defer trust.deinit();
         return init_on_context(trust.ctx, hostname);
     }
@@ -201,7 +223,12 @@ const TlsStreamImpl = struct {
         };
     }
 
-    fn loadVerifyPaths(allocator: std.mem.Allocator, ctx: *ssl_c.SSL_CTX, use_default_paths: bool) error{OutOfMemory}!bool {
+    fn loadVerifyPaths(
+        allocator: std.mem.Allocator,
+        ctx: *ssl_c.SSL_CTX,
+        use_default_paths: bool,
+        ca_file: ?[]const u8,
+    ) error{ OutOfMemory, CertificateLoadFailed }!bool {
         var loaded = use_default_paths and ssl_c.SSL_CTX_set_default_verify_paths(ctx) == 1;
 
         const env_names = [_][]const u8{
@@ -224,6 +251,11 @@ const TlsStreamImpl = struct {
         };
         for (common_files) |path| {
             loaded = loadVerifyFile(ctx, path) or loaded;
+        }
+
+        if (ca_file) |path| {
+            if (!loadVerifyFile(ctx, path)) return error.CertificateLoadFailed;
+            loaded = true;
         }
 
         return loaded;
@@ -495,7 +527,11 @@ const TestServer = struct {
 
     /// What the client thinks of the server when it asked for `hostname`.
     fn handshake(self: TestServer, hostname: []const u8) !void {
-        var client = try TlsStreamImpl.init_on_context(self.client, hostname);
+        return self.handshakeOn(self.client, hostname);
+    }
+
+    fn handshakeOn(self: TestServer, client_ctx: *ssl_c.SSL_CTX, hostname: []const u8) !void {
+        var client = try TlsStreamImpl.init_on_context(client_ctx, hostname);
         defer client.deinit();
         var server = try TlsStreamImpl.init_on_context(self.server, "unused");
         defer server.deinit();
@@ -542,6 +578,39 @@ test "a name that BoringSSL would read as another one is refused" {
         errdefer printReport("not refused: '{s}'\n", .{name});
         try std.testing.expectError(error.TlsInitFailed, server.handshake(name));
     }
+}
+
+test "a custom CA bundle file is trusted, but the name is still checked" {
+    if (build_options.tls_backend == .none) return error.SkipZigTest;
+    const server = try TestServer.init();
+    defer server.deinit();
+    var tmp = fs.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(.{ .sub_path = "ca.pem", .data = test_ca_pem });
+    var path_buf: [256]u8 = undefined;
+    const ca_path = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}/ca.pem", .{tmp.sub_path});
+    const trust = try TlsStreamImpl.Trust.initWithCaFile(std.testing.allocator, ca_path);
+    defer trust.deinit();
+    for ([_][]const u8{ "a.test", "A.TEST", "127.0.0.1", "::1" }) |name| {
+        errdefer printReport("rejected: {s}\n", .{name});
+        try server.handshakeOn(trust.ctx, name);
+    }
+    for ([_][]const u8{ "b.test", "sub.a.test", "127.0.0.2", "::2" }) |name| {
+        errdefer printReport("accepted: {s}\n", .{name});
+        try std.testing.expectError(error.TlsCertVerifyFailed, server.handshakeOn(trust.ctx, name));
+    }
+}
+
+test "a missing custom CA bundle file fails closed" {
+    if (build_options.tls_backend == .none) return error.SkipZigTest;
+    try std.testing.expectError(
+        error.CertificateLoadFailed,
+        TlsStreamImpl.Trust.initWithCaFile(std.testing.allocator, "/nonexistent/varuna-test-ca.pem"),
+    );
+    try std.testing.expectError(
+        error.CertificateLoadFailed,
+        TlsStreamImpl.initWithCaFile(std.testing.allocator, "a.test", "/nonexistent/varuna-test-ca.pem"),
+    );
 }
 
 test "TlsStreamStub returns errors" {

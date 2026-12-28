@@ -88,6 +88,8 @@ pub fn HttpExecutorOf(comptime IO: type) type {
 
         source: ?*bound_socket.Source = null,
         proxy: ?proxy_mod.Proxy = null,
+        /// Extra CA bundle file for HTTPS. Borrowed for the executor's life.
+        ca_file: ?[]const u8 = null,
         dns_resolver: DnsResolver,
         pool: ConnectionPool = .{},
 
@@ -275,6 +277,9 @@ pub fn HttpExecutorOf(comptime IO: type) type {
             /// Nameserver override for c-ares tests and simulations.
             /// Production callers leave this null to read `/etc/resolv.conf`.
             dns_servers: ?[]const net.Address = null,
+            /// Extra CA bundle file for HTTPS, loaded in addition to the
+            /// default roots. Borrowed until `destroy`.
+            ca_file: ?[]const u8 = null,
         };
 
         const RequestSlot = struct {
@@ -497,6 +502,7 @@ pub fn HttpExecutorOf(comptime IO: type) type {
                 .max_response_size = config.max_response_size,
                 .source = config.source,
                 .proxy = config.proxy,
+                .ca_file = config.ca_file,
                 .dns_resolver = try dns_mod.initExecutorResolver(IO, allocator, io, config),
                 .slots = undefined,
             };
@@ -1077,10 +1083,15 @@ pub fn HttpExecutorOf(comptime IO: type) type {
             const host = slot.job.hostSlice();
             const stream = if (self.proxy) |proxy|
                 if (proxy.trust) |trust| trust.verified_stream(host) else error.ProxyTlsTrustUnavailable
+            else if (self.ca_file) |ca_file|
+                TlsStream.initWithCaFile(self.allocator, host, ca_file)
             else
                 TlsStream.init(self.allocator, host);
-            slot.tls_stream = stream catch {
-                self.completeSlot(slot_idx, .{ .err = error.TlsInitFailed });
+            slot.tls_stream = stream catch |err| {
+                self.completeSlot(slot_idx, .{ .err = switch (err) {
+                    error.CertificateLoadFailed => error.CertificateLoadFailed,
+                    else => error.TlsInitFailed,
+                } });
                 return;
             };
             slot.state = .tls_handshaking;
