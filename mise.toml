@@ -3,3 +3,12 @@ cmake = "latest"
 ninja = "latest"
 node = "24.14.1"
 zig = "0.17.1"
+
+[env]
+# Reuse content-keyed prebuilt static C libraries across worktrees on non-Nix
+# hosts (macOS / Linux). Run `mise run deps` once to populate the cache.
+VARUNA_PREBUILT_DEPS = "~/.cache/varuna-deps"
+
+[tasks.deps]
+description = "Compile pinned C/C++ deps (BoringSSL, llhttp, c-ares) once into ~/.cache/varuna-deps"
+run = "zig build prebuild-deps"

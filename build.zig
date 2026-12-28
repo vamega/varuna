@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const boringssl = @import("build/boringssl.zig");
 const cares = @import("build/cares.zig");
+const prebuilt_deps = @import("build/prebuilt_deps.zig");
 const tui = @import("build/tui.zig");
 const dist = @import("build/dist.zig");
 const compile_all = @import("build/compile_all.zig");
@@ -72,16 +73,25 @@ pub fn build(b: *std.Build) void {
     ) orelse if (target.result.os.tag == .macos) IoBackend.kqueue_posix else IoBackend.io_uring;
 
     const cares_mode = b.option(
-        enum { system, bundled },
+        CaresMode,
         "cares",
-        "c-ares linking strategy for the Linux resolver: 'system' links the system libcares, 'bundled' compiles from vendor/c-ares/",
-    ) orelse .bundled;
+        "c-ares linking strategy for the Linux resolver: 'system' links the system libcares, 'bundled' compiles from vendor/c-ares/. Default: 'bundled', except native debug builds use $VARUNA_DEBUG_CARES when set",
+    ) orelse defaultCaresMode(b, target, optimize, dist_build);
+
+    const llhttp_mode = b.option(
+        LlhttpMode,
+        "llhttp",
+        "llhttp linking strategy: 'system' links the system libllhttp, 'bundled' compiles the pinned llhttp package. Default: 'bundled', except native debug builds use $VARUNA_DEBUG_LLHTTP when set",
+    ) orelse defaultLlhttpMode(b, target, optimize, dist_build);
 
     const tls_backend = b.option(
         TlsBackend,
         "tls",
         "TLS backend: 'boringssl' compiles vendored BoringSSL, 'system_boringssl' links libssl/libcrypto from the host/dev shell, 'none' disables TLS. Default: 'boringssl', except that native debug builds use $VARUNA_DEBUG_TLS when it is set (the Nix dev shells set it to 'system_boringssl')",
-    ) orelse defaultTlsBackend(b, target, optimize);
+    ) orelse defaultTlsBackend(b, target, optimize, dist_build);
+
+    const prebuilt = prebuilt_deps.resolve(b, target, optimize, dist_build);
+    const sim_cares_prefix = prebuilt_deps.resolveSimCaresPrefix(b, target, optimize, dist_build);
 
     const crypto_backend = b.option(
         CryptoBackend,
@@ -179,37 +189,66 @@ pub fn build(b: *std.Build) void {
     });
 
     addSqlite(b, varuna_mod, sqlite_mode);
-    const llhttp = b.dependency("llhttp", .{});
+    const llhttp_dep = b.dependency("llhttp", .{});
+    const llhttp_target: LlhttpTarget = switch (llhttp_mode) {
+        .system => .system,
+        .bundled => if (prebuilt.llhttp) |arch|
+            .{ .prebuilt = arch }
+        else
+            .{ .library = .{
+                .lib = prebuilt_deps.createLlhttpLibrary(b, llhttp_dep, target, optimize),
+                .include_path = llhttp_dep.path("include"),
+            } },
+    };
     const llhttp_c = translateHeader(b, "llhttp", target, optimize);
-    llhttp_c.addIncludePath(llhttp.path("include"));
+    switch (llhttp_target) {
+        .system => llhttp_c.linkSystemLibrary("llhttp", .{}),
+        .prebuilt => |arch| for (arch.include_paths) |inc| llhttp_c.addIncludePath(.{ .cwd_relative = inc }),
+        .library => |lib| llhttp_c.addIncludePath(lib.include_path),
+    }
     const http_bindings = llhttp_c.createModule();
-    addLlhttp(varuna_mod, llhttp, http_bindings);
+    addLlhttp(varuna_mod, llhttp_target, http_bindings);
 
     if (dns_backend == .linux) {
-        const library = if (cares_mode == .bundled) cares.create(b, target, optimize, .os) else null;
-        addCares(b, varuna_mod, library, target, optimize);
+        const cares_target: CaresTarget = switch (cares_mode) {
+            .system => .system,
+            .bundled => if (prebuilt.cares) |arch|
+                .{ .prebuilt = arch }
+            else
+                .{ .bundled = cares.create(b, target, optimize, .os) },
+        };
+        addCares(b, varuna_mod, cares_target, target, optimize);
     }
 
     // ── BoringSSL linking ───────────────────────────────────
+    const use_prebuilt_boringssl = tls_backend == .boringssl and prebuilt.boringssl != null;
     if (crypto_backend == .boringssl) {
         const boringssl_c = translateHeader(b, "boringssl", target, optimize);
         // A system BoringSSL is found the same way as its libraries.
-        if (tls_backend == .boringssl) boringssl_c.addIncludePath(b.path("vendor/boringssl/include"));
+        if (use_prebuilt_boringssl) {
+            for (prebuilt.boringssl.?.include_paths) |inc| boringssl_c.addIncludePath(.{ .cwd_relative = inc });
+        } else if (tls_backend == .boringssl) {
+            boringssl_c.addIncludePath(b.path("vendor/boringssl/include"));
+        }
         varuna_mod.addImport("boringssl_c", boringssl_c.createModule());
     }
     switch (tls_backend) {
         .boringssl => {
-            const boringssl_libs = boringssl.create(
-                b,
-                b.path("vendor/boringssl"),
-                target,
-                optimize,
-            );
-            // Link all three BoringSSL libraries into the varuna module.
-            varuna_mod.linkLibrary(boringssl_libs.bcm);
-            varuna_mod.linkLibrary(boringssl_libs.crypto);
-            varuna_mod.linkLibrary(boringssl_libs.ssl);
-            varuna_mod.addIncludePath(boringssl_libs.include_path);
+            if (prebuilt.boringssl) |arch| {
+                arch.link(varuna_mod);
+            } else {
+                const boringssl_libs = boringssl.create(
+                    b,
+                    b.path("vendor/boringssl"),
+                    target,
+                    optimize,
+                );
+                // Link all three BoringSSL libraries into the varuna module.
+                varuna_mod.linkLibrary(boringssl_libs.bcm);
+                varuna_mod.linkLibrary(boringssl_libs.crypto);
+                varuna_mod.linkLibrary(boringssl_libs.ssl);
+                varuna_mod.addIncludePath(boringssl_libs.include_path);
+            }
         },
         .system_boringssl => {
             // OpenSSL owns the libssl/libcrypto pkg-config names, so pkg-config
@@ -301,6 +340,7 @@ pub fn build(b: *std.Build) void {
         b.fmt("-Dio={t}", .{io_backend}),
         b.fmt("-Dsqlite={t}", .{sqlite_mode}),
         b.fmt("-Dcares={t}", .{cares_mode}),
+        b.fmt("-Dllhttp={t}", .{llhttp_mode}),
         b.fmt("-Ddns={s}", .{if (selection) |s| @tagName(s) else if (target.result.os.tag == .linux) "linux" else "threadpool"}),
     };
     tui.add(b, .{
@@ -1543,10 +1583,17 @@ pub fn build(b: *std.Build) void {
         addSqlite(b, sim_varuna_mod, sqlite_mode);
         // Only this separate library sees virtual time and seeded randomness.
         // Its symbols are supplied exclusively by the whole-daemon simulator.
-        const sim_cares = cares.create(b, target, optimize, .simulated);
-        sim_cares.lib.root_module.addCMacro("clock_gettime", "varuna_sim_dns_clock");
-        addCares(b, sim_varuna_mod, sim_cares, target, optimize);
-        addLlhttp(sim_varuna_mod, llhttp, http_bindings);
+        const sim_cares_target: CaresTarget = if (sim_cares_prefix) |arch|
+            .{ .prebuilt = arch }
+        else if (prebuilt.sim_cares) |arch|
+            .{ .prebuilt = arch }
+        else blk: {
+            const sim_cares = cares.create(b, target, optimize, .simulated);
+            sim_cares.lib.root_module.addCMacro("clock_gettime", "varuna_sim_dns_clock");
+            break :blk .{ .bundled = sim_cares };
+        };
+        addCares(b, sim_varuna_mod, sim_cares_target, target, optimize);
+        addLlhttp(sim_varuna_mod, llhttp_target, http_bindings);
         const sim_daemon_exe = b.addExecutable(.{
             .name = "varuna-sim-daemon",
             .root_module = b.createModule(.{
@@ -1869,6 +1916,8 @@ pub fn build(b: *std.Build) void {
     verify_cmd.addPassthruArgs();
     verify_step.dependOn(&verify_cmd.step);
 
+    prebuilt_deps.addPrebuildStep(b, prebuilt, llhttp_dep, target, optimize);
+
     test_binaries.add(b, test_step);
     compile_all.add(b, if (target.result.os.tag != .linux)
         &.{ perf_workload_exe, epoll_posix_io_tests, epoll_mmap_io_tests }
@@ -2058,26 +2107,54 @@ const DnsBackend = enum {
     linux,
 };
 
-fn addCares(b: *std.Build, mod: *std.Build.Module, lib: ?cares.Library, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize) void {
+const CaresMode = enum { system, bundled };
+const LlhttpMode = enum { system, bundled };
+
+const CaresTarget = union(enum) {
+    system,
+    prebuilt: prebuilt_deps.Archive,
+    bundled: cares.Library,
+};
+
+const LlhttpTarget = union(enum) {
+    system,
+    prebuilt: prebuilt_deps.Archive,
+    library: struct {
+        lib: *std.Build.Step.Compile,
+        include_path: std.Build.LazyPath,
+    },
+};
+
+fn addCares(b: *std.Build, mod: *std.Build.Module, cares_target: CaresTarget, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize) void {
     const header = translateHeader(b, "cares", target, optimize);
-    if (lib) |bundled| {
-        header.addIncludePath(bundled.include_path);
-        header.addIncludePath(bundled.generated_include_path);
-        bundled.link(mod);
-    } else {
-        header.linkSystemLibrary("cares", .{});
-        mod.linkSystemLibrary("cares", .{});
+    switch (cares_target) {
+        .bundled => |bundled| {
+            header.addIncludePath(bundled.include_path);
+            header.addIncludePath(bundled.generated_include_path);
+            bundled.link(mod);
+        },
+        .prebuilt => |arch| {
+            for (arch.include_paths) |inc| header.addIncludePath(.{ .cwd_relative = inc });
+            arch.link(mod);
+        },
+        .system => {
+            header.linkSystemLibrary("cares", .{});
+            mod.linkSystemLibrary("cares", .{});
+        },
     }
     mod.addImport("cares_c", header.createModule());
 }
 
-fn addLlhttp(mod: *std.Build.Module, dep: *std.Build.Dependency, bindings: *std.Build.Module) void {
+fn addLlhttp(mod: *std.Build.Module, llhttp_target: LlhttpTarget, bindings: *std.Build.Module) void {
     mod.addImport("llhttp_c", bindings);
-    mod.addIncludePath(dep.path("include"));
-    mod.addCSourceFiles(.{
-        .root = dep.path("src"),
-        .files = &.{ "llhttp.c", "http.c", "api.c" },
-    });
+    switch (llhttp_target) {
+        .system => mod.linkSystemLibrary("llhttp", .{}),
+        .prebuilt => |arch| arch.link(mod),
+        .library => |lib| {
+            mod.addIncludePath(lib.include_path);
+            mod.linkLibrary(lib.lib);
+        },
+    }
 }
 
 /// Zig declarations for `src/c_headers/<name>.h`, made from the headers of the target.
@@ -2096,20 +2173,47 @@ fn translateHeader(
 
 /// Compiling BoringSSL takes most of a clean debug build, and each new worktree
 /// repeats it. `VARUNA_DEBUG_TLS` lets a dev shell that ships a prebuilt copy
-/// use it instead. Release and cross builds ignore the variable, so what gets
-/// distributed always contains the vendored, pinned version.
+/// use it instead. Release, cross, and distribution builds ignore the variable,
+/// so what gets distributed always contains the vendored, pinned version.
 fn defaultTlsBackend(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
     optimize: std.lang.Optimize,
+    dist_build: bool,
 ) TlsBackend {
-    if (optimize != .debug or !target.query.isNative()) return .boringssl;
+    if (dist_build or optimize != .debug or !target.query.isNative()) return .boringssl;
     // Zig does not track environment variables, so build.zig must run every time
     // for a change to take effect. `-Dtls` avoids that.
     b.graph.poisonCache();
     const name = b.graph.environ_map.get("VARUNA_DEBUG_TLS") orelse return .boringssl;
     return std.meta.stringToEnum(TlsBackend, name) orelse
         std.debug.panic("VARUNA_DEBUG_TLS is '{s}'; expected boringssl, system_boringssl or none", .{name});
+}
+
+fn defaultCaresMode(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.lang.Optimize,
+    dist_build: bool,
+) CaresMode {
+    if (dist_build or optimize != .debug or !target.query.isNative()) return .bundled;
+    b.graph.poisonCache();
+    const name = b.graph.environ_map.get("VARUNA_DEBUG_CARES") orelse return .bundled;
+    return std.meta.stringToEnum(CaresMode, name) orelse
+        std.debug.panic("VARUNA_DEBUG_CARES is '{s}'; expected system or bundled", .{name});
+}
+
+fn defaultLlhttpMode(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.lang.Optimize,
+    dist_build: bool,
+) LlhttpMode {
+    if (dist_build or optimize != .debug or !target.query.isNative()) return .bundled;
+    b.graph.poisonCache();
+    const name = b.graph.environ_map.get("VARUNA_DEBUG_LLHTTP") orelse return .bundled;
+    return std.meta.stringToEnum(LlhttpMode, name) orelse
+        std.debug.panic("VARUNA_DEBUG_LLHTTP is '{s}'; expected system or bundled", .{name});
 }
 
 /// TLS backend selection.

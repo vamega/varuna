@@ -105,7 +105,7 @@ const left_out = [_]LeftOut{
     .{ .reason = "Linux-only TUI load measurement", .steps = &.{"measure-tui"}, .exist_here = builtin.os.tag == .linux },
     .{ .reason = "judges the tests, not a change", .steps = &.{"test-mutants"} },
     .{ .reason = "builds what `test` runs, for `test-mutants`", .steps = &.{"test-binaries"} },
-    .{ .reason = "a tool, not a check", .steps = &.{ "uninstall", "run", "run-tui", "tracker", "setup-worktree", "validate-strace", "verify" } },
+    .{ .reason = "a tool, not a check", .steps = &.{ "uninstall", "run", "run-tui", "tracker", "setup-worktree", "validate-strace", "verify", "prebuild-deps" } },
     .{ .reason = "Linux-only TUI screen harness", .steps = &.{"tui-screen"}, .exist_here = builtin.os.tag == .linux },
 };
 
