@@ -901,7 +901,7 @@ pub fn build(b: *std.Build) void {
     const run_kqueue_posix_io_bridge_tests = b.addRunArtifact(kqueue_posix_io_bridge_tests);
     const test_kqueue_posix_io_bridge_step = b.step(
         "test-kqueue-posix-io-bridge",
-        "Run KqueuePosixIO bridge tests via varuna_mod (Linux-only by construction)",
+        "Run KqueuePosixIO bridge tests through the daemon library",
     );
     test_kqueue_posix_io_bridge_step.dependOn(&run_kqueue_posix_io_bridge_tests.step);
 
@@ -955,7 +955,7 @@ pub fn build(b: *std.Build) void {
     const run_kqueue_mmap_io_bridge_tests = b.addRunArtifact(kqueue_mmap_io_bridge_tests);
     const test_kqueue_mmap_io_bridge_step = b.step(
         "test-kqueue-mmap-io-bridge",
-        "Run KqueueMmapIO bridge tests via varuna_mod (Linux-only by construction)",
+        "Run KqueueMmapIO bridge tests through the daemon library",
     );
     test_kqueue_mmap_io_bridge_step.dependOn(&run_kqueue_mmap_io_bridge_tests.step);
 
@@ -1604,13 +1604,13 @@ pub fn build(b: *std.Build) void {
     qbittorrent_cmd.addPassthruArgs();
     qbittorrent_step.dependOn(&qbittorrent_cmd.step);
 
-    const swarm_backends_step = b.step("test-swarm-backends", "Run end-to-end swarm transfer test across Linux IO backends");
+    const swarm_backends_step = b.step("test-swarm-backends", "Run end-to-end swarm transfer test across native IO backends");
     const swarm_backends_cmd = b.addRunArtifact(automation_exe);
     swarm_backends_cmd.addArgs(&.{ "backend-swarm", "--mode", "test", "--zig-exe", b.graph.zig_exe });
     swarm_backends_cmd.step.dependOn(b.getInstallStep());
     swarm_backends_step.dependOn(&swarm_backends_cmd.step);
 
-    const perf_swarm_backends_step = b.step("perf-swarm-backends", "Measure live swarm transfer throughput across Linux IO backends");
+    const perf_swarm_backends_step = b.step("perf-swarm-backends", "Measure live swarm transfer throughput across native IO backends");
     const perf_swarm_backends_cmd = b.addRunArtifact(automation_exe);
     perf_swarm_backends_cmd.addArgs(&.{ "backend-swarm", "--mode", "perf", "--zig-exe", b.graph.zig_exe });
     perf_swarm_backends_cmd.step.dependOn(b.getInstallStep());

@@ -18,7 +18,7 @@ const harness = @import("harness.zig");
 const Mode = enum { small, quick, full };
 
 /// Steps that `verify` runs under another name.
-const run_otherwise = [_][]const u8{ "install", "test-scenarios", "test-automation", "test-ctl", "check-all", "compile-all", "build-tui", "install-tui-screen" };
+const run_otherwise = [_][]const u8{ "install", "test-scenarios", "test-automation", "test-ctl", "check-all", "compile-all", "build-tui", "install-tui-screen", "test-kqueue-posix-io", "test-kqueue-mmap-io" };
 
 const LeftOut = struct {
     reason: []const u8,
@@ -93,18 +93,20 @@ const left_out = [_]LeftOut{
         "test-web-seed",
         "test-web-seed-buggify",
     } },
-    .{ .reason = "needs macOS; `macos types` checks that it compiles", .steps = &.{
-        "test-kqueue-posix-io", "test-kqueue-posix-io-bridge", "test-kqueue-mmap-io", "test-kqueue-mmap-io-bridge",
-    }, .exist_here = builtin.os.tag == .macos },
+    .{ .reason = "Linux-only c-ares resolver test", .steps = &.{"test-dns-cares"}, .exist_here = builtin.os.tag == .linux },
+    .{ .reason = "Linux-only Ghostty PTY harness", .steps = &.{"test-tui-pty"}, .exist_here = builtin.os.tag == .linux },
+    .{ .reason = "Linux-only strace syscall tracing", .steps = &.{"test-syscalls"}, .exist_here = builtin.os.tag == .linux },
     .{ .reason = "exists only on aarch64", .steps = &.{"test-sha1-aarch64"}, .exist_here = builtin.cpu.arch == .aarch64 },
     .{ .reason = "a part of `zig build test`; `sim-daemon` runs more seeds", .steps = &.{"test-sim-daemon"}, .exist_here = builtin.os.tag == .linux },
     .{ .reason = "looks for new bugs as long as it may; `sim-daemon` runs fixed seeds", .steps = &.{ "sim-daemon-long", "sim-daemon-build" }, .exist_here = builtin.os.tag == .linux },
     .{ .reason = "uses public swarms, so its result depends on others", .steps = &.{ "perf-real-torrents", "perf-real-torrent-parity", "test-e2e-downloads" } },
     .{ .reason = "needs Docker; the qBittorrent cells cover more", .steps = &.{"test-docker-conformance"} },
-    .{ .reason = "a measurement, which other checks would disturb", .steps = &.{ "bench", "perf-workload", "perf-swarm-backends", "perf-stat", "perf-record", "trace-syscalls", "measure-tui", "perf-history", "perf-large-install" } },
+    .{ .reason = "a measurement, which other checks would disturb", .steps = &.{ "bench", "perf-workload", "perf-swarm-backends", "perf-stat", "perf-record", "trace-syscalls", "perf-history", "perf-large-install" } },
+    .{ .reason = "Linux-only TUI load measurement", .steps = &.{"measure-tui"}, .exist_here = builtin.os.tag == .linux },
     .{ .reason = "judges the tests, not a change", .steps = &.{"test-mutants"} },
     .{ .reason = "builds what `test` runs, for `test-mutants`", .steps = &.{"test-binaries"} },
-    .{ .reason = "a tool, not a check", .steps = &.{ "uninstall", "run", "run-tui", "tui-screen", "tracker", "setup-worktree", "validate-strace", "verify" } },
+    .{ .reason = "a tool, not a check", .steps = &.{ "uninstall", "run", "run-tui", "tracker", "setup-worktree", "validate-strace", "verify" } },
+    .{ .reason = "Linux-only TUI screen harness", .steps = &.{"tui-screen"}, .exist_here = builtin.os.tag == .linux },
 };
 
 pub fn run(shell: *Shell, args: []const []const u8) !void {
@@ -197,19 +199,29 @@ fn checksFor(shell: *Shell, zig_exe: []const u8, mode: Mode) ![]const checks.Che
     if (mode == .small) return list.items.items;
 
     // Code that the default options leave out of the build.
-    try list.zigBuild("macos-types", &.{ "check-all", "-Dtarget=aarch64-macos", "-Dtls=none" });
-    try list.zigBuild("epoll-posix-types", &.{ "check-all", "-Dio=epoll_posix" });
-    try list.zigBuild("epoll-mmap-types", &.{ "check-all", "-Dio=epoll_mmap" });
-    try list.zigBuild("options-types", &.{ "check-all", "-Ddns=linux", "-Dcrypto=stdlib", "-Dtls=none" });
-    try list.zigBuild("test-dns-cares", &.{ "test-dns-cares", "-Ddns=c_ares", "-Dcares=system" });
+    const macos_target = if (builtin.os.tag == .macos and builtin.cpu.arch == .aarch64) "-Dtarget=x86_64-macos" else "-Dtarget=aarch64-macos";
+    // The host SQLite library cannot link a different macOS architecture.
+    try list.zigBuild("macos-types", &.{ "check-all", macos_target, "-Dsqlite=amalgamation", "-Dtls=none" });
+    if (builtin.os.tag == .linux) {
+        try list.zigBuild("epoll-posix-types", &.{ "check-all", "-Dio=epoll_posix" });
+        try list.zigBuild("epoll-mmap-types", &.{ "check-all", "-Dio=epoll_mmap" });
+    } else if (builtin.os.tag == .macos) {
+        try list.zigBuild("kqueue-mmap-types", &.{ "check-all", "-Dio=kqueue_mmap" });
+    }
+    try list.zigBuild("options-types", &.{ "check-all", if (builtin.os.tag == .macos) "-Ddns=threadpool" else "-Ddns=linux", "-Dcrypto=stdlib", "-Dtls=none" });
+    if (builtin.os.tag == .linux) try list.zigBuild("test-dns-cares", &.{ "test-dns-cares", "-Ddns=c_ares", "-Dcares=system" });
     try list.zigBuild("threadpool-types", &.{ "check-all", "-Ddns=threadpool" });
-    try list.zigBuild("varlink-types", &.{ "check-all", "-Ddns=varlink", "-Dcares=system" });
-    try list.zigBuild("boringssl-hashes", &.{ "test", "-Dcrypto=boringssl", "-Dtls=system_boringssl", "-Dtest-filter=SHA" });
-    try list.step("test-tui-pty");
+    if (builtin.os.tag == .linux) try list.zigBuild("varlink-types", &.{ "check-all", "-Ddns=varlink", "-Dcares=system" });
+    try list.zigBuild("boringssl-hashes", &.{ "test", "-Dcrypto=boringssl", if (builtin.os.tag == .macos) "-Dtls=boringssl" else "-Dtls=system_boringssl", "-Dtest-filter=SHA" });
+    try list.step("test-kqueue-posix-io-bridge");
+    try list.step("test-kqueue-mmap-io-bridge");
+    if (builtin.os.tag == .linux) try list.step("test-tui-pty");
     try list.step("test-daemon-swarm");
     try list.step("test-selective-download");
-    try list.step("test-syscalls");
-    list.last().programs = &.{"strace"};
+    if (builtin.os.tag == .linux) {
+        try list.step("test-syscalls");
+        list.last().programs = &.{"strace"};
+    }
     try list.step("verify-tla");
     list.last().programs = &.{"tlc"};
     list.last().shell_hint = "formal";
