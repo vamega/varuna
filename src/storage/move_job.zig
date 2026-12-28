@@ -2319,6 +2319,7 @@ test "MoveJob: a cross-device copy leaves an existing staging name alone" {
 /// Runs on `SimIO`, but one operation fails, or all from there on.
 const FailingIO = struct {
     sim: *SimIO,
+    allocator: std.mem.Allocator = testing.allocator,
     fail_at: u32 = std.math.maxInt(u32),
     fail_rest: bool = false,
     /// The operation takes place, and then the caller hears that it failed.
@@ -2338,7 +2339,7 @@ const FailingIO = struct {
         const name = @tagName(tag);
         const index = self.count;
         self.count += 1;
-        try self.log.append(testing.allocator, tag);
+        try self.log.append(self.allocator, tag);
         const fails = index == self.fail_at or (self.fail_rest and index > self.fail_at);
         if (!fails) return @field(SimIO, name)(self.sim, op, c, ud, cb);
         const happens = switch (tag) {
@@ -2408,12 +2409,22 @@ const TornMove = struct {
     const contents = [_][]const u8{ "first file", "second", "the third" };
 
     sim: SimIO,
+    allocator: std.mem.Allocator = testing.allocator,
     split: bool = false,
 
-    fn init(copies: bool) !TornMove {
-        var self: TornMove = .{ .sim = try .init(testing.allocator, .{
-            .faults = .{ .renameat_exdev_probability = if (copies) 1.0 else 0.0 },
-        }) };
+    fn init(copies: bool, allocator: std.mem.Allocator) !TornMove {
+        // MoveJob uses no sockets and keeps one operation in flight, so a
+        // small SimIO avoids allocating and zeroing the default 4 MiB queues
+        // for each of the many fault-injection runs.
+        var self: TornMove = .{
+            .allocator = allocator,
+            .sim = try .init(allocator, .{
+                .pending_capacity = 64,
+                .socket_capacity = 1,
+                .recv_queue_capacity_bytes = 1,
+                .faults = .{ .renameat_exdev_probability = if (copies) 1.0 else 0.0 },
+            }),
+        };
         errdefer self.sim.deinit();
         for ([_][:0]const u8{ "/old", "/old/t", "/old/t/sub", "/new", "/new/t" }) |dir| try simMkdir(&self.sim, dir);
         for (names, contents) |name, content| {
@@ -2425,12 +2436,13 @@ const TornMove = struct {
 
     /// Run a job and check that no file is lost. Cancels at the given pass.
     fn run(self: *TornMove, back: bool, io: *FailingIO, cancel_at: u32) !State {
-        defer io.log.deinit(testing.allocator);
+        io.allocator = self.allocator;
+        defer io.log.deinit(self.allocator);
         var files: [names.len]MoveJob.File = undefined;
         for (&files, names, contents) |*file, name, content| file.* = .{ .relative_path = name, .length = content.len, .needed = true };
         // This one may have holes, so its copy gets its size in an extra step.
         files[1].ranges = &.{.{ .start = 0, .end = contents[1].len }};
-        const job = try MoveJob.createForFiles(testing.allocator, 1, if (back) "/new" else "/old", if (back) "/old" else "/new", &files);
+        const job = try MoveJob.createForFiles(self.allocator, 1, if (back) "/new" else "/old", if (back) "/old" else "/new", &files);
         defer job.destroy();
         job.back = back;
         job.split.store(self.split, .release);
@@ -2482,39 +2494,76 @@ const TornMove = struct {
 };
 
 test "MoveJob: whatever fails, no file is lost, and the move can be undone" {
-    const never = std.math.maxInt(u32);
-    for (0..16) |bits| {
-        const copies = bits & 1 != 0;
-        const undo = bits & 2 != 0;
-        const fail_rest = bits & 4 != 0;
-        const in_secret = bits & 8 != 0;
-        var fail_at: u32 = 0;
-        while (true) : (fail_at += 1) {
-            errdefer printReport("copies={} undo={} fail_rest={} in_secret={} fail_at={d}\n", .{ copies, undo, fail_rest, in_secret, fail_at });
-            var move = try TornMove.init(copies);
-            defer move.sim.deinit();
-            var io: FailingIO = .{ .sim = &move.sim, .fail_at = fail_at, .fail_rest = fail_rest, .in_secret = in_secret };
-            const state = try move.run(false, &io, never);
-            if (!io.hasFailed()) {
-                try testing.expectEqual(.succeeded, state);
-                try testing.expect(fail_at > 20);
-                try testing.expectEqual(copies, io.sized);
-                break;
+    const Shared = struct {
+        next: std.atomic.Value(usize) = .init(0),
+        failed: ?anyerror = null,
+        mutex: std.atomic.Mutex = .unlocked,
+
+        fn check(bits: usize) !void {
+            // Each case checks its own leaks with a private allocator. Without
+            // stack traces, parallel cases do not contend on the global debug
+            // info lock that std.testing.allocator's stack capture takes.
+            var allocator_state: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{
+                .stack_trace_frames = 0,
+            });
+            defer if (allocator_state.deinit() != 0) @panic("leaked allocations in MoveJob fault case");
+            const alloc = allocator_state.allocator();
+            const never = std.math.maxInt(u32);
+            const copies = bits & 1 != 0;
+            const undo = bits & 2 != 0;
+            const fail_rest = bits & 4 != 0;
+            const in_secret = bits & 8 != 0;
+            var fail_at: u32 = 0;
+            while (true) : (fail_at += 1) {
+                errdefer printReport("copies={} undo={} fail_rest={} in_secret={} fail_at={d}\n", .{ copies, undo, fail_rest, in_secret, fail_at });
+                var move = try TornMove.init(copies, alloc);
+                defer move.sim.deinit();
+                var io: FailingIO = .{ .sim = &move.sim, .fail_at = fail_at, .fail_rest = fail_rest, .in_secret = in_secret };
+                const state = try move.run(false, &io, never);
+                if (!io.hasFailed()) {
+                    try testing.expectEqual(.succeeded, state);
+                    try testing.expect(fail_at > 20);
+                    try testing.expectEqual(copies, io.sized);
+                    break;
+                }
+                if (state == .succeeded) continue;
+                // The next try fails too, somewhere else.
+                io = .{ .sim = &move.sim, .fail_at = (fail_at * 7 + 3) % 40, .fail_rest = fail_rest, .in_secret = in_secret };
+                if (try move.run(undo, &io, never) == .succeeded) continue;
+                io = .{ .sim = &move.sim };
+                if (try move.run(undo, &io, never) == .succeeded) continue;
+                // A copied file may have been published before the fault, with
+                // both paths still present. Undo must always preserve the original.
+                try testing.expect(copies);
+                try testing.expect(!undo);
+                io = .{ .sim = &move.sim };
+                try testing.expectEqual(.succeeded, try move.run(true, &io, never));
             }
-            if (state == .succeeded) continue;
-            // The next try fails too, somewhere else.
-            io = .{ .sim = &move.sim, .fail_at = (fail_at * 7 + 3) % 40, .fail_rest = fail_rest, .in_secret = in_secret };
-            if (try move.run(undo, &io, never) == .succeeded) continue;
-            io = .{ .sim = &move.sim };
-            if (try move.run(undo, &io, never) == .succeeded) continue;
-            // A copied file may have been published before the fault, with
-            // both paths still present. Undo must always preserve the original.
-            try testing.expect(copies);
-            try testing.expect(!undo);
-            io = .{ .sim = &move.sim };
-            try testing.expectEqual(.succeeded, try move.run(true, &io, never));
         }
+
+        fn work(self: *@This()) void {
+            while (true) {
+                const bits = self.next.fetchAdd(1, .monotonic);
+                if (bits >= 16) return;
+                check(bits) catch |err| {
+                    while (!self.mutex.tryLock()) std.atomic.spinLoopHint();
+                    defer self.mutex.unlock();
+                    if (self.failed == null) self.failed = err;
+                };
+            }
+        }
+    };
+    var shared: Shared = .{};
+    const worker_count = @min(16, @max(1, std.Thread.getCpuCount() catch 1));
+    var threads: [16]std.Thread = undefined;
+    var started: usize = 0;
+    // This thread works too, and does everything if no other can start.
+    while (started + 1 < worker_count) : (started += 1) {
+        threads[started] = std.Thread.spawn(.{}, Shared.work, .{&shared}) catch break;
     }
+    shared.work();
+    for (threads[0..started]) |worker| worker.join();
+    if (shared.failed) |err| return err;
 }
 
 test "MoveJob: a move that is canceled anywhere can be repeated or undone" {
@@ -2524,7 +2573,7 @@ test "MoveJob: a move that is canceled anywhere can be repeated or undone" {
         var cancel_at: u32 = 0;
         while (true) : (cancel_at += 1) {
             errdefer printReport("copies={} undo={} cancel_at={d}\n", .{ copies, undo, cancel_at });
-            var move = try TornMove.init(copies);
+            var move = try TornMove.init(copies, testing.allocator);
             defer move.sim.deinit();
             var io: FailingIO = .{ .sim = &move.sim };
             if (try move.run(false, &io, cancel_at) == .succeeded) break;
@@ -2573,7 +2622,7 @@ test "MoveJob: a copied file is safe on disk before its source goes" {
 }
 
 test "MoveJob: the owner and mode of a directory do not stop a move" {
-    var move = try TornMove.init(false);
+    var move = try TornMove.init(false, testing.allocator);
     defer move.sim.deinit();
     move.sim.config.faults.fchown_error_probability = 1.0;
     var io: FailingIO = .{ .sim = &move.sim };

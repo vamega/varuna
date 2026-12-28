@@ -1048,32 +1048,78 @@ test "an inbound handshake is told apart from a key however it is cut" {
     @memcpy(key[0..8], "\x13BitTorr");
     const handshake = pw.serializeHandshake(torrent, @splat(0xBB));
 
-    for ([_][]const u8{ &key, &handshake }) |bytes| for (1..bytes.len) |cut| for ([_]mse.EncryptionMode{ .forced, .enabled }) |mode| {
-        var el = try EL.initBareWithIO(std.testing.allocator, try SimIO.init(std.testing.allocator, .{ .socket_capacity = 2 }), 0);
-        defer el.deinit();
-        el.encryption_mode = mode;
-        const id = try el.addTorrentContext(.{ .shared_fds = &.{}, .info_hash = torrent, .peer_id = @splat(0xCC) });
-        const fds = try el.io.createSocketpair();
-        const slot = try el.addInboundPeer(id, fds[0], net.Address.initIp4(.{ 10, 0, 0, 1 }, 6881));
-        const peer = &el.peers[slot];
-        for ([_][]const u8{ bytes[0..cut], bytes[cut..] }) |part| {
-            var completion: io_interface.Completion = .{};
-            try el.io.send(.{ .fd = fds[1], .buf = part }, &completion, null, struct {
-                fn sent(_: ?*anyopaque, _: *io_interface.Completion, _: io_interface.Result) io_interface.CallbackAction {
-                    return .disarm;
-                }
-            }.sent);
-            for (0..4) |_| try el.tick();
+    // Every cut is independent, and the 768-bit DH key that an MSE responder
+    // generates dominates the run, so the cases share a small worker pool.
+    const Shared = struct {
+        const cuts = 67;
+        const case_count = 2 * cuts * 2;
+
+        key: *const [68]u8,
+        handshake: *const [68]u8,
+        torrent: [20]u8,
+        next: std.atomic.Value(usize) = .init(0),
+        failed: ?anyerror = null,
+        mutex: std.atomic.Mutex = .unlocked,
+
+        fn check(self: *@This(), index: usize) !void {
+            const is_key = index < cuts * 2;
+            const bytes: []const u8 = if (is_key) self.key else self.handshake;
+            const rem = index % (cuts * 2);
+            const cut = 1 + rem / 2;
+            const mode: mse.EncryptionMode = if (rem % 2 == 0) .forced else .enabled;
+            var el = try EL.initBareWithIOCapacity(std.testing.allocator, try SimIO.init(std.testing.allocator, .{
+                .pending_capacity = 64,
+                .socket_capacity = 2,
+                .recv_queue_capacity_bytes = 256,
+            }), 0, 4);
+            defer el.deinit();
+            el.encryption_mode = mode;
+            const id = try el.addTorrentContext(.{ .shared_fds = &.{}, .info_hash = self.torrent, .peer_id = @splat(0xCC) });
+            const fds = try el.io.createSocketpair();
+            const slot = try el.addInboundPeer(id, fds[0], net.Address.initIp4(.{ 10, 0, 0, 1 }, 6881));
+            const peer = &el.peers[slot];
+            for ([_][]const u8{ bytes[0..cut], bytes[cut..] }) |part| {
+                var completion: io_interface.Completion = .{};
+                try el.io.send(.{ .fd = fds[1], .buf = part }, &completion, null, struct {
+                    fn sent(_: ?*anyopaque, _: *io_interface.Completion, _: io_interface.Result) io_interface.CallbackAction {
+                        return .disarm;
+                    }
+                }.sent);
+                for (0..4) |_| try el.tick();
+            }
+            if (is_key) {
+                try std.testing.expectEqual(.mse_resp_recv, peer.state);
+                const have = peer.mse_responder.?.recv_offset;
+                try std.testing.expectEqualSlices(u8, bytes[0..have], peer.mse_responder.?.peer_public_key[0..have]);
+            } else {
+                try std.testing.expectEqual(mode == .forced, peer.state == .free or peer.state == .disconnecting);
+                try std.testing.expectEqual(null, peer.mse_responder);
+            }
         }
-        if (bytes.ptr == &key) {
-            try std.testing.expectEqual(.mse_resp_recv, peer.state);
-            const have = peer.mse_responder.?.recv_offset;
-            try std.testing.expectEqualSlices(u8, bytes[0..have], peer.mse_responder.?.peer_public_key[0..have]);
-        } else {
-            try std.testing.expectEqual(mode == .forced, peer.state == .free or peer.state == .disconnecting);
-            try std.testing.expectEqual(null, peer.mse_responder);
+
+        fn work(self: *@This()) void {
+            while (true) {
+                const index = self.next.fetchAdd(1, .monotonic);
+                if (index >= case_count) return;
+                self.check(index) catch |err| {
+                    while (!self.mutex.tryLock()) std.atomic.spinLoopHint();
+                    defer self.mutex.unlock();
+                    if (self.failed == null) self.failed = err;
+                };
+            }
         }
     };
+    var shared: Shared = .{ .key = &key, .handshake = &handshake, .torrent = torrent };
+    const worker_count = @min(16, @max(1, std.Thread.getCpuCount() catch 1));
+    var threads: [16]std.Thread = undefined;
+    var started: usize = 0;
+    // This thread works too, and does everything if no other can start.
+    while (started + 1 < worker_count) : (started += 1) {
+        threads[started] = std.Thread.spawn(.{}, Shared.work, .{&shared}) catch break;
+    }
+    shared.work();
+    for (threads[0..started]) |worker| worker.join();
+    if (shared.failed) |err| return err;
 }
 
 test "a peer whose torrent is removed during its encryption handshake is dropped" {

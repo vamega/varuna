@@ -1118,9 +1118,12 @@ test "a uTP peer that starts with an MSE handshake gets an encrypted answer" {
 
         var crypto: mse.PeerCrypto = .plaintext;
         if (case.encrypted) {
-            var random: Random = .simRandom(1);
+            // Seed 90 is pinned so the very first DH public key starts with
+            // 0x13 (pw.protocol_length), which looks like a plaintext
+            // BitTorrent handshake and exercises the full 20-byte check.
+            var random: Random = .simRandom(if (case.like_plaintext) 90 else 1);
             var handshake: mse.MseInitiatorHandshake = .init(&random, info_hash, .forced);
-            while (case.like_plaintext and handshake.public_key[0] != pw.protocol_length) handshake = .init(&random, info_hash, .forced);
+            if (case.like_plaintext) try std.testing.expectEqual(pw.protocol_length, handshake.public_key[0]);
             next: switch (handshake.start()) {
                 .send => |bytes| {
                     // The first byte of such a key does not tell yet what it is.

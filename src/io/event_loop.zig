@@ -109,7 +109,6 @@ pub fn EventLoopOf(comptime IO: type) type {
 
         pub const small_send_capacity: usize = 256;
         pub const StartWorkers = WorkerPoolOf(IO);
-        const small_send_slots: usize = max_peers * 2;
         const default_torrent_capacity: usize = 64;
         const PieceStore = @import("../storage/writer.zig").PieceStoreOf(IO);
 
@@ -603,12 +602,25 @@ pub fn EventLoopOf(comptime IO: type) type {
         /// or `SimIO.init(allocator, .{...})` for sim tests. The event loop
         /// owns it after this, also if this fails.
         pub fn initBareWithIO(allocator: std.mem.Allocator, io: IO, hasher_threads: u32) !@This() {
+            return initBareWithIOCapacity(allocator, io, hasher_threads, max_peers);
+        }
+
+        /// Like `initBareWithIO`, but with room for only `peer_capacity` peers.
+        /// Tests that create a fresh event loop per case can keep the peer
+        /// arrays and send pools small. `peer_capacity` must be in `1..max_peers`.
+        pub fn initBareWithIOCapacity(
+            allocator: std.mem.Allocator,
+            io: IO,
+            hasher_threads: u32,
+            peer_capacity: usize,
+        ) !@This() {
+            std.debug.assert(peer_capacity > 0 and peer_capacity <= max_peers);
             var owned_io = io;
             errdefer owned_io.deinit();
-            const peers = try allocator.alloc(Peer, max_peers);
+            const peers = try allocator.alloc(Peer, peer_capacity);
             errdefer allocator.free(peers);
             @memset(peers, Peer{});
-            const peer_times = try allocator.alloc(types.PeerTimes, max_peers);
+            const peer_times = try allocator.alloc(types.PeerTimes, peer_capacity);
             errdefer allocator.free(peer_times);
             @memset(peer_times, .{});
 
@@ -618,14 +630,14 @@ pub fn EventLoopOf(comptime IO: type) type {
             errdefer active_torrent_ids.deinit(allocator);
             var queued_responses = try std.ArrayList(QueuedBlockResponse).initCapacity(allocator, 256);
             errdefer queued_responses.deinit(allocator);
-            // Pool capacity: max_peers (4096) * worst-case in-flight tracked
+            // Pool capacity: peer_capacity * worst-case in-flight tracked
             // sends per peer (4 — pipeline refill + keepalive + piece response
             // + extension handshake leeway). Sized once at init; if the pool
             // exhausts under abnormal load, callers see error.OutOfMemory and
             // the daemon retries on the next refill cycle.
-            var pending_send_pool = try PendingSendPool.init(allocator, max_peers * 4);
+            var pending_send_pool = try PendingSendPool.init(allocator, @intCast(peer_capacity * 4));
             errdefer pending_send_pool.deinit(allocator);
-            var small_send_pool = try SmallSendPool.init(allocator, small_send_slots, small_send_capacity);
+            var small_send_pool = try SmallSendPool.init(allocator, peer_capacity * 2, small_send_capacity);
             errdefer small_send_pool.deinit(allocator);
 
             // Last, because its threads run from here on.

@@ -458,7 +458,7 @@ mse-forced-downgrade	src.root	crypto.mse.test.crypto_provide and crypto_select f
 mse-forced-rejects-inbound	tests.all	peer_rules_test.test.a handshake that follows the encryption handshake is answered
 mse-initial-payload-ignored	tests.all	peer_rules_test.test.an encrypted connection from libtorrent is answered
 mse-key-in-pieces	src.root	crypto.mse.test.MseInitiator and MseResponder full async handshake completes
-mse-key-taken-for-plaintext	src.root	crypto.mse.test.only the whole protocol name is proof of a plaintext handshake
+mse-key-taken-for-plaintext	src.root	io.peer_handler.test.an inbound handshake is told apart from a key however it is cut
 mse-keyA-keyB-swapped	tests.all	peer_rules_test.test.an encrypted connection from libtorrent is answered
 mse-metadata-peer-not-dialed-again-for-a-new-key	tests.all	magnet_test.test.a peer that hangs up because of the key is dialed again with another one
 mse-peer-dialed-for-ever-for-a-new-key	tests.all	magnet_test.test.a peer that spoils every key is not dialed for ever
@@ -768,7 +768,7 @@ unchecked-piece-sent-at-once	src.root	io.seed_handler.test.a v2 piece that nobod
 unchecked-pieces-not-restored	tests.all	restore_test.test.a torrent added with skip_checking seeds at once and checks each piece before the first upload
 unchecked-pieces-not-saved	tests.all	restore_test.test.a torrent added with skip_checking seeds at once and checks each piece before the first upload
 unchoke-slowest	src.root	io.peer_policy.test.recalculateUnchokes unchokes top peers by download speed
-undone-move-overwrites-files	src.root	storage.move_job.test.MoveJob: whatever fails, no file is lost, and the move can be repeated or undone
+undone-move-overwrites-files	src.root	storage.move_job.test.MoveJob: whatever fails, no file is lost, and the move can be undone
 unloadable-torrent-changed	tests.all	api_endpoints_test.test.a torrent that cannot be loaded refuses changes, but not those of all torrents
 unloadable-torrent-deletes-during-move	tests.all	restore_test.test.a saved torrent that cannot be loaded stays in the list, unchanged, until the user deletes it
 unloadable-torrent-deletes-files-of-other	tests.all	restore_test.test.a damaged torrent does not stop the others and stays in the database
