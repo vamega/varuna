@@ -237,6 +237,14 @@ pub fn Pool(comptime IO: type) type {
             self.changes += 1;
         }
 
+        /// Files waiting in the queue for a free open handle.
+        pub fn waitingCount(self: *const Self) usize {
+            var count: usize = 0;
+            var key = self.cold;
+            while (key) |current| : (key = self.slots.items[@intCast(-2 - current)].next) count += 1;
+            return count;
+        }
+
         /// Only evict when a file is needed, or when a store has gone away.
         /// Retried every pass of the loop if a submission queue was full.
         pub fn pump(self: *Self) void {
@@ -534,6 +542,24 @@ test "data file pool coalesces cold pins and never evicts a pending write" {
     try testing.expectEqualStrings("ab", &buf);
     try testing.expectEqual(1, pool.peak);
     try testing.expectEqual(3, pool.opens);
+    try Trial.finish(&pool, &.{ a, b });
+}
+
+test "data file pool reports files waiting for a free handle" {
+    var io = try SimIO.init(testing.allocator, .{});
+    defer io.deinit();
+    var pool = Pool(SimIO).init(testing.allocator, &io, 1);
+    const a = try pool.add("/a", try Trial.make(&io, "/a"));
+    const b = try pool.add("/b", try Trial.make(&io, "/b"));
+    try testing.expectEqual(0, pool.waitingCount());
+    var first: Trial = .{};
+    var second: Trial = .{};
+    try pool.submit(&io, .{ .write = .{ .fd = a, .offset = 0, .buf = "a" } }, &first.completion, &first, Trial.done);
+    try pool.submit(&io, .{ .write = .{ .fd = b, .offset = 0, .buf = "b" } }, &second.completion, &second, Trial.done);
+    try testing.expectEqual(1, pool.waitingCount());
+    try testing.expectEqual(1, try (try first.wait(&io)).write);
+    try testing.expectEqual(1, try (try second.wait(&io)).write);
+    try testing.expectEqual(0, pool.waitingCount());
     try Trial.finish(&pool, &.{ a, b });
 }
 

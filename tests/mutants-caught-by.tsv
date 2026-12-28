@@ -147,6 +147,7 @@ dead-tracker-holds-up-the-stop	tests.all	magnet_test.test.an idle daemon that st
 delayed-hash-lets-loop-sleep	src.root	io.hasher.test.SimHasher: verify results can be delayed by drain ticks
 delete-files-before-saved	tests.all	restore_test.test.a kill during a removal deletes all files or none
 delete-ignores-shared-path	tests.all	restore_test.test.cross-seed deletion leaves shared file names in place even if the other torrent is stopped
+delete-preview-deletes-shared-files	tests.all	api_native_preview_test.test.delete preview distinguishes shared cross-seed files from exclusive files
 delete-recovery-forgets-selection	tests.all	restore_test.test.cross-seed deletion only removes exclusive files, including after a kill
 delete-scan-uses-path-instead-of-directory-id	tests.all	restore_test.test.cross-seed ownership recognizes a symlinked parent on deletion and replay
 delete-selection-applies-to-wrong-path	tests.properties.all	store.test.the torrent store reopens the exact narrowed deletion selection
@@ -447,6 +448,7 @@ move-forgets-pieces-in-doubt	tests.all	skipped_files_test.test.a move copies of 
 move-forgets-pieces-on-their-way	tests.all	skipped_files_test.test.a move copies of a skipped file what may be of worth
 move-ignores-unknown-content	src.root	storage.move_job.test.MoveJob: a copy leaves out what the file does not hold
 move-overwrites-late-arrival	src.root	storage.move_job.test.MoveJob: a late destination conflict keeps both existing files
+move-preview-ignores-destination-conflict	tests.all	api_native_preview_test.test.move preview reports clean moves, same destination and source/destination conflicts
 move-truncates-existing-staging-file	src.root	storage.move_job.test.MoveJob: a cross-device copy leaves an existing staging name alone
 move-trusts-pieces-before-check	tests.all	skipped_files_test.test.a move copies of a skipped file what may be of worth
 move-without-looking-for-files	tests.all	restore_test.test.a move whose disk went missing waits for the disk
@@ -870,6 +872,8 @@ waiting-peers-not-woken	tests.all	peer_rules_test.test.blocks whose request coul
 waiting-recheck-never-reads	tests.all	recheck_test.test.the rechecks of many torrents share a limit of pieces for each pass
 wanted-bytes-rounds-final-piece-up	src.root	torrent.piece_tracker.test.wanted bytes account for empty and single-piece torrents
 wanted-udp-socket-never-opens	src.root	io.event_loop.test.dialing over uTP leaves the UDP socket to the next pass
+warnings-allow-unauthenticated	tests.all	api_native_preview_test.test.runtime warnings are healthy by default, authenticated and read-only
+warnings-omit-network-binding	tests.all	api_native_preview_test.test.runtime warnings report a broken network binding and clear it at once
 web-seed-asks-through-each-redirect	tests.all	web_seed_files_test.test.files that a web seed has on a mirror are asked for there
 web-seed-bytes-count-as-right	src.root	net.web_seed.test.requests that fail side by side are one failure
 web-seed-failures-side-by-side-add-up	src.root	net.web_seed.test.requests that fail side by side are one failure

@@ -2,6 +2,8 @@ const std = @import("std");
 const StatusLog = @import("../runtime/status_log.zig");
 const server = @import("server.zig");
 const metrics = @import("metrics.zig");
+const health = @import("health.zig");
+const preview_response = @import("preview_response.zig");
 const auth = @import("auth.zig");
 const params_mod = @import("params.zig");
 const Params = params_mod.Params;
@@ -217,6 +219,32 @@ pub fn ApiHandlerOf(comptime IO: type) type {
                 }
             }
 
+            if (std.mem.eql(u8, route_path, "/api/v2/varuna/torrents/delete/preview")) {
+                if (!std.mem.eql(u8, request.method, "POST"))
+                    return withCors(.{ .status = 405, .body = "{\"error\":\"method not allowed\"}" });
+                const selection = requireHashes(params) orelse return withCors(missing("hashes"));
+                if (selection.len == 0) return withCors(missing("hashes"));
+                const hashes = self.selectTorrents(allocator, selection) catch
+                    return withCors(.{ .status = 500, .body = "{\"error\":\"internal\"}" });
+                defer allocator.free(hashes);
+                return withCors(preview_response.deleteResponse(allocator, self.session_manager, hashes));
+            }
+
+            if (std.mem.eql(u8, route_path, "/api/v2/varuna/torrents/move/preview")) {
+                if (!std.mem.eql(u8, request.method, "POST"))
+                    return withCors(.{ .status = 405, .body = "{\"error\":\"method not allowed\"}" });
+                const selection = requireHashes(params) orelse return withCors(missing("hashes"));
+                const hashes = self.selectTorrents(allocator, selection) catch
+                    return withCors(.{ .status = 500, .body = "{\"error\":\"internal\"}" });
+                defer allocator.free(hashes);
+                if (hashes.len != 1) return withCors(.{ .status = 400, .body = "{\"error\":\"exactly one hash is required\"}" });
+                const location = std.mem.trim(u8, params.get("location") orelse return withCors(missing("location")), " \t\r\n");
+                if (location.len == 0) return withCors(.{ .status = 400, .body = "{\"error\":\"empty location\"}" });
+                if (!preferences.validPath(location))
+                    return withCors(.{ .status = 400, .body = "{\"error\":\"InvalidSavePath\"}" });
+                return withCors(preview_response.moveResponse(allocator, self.session_manager, hashes[0][0..], location));
+            }
+
             if (std.mem.startsWith(u8, route_path, "/api/v2/varuna/torrents/move")) {
                 return withCors(self.handleVarunaMove(allocator, request.method, route_path, params));
             }
@@ -224,6 +252,12 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             if (std.mem.startsWith(u8, route_path, "/api/v2/torrents/")) {
                 const action = route_path["/api/v2/torrents/".len..];
                 return withCors(self.handleTorrents(allocator, request.method, action, params));
+            }
+
+            if (std.mem.eql(u8, route_path, "/api/v2/varuna/warnings")) {
+                if (!std.mem.eql(u8, request.method, "GET"))
+                    return withCors(.{ .status = 405, .body = "{\"error\":\"method not allowed\"}" });
+                return withCors(health.response(allocator, self.session_manager));
             }
 
             if (std.mem.eql(u8, route_path, "/api/v2/varuna/log/stats")) {

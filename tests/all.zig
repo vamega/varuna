@@ -15,6 +15,7 @@ test {
     _ = @import("adversarial_peer_test.zig");
     _ = @import("api_categories_test.zig");
     _ = @import("api_endpoints_test.zig");
+    _ = @import("api_native_preview_test.zig");
     _ = @import("api_share_limits_test.zig");
     _ = @import("api_sync_export_test.zig");
     _ = @import("api_tracker_edits_test.zig");

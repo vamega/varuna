@@ -68,6 +68,7 @@ pub const TorrentListWindow = struct {
 /// Thread-safe: the API server and event loop can access concurrently.
 const event_loop_mod = @import("../io/event_loop.zig");
 const DefaultEventLoop = event_loop_mod.EventLoop;
+const dns_mod = @import("../io/dns.zig");
 const backend = @import("../io/backend.zig");
 const log = @import("logging").scoped(.session_manager);
 
@@ -207,6 +208,8 @@ pub fn SessionManagerOf(comptime IO: type) type {
         owned_default_save_path: ?[]u8 = null,
         owned_temp_path: ?[]u8 = null,
         port: u16 = 6881,
+        /// DNS resolver mode selected at startup, for runtime health.
+        dns_mode: dns_mod.Mode = dns_mod.default_mode,
         max_peers: u32 = 50,
         hasher_threads: u32 = 4,
         resume_db_path: ?[*:0]const u8 = null,
@@ -1581,7 +1584,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             self.delete_ownership_walk = null;
         }
 
-        fn ownershipRoots(session: *const TorrentSession) [4][]const u8 {
+        pub fn ownershipRoots(session: *const TorrentSession) [4][]const u8 {
             return .{
                 session.save_path,
                 session.move_target,
@@ -3278,6 +3281,26 @@ pub fn SessionManagerOf(comptime IO: type) type {
             self.mutex.lock();
             defer self.mutex.unlock();
             return self.sessions.count();
+        }
+
+        /// Torrents that stopped with an error. A single pass over session
+        /// states, without building statistics or hashing pieces.
+        pub fn countErrorTorrents(self: *Self) usize {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            var failures: usize = 0;
+            var iter = self.sessions.valueIterator();
+            while (iter.next()) |session| {
+                if (session.*.state == .@"error") failures += 1;
+            }
+            return failures;
+        }
+
+        /// The DNS resolver answering lookups in this build and runtime mode.
+        pub fn dnsBackend(self: *const Self) dns_mod.Backend {
+            if (comptime !dns_mod.uses_cares) return .threadpool;
+            if (self.tracker_executor) |executor| return executor.dns_resolver.activeBackend();
+            return dns_mod.backendFor(self.dns_mode, if (self.shared_event_loop) |el| &el.source else null, false);
         }
 
         /// Set per-torrent download speed limit (bytes/sec). 0 = unlimited.

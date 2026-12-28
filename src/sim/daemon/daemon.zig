@@ -164,6 +164,7 @@ pub const Daemon = struct {
         p.sessions = SessionManager.init(a);
         p.sessions.shared_event_loop = el;
         p.sessions.port = peer_port;
+        p.sessions.dns_mode = w.dns_mode;
         p.sessions.hasher_threads = 0;
         p.sessions.resume_db_path = self.db_path.ptr;
         p.sessions.default_save_path = save_root;

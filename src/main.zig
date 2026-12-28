@@ -611,6 +611,7 @@ fn initSessionManager(
     sm.resume_db_path = resume_db_path;
     sm.masquerade_as = cfg.network.masquerade_as;
     sm.disable_trackers = cfg.network.disable_trackers;
+    sm.dns_mode = cfg.network.dns;
     sm.default_announce_interval = cfg.network.default_announce_interval;
     sm.min_announce_interval = cfg.network.min_announce_interval;
     if (cfg.storage.data_dir) |dir| sm.default_save_path = dir;

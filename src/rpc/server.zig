@@ -233,6 +233,19 @@ pub fn ApiServerOf(comptime IO: type) type {
             return -1;
         }
 
+        /// How many configured places cannot listen now. An implied IPv6
+        /// companion is not missed on a host without IPv6.
+        pub fn unavailableListenerCount(self: *const Self) usize {
+            var count: usize = 0;
+            for (self.listeners) |listener| {
+                if (listener.fd >= 0) continue;
+                const failure = listener.failure orelse continue;
+                if (listener.place.is_implied and failure == error.AddressFamilyNotSupported) continue;
+                count += 1;
+            }
+            return count;
+        }
+
         /// All places where it listens now, for the user.
         pub fn writeListening(self: *const Self, writer: *std.Io.Writer) !void {
             var count: usize = 0;

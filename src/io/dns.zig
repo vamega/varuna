@@ -21,6 +21,38 @@ pub const Mode = enum { auto, c_ares, varlink };
 pub const default_mode: Mode = if (build_options.default_cares) .c_ares else .auto;
 pub const varlink = @import("dns_varlink.zig");
 
+/// The resolver that is actually answering hostname lookups.
+pub const Backend = enum { varlink, c_ares, threadpool };
+
+/// Which resolver is in use. In automatic mode the Linux build probes Varlink
+/// unless a source address requires c-ares, and falls back to c-ares while
+/// systemd-resolved is unavailable.
+pub fn backendFor(mode: Mode, source: ?*const bound_socket.Source, varlink_failed: bool) Backend {
+    return switch (backend_tag) {
+        .threadpool => .threadpool,
+        .linux => switch (mode) {
+            .varlink => .varlink,
+            .c_ares => .c_ares,
+            .auto => blk: {
+                if (varlink_failed) break :blk .c_ares;
+                if (source) |from| if (from.address != null) break :blk .c_ares;
+                break :blk .varlink;
+            },
+        },
+    };
+}
+
+/// Whether lookups of this resolver obey network.bind_device and
+/// network.bind_address. Nothing needs binding when no source is configured.
+pub fn bindingEnforced(resolver: Backend, source: ?*const bound_socket.Source) bool {
+    const from = source orelse return true;
+    return switch (resolver) {
+        .threadpool => !from.isSet(),
+        .varlink => from.address == null,
+        .c_ares => true,
+    };
+}
+
 /// Linux getaddrinfo owns its sockets. Never submit a bound device's
 /// hostname to it, even before the next periodic interface health check.
 pub fn blocksSystemLookup(source: ?*const bound_socket.Source) bool {
@@ -214,6 +246,26 @@ comptime {
 
 // ── Cross-backend interface tests ────────────────────────
 // These tests verify the public API contract regardless of backend.
+
+test "runtime DNS backend helpers describe binding enforcement" {
+    const Source = bound_socket.Source;
+    const both = try Source.init("wg0", "10.8.0.2");
+    const device_only = try Source.init("wg0", null);
+    try std.testing.expect(bindingEnforced(.threadpool, null));
+    try std.testing.expect(bindingEnforced(.c_ares, null));
+    try std.testing.expect(!bindingEnforced(.threadpool, &both));
+    try std.testing.expect(!bindingEnforced(.threadpool, &device_only));
+    try std.testing.expect(bindingEnforced(.c_ares, &both));
+    try std.testing.expect(!bindingEnforced(.varlink, &both));
+    try std.testing.expect(bindingEnforced(.varlink, &device_only));
+    try std.testing.expectEqual(Backend.varlink, backendFor(.varlink, &both, true));
+    try std.testing.expectEqual(Backend.c_ares, backendFor(.c_ares, &device_only, false));
+    if (comptime backend_tag == .linux) {
+        try std.testing.expectEqual(Backend.c_ares, backendFor(.auto, &both, false));
+        try std.testing.expectEqual(Backend.c_ares, backendFor(.auto, &device_only, true));
+        try std.testing.expectEqual(Backend.varlink, backendFor(.auto, &device_only, false));
+    }
+}
 
 test "system DNS warns only for a torrent interface or source address" {
     const Source = bound_socket.Source;

@@ -611,8 +611,8 @@
     .{
         .name = "dns-reload-keeps-cache",
         .file = "src/io/dns_cares_async.zig",
-        .old = "state.generation = files.generation;\n                state.retry_varlink_at = 0;\n                state.cache.clearAll(state.allocator);",
-        .new = "state.generation = files.generation;\n                state.retry_varlink_at = 0;",
+        .old = "state.generation = files.generation;\n                state.retry_varlink_at = 0;\n                state.varlink_failed = false;\n                state.cache.clearAll(state.allocator);",
+        .new = "state.generation = files.generation;\n                state.retry_varlink_at = 0;\n                state.varlink_failed = false;",
     },
     .{
         .name = "dns-reload-keeps-query",
@@ -5600,5 +5600,29 @@
         .file = "src/daemon/session_manager.zig",
         .old = "session.stop_condition = if (options.stopped) .none else options.stop_condition;",
         .new = "session.stop_condition = .none;",
+    },
+    .{
+        .name = "delete-preview-deletes-shared-files",
+        .file = "src/daemon/preview.zig",
+        .old = "if (candidate.owners.items.len > 0) return \"shared\";",
+        .new = "if (candidate.owners.items.len > 0 and false) return \"shared\";",
+    },
+    .{
+        .name = "move-preview-ignores-destination-conflict",
+        .file = "src/daemon/preview.zig",
+        .old = "if (candidate.owners.items.len > 0) return if (destination) \"owned_by_torrent\" else \"shared\";",
+        .new = "if (candidate.owners.items.len > 0 and false) return if (destination) \"owned_by_torrent\" else \"shared\";",
+    },
+    .{
+        .name = "warnings-omit-network-binding",
+        .file = "src/rpc/health.zig",
+        .old = "    if (source.trouble) |trouble| {\n        add(&rows, &count, &messages, &actions, \"network_binding_unavailable\", \"critical\", \"Torrent network binding is unavailable ({s}); peers, trackers, web seeds and DHT cannot connect until it works again.\", .{@errorName(trouble)}, \"Check network.bind_device and network.bind_address, and whether that interface or address is available.\", .{});\n    }",
+        .new = "    if (source.trouble) |_| {}",
+    },
+    .{
+        .name = "warnings-allow-unauthenticated",
+        .file = "src/rpc/handlers.zig",
+        .old = "const is_login = std.mem.eql(u8, route_path, \"/api/v2/auth/login\") and std.mem.eql(u8, request.method, \"POST\");\n            if (!is_login) {",
+        .new = "const is_login = std.mem.eql(u8, route_path, \"/api/v2/auth/login\") and std.mem.eql(u8, request.method, \"POST\");\n            if (!is_login and !std.mem.eql(u8, route_path, \"/api/v2/varuna/warnings\")) {",
     },
 }

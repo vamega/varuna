@@ -179,6 +179,11 @@ pub fn ResolverOf(comptime IO: type) type {
             self.state.drive();
         }
 
+        /// The resolver that is answering lookups now.
+        pub fn activeBackend(self: *const Self) dns.Backend {
+            return dns.backendFor(self.state.mode, self.state.config.source, self.state.varlink_failed);
+        }
+
         pub fn invalidate(self: *Self, allocator: std.mem.Allocator, host: []const u8) void {
             self.state.cache.invalidate(allocator, host);
         }
@@ -276,6 +281,7 @@ pub fn ResolverOf(comptime IO: type) type {
             mode: dns.Mode = .c_ares,
             varlink_endpoint: net.Address = dns.varlink.endpoint,
             retry_varlink_at: i64 = 0,
+            varlink_failed: bool = false,
             config_error: ?anyerror = null,
             channel: ?*c.ares_channel_t = null,
             cache: cache.Cache = .init(cache.Cache.default_capacity),
@@ -330,6 +336,7 @@ pub fn ResolverOf(comptime IO: type) type {
                 if (state.stopping or !files.ready or state.generation == files.generation) return;
                 state.generation = files.generation;
                 state.retry_varlink_at = 0;
+                state.varlink_failed = false;
                 state.cache.clearAll(state.allocator);
                 // Cancel before updating servers. A late response from the old
                 // network must neither reach a caller nor repopulate the cache.
@@ -372,12 +379,14 @@ pub fn ResolverOf(comptime IO: type) type {
                 job.varlink = null;
                 state.allocator.destroy(req);
                 if (cancel) return;
+                if (native != .unavailable) state.varlink_failed = false;
                 if (state.retry_varlink_at != 0 and native != .unavailable) {
                     state.retry_varlink_at = 0;
                     state.cache.clearAll(state.allocator);
                 }
                 switch (native) {
                     .unavailable => {
+                        state.varlink_failed = true;
                         if (state.mode == .varlink) {
                             job.result = .{ .failed = error.VarlinkUnavailable };
                             return;
