@@ -12,6 +12,7 @@
 //!    adds 0 MB to `.zig-cache`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const printReport = @import("logging").report;
 const Shell = @import("shell.zig");
 const TestBinary = @import("test_binary.zig");
@@ -31,8 +32,15 @@ const WorkItem = struct {
     priority: u8,
 };
 
+const SlowEntry = struct {
+    index: u32,
+    name: []const u8,
+    elapsed_ms: u64,
+};
+
 /// Usage:
 ///   varuna-automation run-tests [--jobs N] [--seed HEX] [--timeout-ms N]
+///     [--slowest N] [--warn-slow-ms N]
 ///     [--label NAME] --bin PATH [--bin PATH]... [--filter SUBSTR]... [SUBSTR...]
 pub fn run(shell: *Shell, args: []const []const u8) !void {
     const arena = shell.arena.allocator();
@@ -40,6 +48,8 @@ pub fn run(shell: *Shell, args: []const []const u8) !void {
     var jobs: usize = try shell.envInt(usize, "VARUNA_TEST_JOBS", @min(8, @max(1, cpu_count)));
     var seed: u32 = @truncate(@as(u96, @bitCast(std.Io.Timestamp.now(shell.io, .real).toNanoseconds())));
     var timeout_ms: u64 = default_test_timeout_ms;
+    var slowest_override: ?usize = null;
+    var warn_slow_ms: u64 = try shell.envInt(u64, "VARUNA_WARN_SLOW_MS", 0);
     var bins: std.ArrayList(BinaryJob) = .empty;
     var filters: std.ArrayList([]const u8) = .empty;
     var next_label: ?[]const u8 = null;
@@ -57,6 +67,12 @@ pub fn run(shell: *Shell, args: []const []const u8) !void {
         } else if (std.mem.eql(u8, arg, "--timeout-ms") and i + 1 < args.len) {
             i += 1;
             timeout_ms = try std.fmt.parseInt(u64, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--slowest") and i + 1 < args.len) {
+            i += 1;
+            slowest_override = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--warn-slow-ms") and i + 1 < args.len) {
+            i += 1;
+            warn_slow_ms = try std.fmt.parseInt(u64, args[i], 10);
         } else if (std.mem.eql(u8, arg, "--label") and i + 1 < args.len) {
             i += 1;
             next_label = args[i];
@@ -84,7 +100,7 @@ pub fn run(shell: *Shell, args: []const []const u8) !void {
     }
 
     if (bins.items.len == 0) {
-        printReport("usage: varuna-automation run-tests [--jobs N] --bin PATH... [--filter SUBSTR...]\n", .{});
+        printReport("usage: varuna-automation run-tests [--jobs N] [--slowest N] [--warn-slow-ms N] --bin PATH... [--filter SUBSTR...]\n", .{});
         return error.InvalidArgument;
     }
 
@@ -92,24 +108,24 @@ pub fn run(shell: *Shell, args: []const []const u8) !void {
     var total_passed: usize = 0;
     var total_skipped: usize = 0;
     var total_failed: usize = 0;
-    const overall_start = Shell.nowSeconds();
+    const overall_start = std.Io.Timestamp.now(shell.io, .awake);
 
     for (bins.items, 0..) |bin, bin_idx| {
-        const stats = try runBinary(shell, arena, bin, bin_idx, log_dir, jobs, seed, timeout_ms, filters.items);
+        const stats = try runBinary(shell, arena, bin, bin_idx, log_dir, jobs, seed, timeout_ms, slowest_override, warn_slow_ms, filters.items);
         total_passed += stats.passed;
         total_skipped += stats.skipped;
         total_failed += stats.failed;
     }
 
-    const elapsed = Shell.nowSeconds() - overall_start;
+    const elapsed = elapsedSeconds(overall_start, std.Io.Timestamp.now(shell.io, .awake));
     if (total_failed > 0) {
-        printReport("run-tests FAILED: {d} passed, {d} skipped, {d} failed in {d:.1} s (seed=0x{x})\n", .{
-            total_passed, total_skipped, total_failed, elapsed, seed,
+        printReport("run-tests FAILED: {d} passed, {d} skipped, {d} failed in {d:.1} s (arch={s}, jobs={d}, seed=0x{x})\n", .{
+            total_passed, total_skipped, total_failed, elapsed, @tagName(builtin.cpu.arch), jobs, seed,
         });
         return error.TestsFailed;
     }
-    printReport("run-tests OK: {d} passed, {d} skipped in {d:.1} s ({d} workers, seed=0x{x})\n", .{
-        total_passed, total_skipped, elapsed, jobs, seed,
+    printReport("run-tests OK: {d} passed, {d} skipped in {d:.1} s (arch={s}, jobs={d}, seed=0x{x})\n", .{
+        total_passed, total_skipped, elapsed, @tagName(builtin.cpu.arch), jobs, seed,
     });
 }
 
@@ -127,6 +143,9 @@ const SharedQueue = struct {
     seed: u32,
     timeout_ms: u64,
     items: []const WorkItem,
+    /// Per-item monotonic elapsed milliseconds indexed by `pos` in `items`
+    /// (one unique writer per index, so zero mutex contention between workers).
+    durations_ms: []u64,
     next: std.atomic.Value(usize) = .init(0),
     passed: std.atomic.Value(usize) = .init(0),
     skipped: std.atomic.Value(usize) = .init(0),
@@ -166,12 +185,15 @@ const SharedQueue = struct {
             }
 
             const log_offset = fileSize(log_path);
+            const started = std.Io.Timestamp.now(self.shell.io, .awake);
             const outcome = session.?.runOne(item.index, self.timeout_ms) catch |err| {
+                self.durations_ms[pos] = elapsedMs(started, std.Io.Timestamp.now(self.shell.io, .awake));
                 self.recordFailure(item.name, "protocol error", @errorName(err), log_path, log_offset);
                 session.?.deinit();
                 session = null;
                 continue;
             };
+            self.durations_ms[pos] = elapsedMs(started, std.Io.Timestamp.now(self.shell.io, .awake));
 
             switch (outcome) {
                 .pass => _ = self.passed.fetchAdd(1, .monotonic),
@@ -227,6 +249,8 @@ fn runBinary(
     jobs: usize,
     seed: u32,
     timeout_ms: u64,
+    slowest_override: ?usize,
+    warn_slow_ms: u64,
     filters: []const []const u8,
 ) !BinaryStats {
     const abs_path = if (fs.path.isAbsolute(bin.path))
@@ -246,6 +270,9 @@ fn runBinary(
     const items = try selectAndSort(arena, all_names, filters);
     if (items.len == 0) return .{};
 
+    const durations_ms = try arena.alloc(u64, items.len);
+    @memset(durations_ms, 0);
+
     const worker_count = @min(@max(1, jobs), items.len);
     var queue: SharedQueue = .{
         .shell = shell,
@@ -255,9 +282,10 @@ fn runBinary(
         .seed = seed,
         .timeout_ms = timeout_ms,
         .items = items,
+        .durations_ms = durations_ms,
     };
 
-    const bin_start = Shell.nowSeconds();
+    const bin_start = std.Io.Timestamp.now(shell.io, .awake);
     if (worker_count == 1) {
         queue.worker(0);
     } else {
@@ -273,12 +301,75 @@ fn runBinary(
         .skipped = queue.skipped.load(.monotonic),
         .failed = queue.failed.load(.monotonic),
     };
+    const bin_elapsed = elapsedSeconds(bin_start, std.Io.Timestamp.now(shell.io, .awake));
     if (filters.len > 0 or stats.failed > 0 or items.len >= 50) {
         printReport("  [{s}] {d} passed, {d} skipped, {d} failed in {d:.2} s\n", .{
-            bin.label, stats.passed, stats.skipped, stats.failed, Shell.nowSeconds() - bin_start,
+            bin.label, stats.passed, stats.skipped, stats.failed, bin_elapsed,
         });
     }
+
+    const slowest_n = slowest_override orelse if (filters.len == 0 and items.len >= 50) @as(usize, 5) else 0;
+    if (slowest_n > 0) {
+        const slowest = try selectSlowest(arena, items, durations_ms, slowest_n);
+        if (slowest.len > 0) {
+            var line: std.ArrayList(u8) = .empty;
+            try line.appendSlice(arena, "  slowest: ");
+            for (slowest, 0..) |entry, idx| {
+                if (idx > 0) try line.appendSlice(arena, ", ");
+                try line.print(arena, "{d}ms {s}", .{ entry.elapsed_ms, entry.name });
+            }
+            printReport("{s}\n", .{line.items});
+        }
+    }
+
+    if (warn_slow_ms > 0) {
+        const all_sorted = try selectSlowest(arena, items, durations_ms, items.len);
+        for (all_sorted) |entry| {
+            if (entry.elapsed_ms < warn_slow_ms) break;
+            printReport("  warning: slow test ({d}ms >= {d}ms): {s}\n", .{ entry.elapsed_ms, warn_slow_ms, entry.name });
+        }
+    }
     return stats;
+}
+
+fn elapsedMs(started: std.Io.Timestamp, finished: std.Io.Timestamp) u64 {
+    const ns = started.durationTo(finished).nanoseconds;
+    if (ns <= 0) return 0;
+    return @intCast(@divTrunc(ns, std.time.ns_per_ms));
+}
+
+fn elapsedSeconds(started: std.Io.Timestamp, finished: std.Io.Timestamp) f64 {
+    const ns = started.durationTo(finished).nanoseconds;
+    if (ns <= 0) return 0;
+    return @as(f64, @floatFromInt(ns)) / @as(f64, @floatFromInt(std.time.ns_per_s));
+}
+
+/// Select the top `limit` slowest tests sorted descending by monotonic elapsed time
+/// (ties broken deterministically by test index, then name).
+fn selectSlowest(
+    arena: std.mem.Allocator,
+    items: []const WorkItem,
+    durations_ms: []const u64,
+    limit: usize,
+) ![]SlowEntry {
+    std.debug.assert(items.len == durations_ms.len);
+    if (limit == 0 or items.len == 0) return &.{};
+    const entries = try arena.alloc(SlowEntry, items.len);
+    for (items, durations_ms, entries) |item, elapsed_ms, *entry| {
+        entry.* = .{
+            .index = item.index,
+            .name = item.name,
+            .elapsed_ms = elapsed_ms,
+        };
+    }
+    std.mem.sort(SlowEntry, entries, {}, struct {
+        fn lessThan(_: void, a: SlowEntry, b: SlowEntry) bool {
+            if (a.elapsed_ms != b.elapsed_ms) return a.elapsed_ms > b.elapsed_ms;
+            if (a.index != b.index) return a.index < b.index;
+            return std.mem.lessThan(u8, a.name, b.name);
+        }
+    }.lessThan);
+    return entries[0..@min(limit, entries.len)];
 }
 
 /// Filter test names by substring match (OR across `filters`; empty matches all)
@@ -388,4 +479,41 @@ test "selectAndSort filters substrings and places slow tests first (LPT)" {
     try std.testing.expectEqual(@as(usize, 2), filtered.len);
     try std.testing.expectEqual(@as(u32, 1), filtered[0].index);
     try std.testing.expectEqual(@as(u32, 0), filtered[1].index);
+}
+
+test "selectSlowest ranks top-N tests descending with deterministic tie-breaking" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const items = [_]WorkItem{
+        .{ .index = 5, .name = "fast", .priority = 3 },
+        .{ .index = 2, .name = "tied_early_index", .priority = 1 },
+        .{ .index = 9, .name = "slowest", .priority = 0 },
+        .{ .index = 7, .name = "tied_late_index", .priority = 2 },
+        .{ .index = 1, .name = "zero", .priority = 3 },
+    };
+    const durations = [_]u64{ 12, 400, 1240, 400, 0 };
+
+    const none = try selectSlowest(alloc, &items, &durations, 0);
+    try std.testing.expectEqual(@as(usize, 0), none.len);
+
+    const top3 = try selectSlowest(alloc, &items, &durations, 3);
+    try std.testing.expectEqual(@as(usize, 3), top3.len);
+    try std.testing.expectEqual(@as(u64, 1240), top3[0].elapsed_ms);
+    try std.testing.expectEqualStrings("slowest", top3[0].name);
+    try std.testing.expectEqual(@as(u64, 400), top3[1].elapsed_ms);
+    try std.testing.expectEqual(@as(u32, 2), top3[1].index);
+    try std.testing.expectEqualStrings("tied_early_index", top3[1].name);
+    try std.testing.expectEqual(@as(u64, 400), top3[2].elapsed_ms);
+    try std.testing.expectEqual(@as(u32, 7), top3[2].index);
+    try std.testing.expectEqualStrings("tied_late_index", top3[2].name);
+
+    const all = try selectSlowest(alloc, &items, &durations, 50);
+    try std.testing.expectEqual(@as(usize, items.len), all.len);
+    try std.testing.expectEqual(@as(u64, 12), all[3].elapsed_ms);
+    try std.testing.expectEqual(@as(u64, 0), all[4].elapsed_ms);
+
+    const empty = try selectSlowest(alloc, &.{}, &.{}, 5);
+    try std.testing.expectEqual(@as(usize, 0), empty.len);
 }
