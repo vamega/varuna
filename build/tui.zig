@@ -1,10 +1,10 @@
 //! The terminal client and its test harness.
 //!
-//! They need packages that the daemon does not: libvaxis draws, and Ghostty's
-//! terminal emulator checks what was drawn. Zig fetches a lazy package as soon
-//! as build.zig asks for it, whatever step runs. So build.zig asks only with
-//! -Dtui=..., and without it each step here runs `zig build -Dtui=... <step>`.
-//! The client needs libvaxis, the harness also needs Ghostty.
+//! `varuna-tui` itself needs only `libvaxis` + `uucode` (`-Dtui=client`).
+//! The Linux PTY test / screenshot harness needs Ghostty (`ghostty-vt`), which
+//! lives in its own package (`tui-harness/build.zig.zon`) so Ghostty's 25+
+//! nested sub-package build scripts are never compiled into the root
+//! repository's `configurer` binary and `zig-pkg/` stays outside `src/`.
 const std = @import("std");
 
 const Part = enum { none, client, harness };
@@ -28,11 +28,16 @@ pub const Options = struct {
     daemon: *std.Build.Step.Compile,
     tools: *std.Build.Step.Compile,
     test_filters: []const []const u8,
-    /// Build flags that the nested `-Dtui=...` invocation must inherit.
+    /// Build flags that the nested `-Dtui=...` or harness invocation must inherit.
     forward_args: []const []const u8 = &.{},
 };
 
-pub fn add(b: *std.Build, options: Options) void {
+pub const ExtraChecks = struct {
+    compile: ?*std.Build.Step = null,
+    check: ?*std.Build.Step = null,
+};
+
+pub fn add(b: *std.Build, options: Options) ExtraChecks {
     const part = b.option(Part, "tui", "Configure the terminal client. The tui steps set this themselves") orelse .none;
     if (part == .none) {
         for (steps) |s| {
@@ -48,30 +53,21 @@ pub fn add(b: *std.Build, options: Options) void {
             again.addPassthruArgs();
             b.step(s.name, s.description).dependOn(&again.step);
         }
-        return;
+        return .{};
     }
     const target = options.target;
     const optimize = options.optimize;
 
-    // libvaxis and Ghostty must share one Unicode module, and Ghostty offers its
-    // own for that.
-    const ghostty = if (part == .harness) b.lazyDependency("ghostty", .{
-        .target = target,
-        .optimize = optimize,
-        .simd = false,
-        .@"emit-lib-vt" = true,
-    }) orelse return else null;
-    const uucode = if (ghostty) |g| g.module("uucode") else (b.lazyDependency("uucode", .{
+    const uucode = (b.lazyDependency("uucode", .{
         .target = target,
         .optimize = optimize,
         .fields = @as([]const []const u8, &.{ "east_asian_width", "grapheme_break", "general_category", "is_emoji_presentation" }),
-    }) orelse return).module("uucode");
-    // With its own uucode, libvaxis also fetches a linter and test tools.
+    }) orelse return .{}).module("uucode");
     const vaxis = (b.lazyDependency("vaxis", .{
         .target = target,
         .optimize = optimize,
         .external_uucode = true,
-    }) orelse return).module("vaxis");
+    }) orelse return .{}).module("vaxis");
     vaxis.addImport("uucode", uucode);
 
     const tui = b.createModule(.{
@@ -113,63 +109,62 @@ pub fn add(b: *std.Build, options: Options) void {
     run_client.addPassthruArgs();
     b.step("run-tui", steps[1].description).dependOn(&run_client.step);
 
-    // The harness uses Linux pseudo-terminals.
-    const vt = (ghostty orelse return).module("ghostty-vt");
-    if (target.result.os.tag != .linux) return;
-    const harness = struct {
-        fn module(b_: *std.Build, o: Options, path: []const u8, imports: []const std.Build.Module.Import) *std.Build.Module {
-            return b_.createModule(.{ .root_source_file = b_.path(path), .target = o.target, .optimize = o.optimize, .imports = imports });
-        }
-    };
-    const harness_imports = [_]std.Build.Module.Import{
-        .{ .name = "logging", .module = tui.import_table.get("logging").? },
-        .{ .name = "tui", .module = tui },
-        .{ .name = "vaxis", .module = vaxis },
-        .{ .name = "ghostty-vt", .module = vt },
-    };
-    const real_test = b.addExecutable(.{ .name = "tui-pty-test", .root_module = harness.module(b, options, "src/tui/harness/real_test.zig", &harness_imports) });
-    const shell = b.createModule(.{
-        .root_source_file = b.path("src/automation/shell.zig"),
-        .target = target,
-        .optimize = optimize,
-        .imports = options.varuna_import,
-    });
-    real_test.root_module.addImport("shell", shell);
-    const run_real = b.addRunArtifact(real_test);
-    run_real.setCwd(b.path("."));
-    run_real.has_side_effects = true;
-    run_real.stdio = .inherit;
-    for ([_]*std.Build.Step.Compile{ client, options.daemon, options.tools }) |program| run_real.addArtifactArg(program);
-    run_real.addPassthruArgs();
-    const pty_tests = b.addTest(.{ .name = "tui-pty-unit", .root_module = harness.module(b, options, "src/tui/harness/pty.zig", &harness_imports), .filters = options.test_filters });
-    const pty_step = b.step("test-tui-pty", steps[3].description);
-    pty_step.dependOn(&b.addRunArtifact(pty_tests).step);
-    pty_step.dependOn(&run_real.step);
+    // The PTY harness is Linux-only and isolated in `tui-harness/` so
+    // Ghostty stays out of the root `build.zig.zon` and `zig-pkg/` stays out of `src/`.
+    if (part != .harness or target.result.os.tag != .linux) return .{};
 
-    const load = b.addExecutable(.{ .name = "tui-load", .root_module = harness.module(b, options, "src/tui/harness/load.zig", options.varuna_import) });
-    for (harness_imports) |i| load.root_module.addImport(i.name, i.module);
-    const measure = b.addRunArtifact(load);
-    measure.has_side_effects = true;
-    measure.stdio = .inherit;
-    measure.addArtifactArg(client);
-    measure.addPassthruArgs();
-    b.step("measure-tui", steps[4].description).dependOn(&measure.step);
-    // The same program as a test: a list that is larger than the default limit
-    // for a reply, and a few deltas.
-    const long_list = b.addRunArtifact(load);
-    long_list.has_side_effects = true;
-    long_list.stdio = .inherit;
-    long_list.addArtifactArg(client);
-    long_list.addArgs(&.{ "10000", "2" });
-    pty_step.dependOn(&long_list.step);
+    const pty_cmd = addHarnessCommand(b, options, "test-tui-pty", client, true, true);
+    b.step("test-tui-pty", steps[3].description).dependOn(&pty_cmd.step);
 
-    const screen = b.addExecutable(.{ .name = "tui-screen", .root_module = harness.module(b, options, "src/tui/harness/screen.zig", &harness_imports) });
-    b.step("install-tui-screen", "Build varuna-tui and tui-screen into zig-out/bin").dependOn(&b.addInstallArtifact(screen, .{}).step);
-    const run_screen = b.addRunArtifact(screen);
-    run_screen.setCwd(b.path("."));
-    run_screen.stdio = .inherit;
-    run_screen.addArg("--program");
-    run_screen.addArtifactArg(client);
-    run_screen.addPassthruArgs();
-    b.step("tui-screen", steps[5].description).dependOn(&run_screen.step);
+    const measure_cmd = addHarnessCommand(b, options, "measure-tui", client, false, true);
+    b.step("measure-tui", steps[4].description).dependOn(&measure_cmd.step);
+
+    const screen_cmd = addHarnessCommand(b, options, "tui-screen", client, false, true);
+    b.step("tui-screen", steps[5].description).dependOn(&screen_cmd.step);
+
+    const install_screen_cmd = addHarnessCommand(b, options, "install-tui-screen", null, false, false);
+    install_screen_cmd.addArg("--prefix");
+    const screen_out = install_screen_cmd.addOutputDirectoryArg2("tui-screen-out", .{ .make_absolute = true });
+    b.step("install-tui-screen", "Build varuna-tui and tui-screen into zig-out/bin")
+        .dependOn(&b.addInstallFileWithDir(screen_out.path(b, "bin/tui-screen"), .bin, "tui-screen").step);
+
+    const compile_cmd = addHarnessCommand(b, options, "compile", null, false, false);
+    const check_cmd = addHarnessCommand(b, options, "check", null, false, false);
+    return .{
+        .compile = &compile_cmd.step,
+        .check = &check_cmd.step,
+    };
+}
+
+fn addHarnessCommand(
+    b: *std.Build,
+    options: Options,
+    sub_step: []const u8,
+    client: ?*std.Build.Step.Compile,
+    with_daemon_tools: bool,
+    passthru: bool,
+) *std.Build.Step.Run {
+    const cmd = b.addSystemCommand(&.{ b.graph.zig_exe, "build", sub_step });
+    cmd.setCwd(b.path("tui-harness"));
+    cmd.addArg(b.fmt("-Doptimize={t}", .{options.optimize}));
+    if (!options.target.query.isNative()) {
+        cmd.addArg(b.fmt("-Dtarget={s}", .{options.target.query.zigTriple(b.allocator) catch @panic("OOM")}));
+    }
+    for (options.test_filters) |f| cmd.addArg(b.fmt("-Dtest-filter={s}", .{f}));
+    for (options.forward_args) |arg| cmd.addArg(arg);
+    cmd.addDirectoryArg2(b.path("."), .{ .prefix = "-Drepo-root=", .make_absolute = true });
+    if (client) |c| {
+        cmd.addArtifactArg2(c, .{ .prefix = "-Dclient-bin=", .make_absolute = true });
+    }
+    if (with_daemon_tools) {
+        cmd.addArtifactArg2(options.daemon, .{ .prefix = "-Ddaemon-bin=", .make_absolute = true });
+        cmd.addArtifactArg2(options.tools, .{ .prefix = "-Dtools-bin=", .make_absolute = true });
+    }
+    cmd.has_side_effects = true;
+    cmd.stdio = .inherit;
+    if (passthru) {
+        cmd.addArg("--");
+        cmd.addPassthruArgs();
+    }
+    return cmd;
 }

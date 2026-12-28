@@ -59,15 +59,10 @@
             .hash = "vaxis-0.6.0-BWNV_GR8FQD9cGx0zDSo9RkUPMJNrtLJSPdC5MF0r07z",
             .lazy = true,
         },
-        // The version that both libvaxis and Ghostty pin.
+        // The version that libvaxis pins.
         .uucode = .{
             .url = "git+https://github.com/jacobsandlund/uucode#1fb73433bba5d93366c57f23ff2e9d7939746500",
             .hash = "uucode-0.2.0-ZZjBPm6FVgBcY-79AHV8ckQj86z0JwOyVyj89VeZrEiv",
-            .lazy = true,
-        },
-        .ghostty = .{
-            .url = "git+https://github.com/ghostty-org/ghostty#d898337d17433100ae042a47a91934160f80c758",
-            .hash = "ghostty-1.4.1-dev-5UdBCzH-sAVI3bkU-K0aLsu_rrp2qm2nXne3Com88L7F",
             .lazy = true,
         },
     },

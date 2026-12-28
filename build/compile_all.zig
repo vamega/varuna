@@ -14,7 +14,12 @@ const Step = std.Build.Step;
 const StepSet = std.array_hash_map.Auto(*Step, void);
 
 /// `left_out` holds programs that the chosen target or backend cannot have.
-pub fn add(b: *std.Build, left_out: []const *Step.Compile) void {
+pub fn add(
+    b: *std.Build,
+    left_out: []const *Step.Compile,
+    extra_compile: []const *Step,
+    extra_check: []const *Step,
+) void {
     var seen: StepSet = .empty;
     for (b.top_level_steps.values()) |top| visit(b, &seen, &top.step);
 
@@ -61,6 +66,8 @@ pub fn add(b: *std.Build, left_out: []const *Step.Compile) void {
             b.addExecutable(.{ .name = program.name, .root_module = program.root_module });
         check.dependOn(&copy.step);
     }
+    for (extra_compile) |extra| compile.dependOn(extra);
+    for (extra_check) |extra| check.dependOn(extra);
 }
 
 fn rootSubPath(program: *const Step.Compile) ?[]const u8 {

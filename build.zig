@@ -153,8 +153,8 @@ pub fn build(b: *std.Build) void {
     // layout is written down in Zig.
     const system_c_mod = translateHeader(b, "system", target, optimize).createModule();
 
-    // Also used by the command-line harnesses, which do not link the daemon.
-    const logging_mod = b.createModule(.{
+    // Also used by the command-line harnesses and the isolated TUI PTY harness package.
+    const logging_mod = b.addModule("logging", .{
         .root_source_file = b.path("src/logging.zig"),
         .target = target,
         .optimize = optimize,
@@ -343,7 +343,7 @@ pub fn build(b: *std.Build) void {
         b.fmt("-Dllhttp={t}", .{llhttp_mode}),
         b.fmt("-Ddns={s}", .{if (selection) |s| @tagName(s) else if (target.result.os.tag == .linux) "linux" else "threadpool"}),
     };
-    tui.add(b, .{
+    const tui_checks = tui.add(b, .{
         .target = target,
         .optimize = optimize,
         .linkage = linkage,
@@ -1967,12 +1967,14 @@ pub fn build(b: *std.Build) void {
     prebuilt_deps.addPrebuildStep(b, prebuilt, llhttp_dep, target, optimize);
 
     test_binaries.add(b, test_step);
+    const extra_compile: []const *std.Build.Step = if (tui_checks.compile) |s| &.{s} else &.{};
+    const extra_check: []const *std.Build.Step = if (tui_checks.check) |s| &.{s} else &.{};
     compile_all.add(b, if (target.result.os.tag != .linux)
         &.{ perf_workload_exe, epoll_posix_io_tests, epoll_mmap_io_tests }
     else if (!build_perf_workload)
         &.{perf_workload_exe}
     else
-        &.{});
+        &.{}, extra_compile, extra_check);
 }
 
 fn resolvePerfExecutable(b: *std.Build) []const u8 {

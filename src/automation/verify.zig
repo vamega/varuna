@@ -187,7 +187,7 @@ fn checksFor(shell: *Shell, zig_exe: []const u8, mode: Mode) ![]const checks.Che
         list.items.items[0].needed = true;
     }
 
-    try list.command("format", &.{ zig_exe, "fmt", "--check", "build.zig", "build", "src", "tests" });
+    try list.command("format", &.{ zig_exe, "fmt", "--check", "build.zig", "build", "src", "tests", "tui-harness/build.zig", "tui-harness/build.zig.zon" });
     try list.command("steps", &.{ try checks.selfPath(shell), "verify", "--zig-exe", zig_exe, "--check-steps" });
 
     // `test-properties` runs right below with many more cases, so skip the

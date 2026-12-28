@@ -16,3 +16,6 @@
 .codex/worktrees/
 /formal/lean/.lake/
 /formal/lean/lake-manifest.json
+/tui-harness/.zig-cache/
+/tui-harness/zig-pkg/
+/tui-harness/zig-out/

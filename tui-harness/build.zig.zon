@@ -1,0 +1,23 @@
+.{
+    .name = .varuna_tui_harness,
+    .version = "0.0.0",
+    .fingerprint = 0x61d8c23d0ece6d25,
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{
+        .varuna = .{
+            .path = "..",
+        },
+        .vaxis = .{
+            .url = "git+https://github.com/rockorager/libvaxis#cdd165a6606507ecc9128d60776a622e405d1b34",
+            .hash = "vaxis-0.6.0-BWNV_GR8FQD9cGx0zDSo9RkUPMJNrtLJSPdC5MF0r07z",
+        },
+        .ghostty = .{
+            .url = "git+https://github.com/ghostty-org/ghostty#d898337d17433100ae042a47a91934160f80c758",
+            .hash = "ghostty-1.4.1-dev-5UdBCzH-sAVI3bkU-K0aLsu_rrp2qm2nXne3Com88L7F",
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+    },
+}
