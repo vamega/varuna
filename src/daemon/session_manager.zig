@@ -98,6 +98,8 @@ pub const AddOptions = struct {
     download_path: []const u8 = "",
     /// Add the torrent without starting it.
     stopped: bool = false,
+    /// Ignore the queue limits when starting. Ignored with `stopped`.
+    forced: bool = false,
     /// Believe that the files are complete and right. See `skipCheck`.
     skip_checking: bool = false,
     sequential_download: bool = false,
@@ -1131,7 +1133,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 _ = self.sessions.remove(hash);
                 return err;
             };
-            if (!options.stopped) self.startSessionLocked(session, false);
+            if (!options.stopped) self.startSessionLocked(session, options.forced);
             return session;
         }
 
@@ -1153,8 +1155,14 @@ pub fn SessionManagerOf(comptime IO: type) type {
             const writer = self.store_writer orelse return;
             var arena = std.heap.ArenaAllocator.init(self.allocator);
             defer arena.deinit();
+            const run_state: torrent_store.RunState = if (options.stopped)
+                .stopped
+            else if (options.forced)
+                .forced
+            else
+                .running;
             _ = try writer.submit(.{ .add = .{
-                .torrent = try session.toStored(arena.allocator(), if (options.stopped) .stopped else .running),
+                .torrent = try session.toStored(arena.allocator(), run_state),
                 .top_of_queue = options.top_of_queue,
             } });
             session.stored = true;
@@ -2103,6 +2111,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             ul_limit: u64 = 0,
             dht_nodes: usize = 0,
             total_peer_connections: u16 = 0,
+            connection_status: event_loop_mod.ConnectionStatus = .disconnected,
 
             /// Add the counters from either a transfer-poll row or full stats.
             pub fn addTorrent(self: *TransferInfo, counters: anytype) void {
@@ -2123,6 +2132,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             info.ul_limit = el.getGlobalUlLimit();
             info.dht_nodes = el.getDhtNodeCount();
             info.total_peer_connections = el.peer_count;
+            info.connection_status = el.connectionStatus();
             return info;
         }
 

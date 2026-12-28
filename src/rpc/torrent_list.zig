@@ -279,6 +279,7 @@ pub fn TransferWalk(comptime Manager: type) type {
 
             const total = self.manager.withLoopInfo(self.sum);
             try std.json.Stringify.value(TransferInfoResponse{
+                .connection_status = total.connection_status.text(),
                 .dht_nodes = total.dht_nodes,
                 .dl_info_speed = total.dl_speed,
                 .up_info_speed = total.ul_speed,
@@ -293,7 +294,7 @@ pub fn TransferWalk(comptime Manager: type) type {
 }
 
 const TransferInfoResponse = struct {
-    connection_status: []const u8 = "connected",
+    connection_status: []const u8 = "disconnected",
     dht_nodes: usize,
     dl_info_speed: u64,
     up_info_speed: u64,
@@ -334,6 +335,7 @@ test "transfer info streams counters and skips a torrent removed between parts" 
             total.dht_nodes = 5;
             total.dl_limit = 6;
             total.ul_limit = 7;
+            total.connection_status = .firewalled;
             return total;
         }
     };
@@ -352,6 +354,7 @@ test "transfer info streams counters and skips a torrent removed between parts" 
     defer parsed.deinit();
     const present = count - 1;
     try std.testing.expectEqualDeep(TransferInfoResponse{
+        .connection_status = "firewalled",
         .dl_info_speed = present,
         .up_info_speed = 2 * present,
         .dl_info_data = 3 * present,

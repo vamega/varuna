@@ -418,6 +418,7 @@ pub fn SyncWalk(comptime Manager: type) type {
             const transfer = self.manager.withLoopInfo(self.sum);
             try json.objectField("server_state");
             try json.write(ServerState{
+                .connection_status = transfer.connection_status.text(),
                 .dht_nodes = transfer.dht_nodes,
                 .dl_info_speed = transfer.dl_speed,
                 .up_info_speed = transfer.ul_speed,
@@ -441,7 +442,7 @@ pub fn SyncWalk(comptime Manager: type) type {
 }
 
 const ServerState = struct {
-    connection_status: []const u8 = "connected",
+    connection_status: []const u8 = "disconnected",
     dht_nodes: usize,
     dl_info_speed: u64,
     up_info_speed: u64,

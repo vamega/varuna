@@ -184,6 +184,7 @@ pub fn continueInboundHandshake(self: anytype, slot: u16) void {
     };
     peer.torrent_id = torrent_id;
     self.attachPeerToTorrent(torrent_id, slot);
+    self.noteInboundHandshake(&peer.address);
     rememberHandshake(peer);
     sendHandshake(self, slot, hash, .inbound_handshake_send);
 }

@@ -58,11 +58,6 @@ const accepted = [_]Accepted{
         .why = "varuna has no alternative speed limits and says so with 501",
     },
     .{
-        .paths = &.{"*/connection_status"},
-        .allow = .value,
-        .why = "varuna does not test whether peers can reach it",
-    },
-    .{
         .paths = &.{ "stop with the older name/result", "start with the older name/result", "old name for stopped/result/*/state" },
         .allow = .value,
         .why = "varuna also takes the names of requests from before qBittorrent 5",

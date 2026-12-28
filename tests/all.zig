@@ -19,6 +19,7 @@ test {
     _ = @import("api_tracker_edits_test.zig");
     _ = @import("bencode_scanner_buggify_test.zig");
     _ = @import("bep52_torrents_test.zig");
+    _ = @import("connection_status_test.zig");
     _ = @import("dht_krpc_buggify_test.zig");
     _ = @import("disk_failure_test.zig");
     _ = @import("event_loop_health_test.zig");

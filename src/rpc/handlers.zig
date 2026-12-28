@@ -678,6 +678,7 @@ pub fn ApiHandlerOf(comptime IO: type) type {
                 .download_path = download_path,
                 // `paused` is the name before qBittorrent 5.
                 .stopped = parseBoolParam(params, "stopped") orelse parseBoolParam(params, "paused") orelse false,
+                .forced = parseBoolParam(params, "forced") orelse false,
                 .skip_checking = parseBoolParam(params, "skip_checking") orelse false,
                 .sequential_download = parseBoolParam(params, "sequentialDownload") orelse false,
                 .first_last_piece_prio = parseBoolParam(params, "firstLastPiecePrio") orelse false,

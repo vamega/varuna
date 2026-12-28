@@ -75,6 +75,21 @@ pub const Clock = clock_mod.Clock;
 const random_mod = @import("../runtime/random.zig");
 pub const Random = random_mod.Random;
 
+/// Passive inbound reachability as qBittorrent and libtorrent report it.
+pub const ConnectionStatus = enum {
+    disconnected,
+    firewalled,
+    connected,
+
+    pub fn text(self: ConnectionStatus) []const u8 {
+        return switch (self) {
+            .disconnected => "disconnected",
+            .firewalled => "firewalled",
+            .connected => "connected",
+        };
+    }
+};
+
 // ── Event loop ────────────────────────────────────────────
 //
 // `EventLoop` is generic over its IO backend at compile time. Daemon
@@ -242,6 +257,10 @@ pub fn EventLoopOf(comptime IO: type) type {
         peers: []Peer,
         peer_times: []types.PeerTimes,
         peer_count: u16 = 0,
+        /// A non-local inbound peer completed its BitTorrent handshake since the
+        /// listeners last changed. Passive evidence that remote peers can reach
+        /// this daemon, as libtorrent's incoming-connection test.
+        has_external_inbound_peer: bool = false,
         running: bool = true,
         clock: Clock = .real,
         log_output: ?*@import("log_output.zig") = null,
@@ -2295,6 +2314,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             self.proxy_udp.stop(&self.io);
             self.proxy_udp_retry_at = 0;
             self.udp_listener_failed = false;
+            self.has_external_inbound_peer = false;
             if (self.udp_fd < 0) return null;
             const fd = self.udp_fd;
             self.udp_fd = -1;
@@ -2359,6 +2379,7 @@ pub fn EventLoopOf(comptime IO: type) type {
 
         fn detachTcpListener(self: *Self) ?posix.fd_t {
             self.tcp_listener_failed = false;
+            self.has_external_inbound_peer = false;
             if (self.listen_fd < 0) return null;
             const fd = self.listen_fd;
             self.listen_fd = -1;
@@ -2382,6 +2403,7 @@ pub fn EventLoopOf(comptime IO: type) type {
 
             self.reconfiguring_peer_network = true;
             defer self.reconfiguring_peer_network = false;
+            self.has_external_inbound_peer = false;
 
             var source = self.source;
             source.is_quiet = true;
@@ -2610,9 +2632,13 @@ pub fn EventLoopOf(comptime IO: type) type {
                 self.tcp_listener_failed = self.tcp_listener_failed or lost_tcp;
                 self.udp_listener_failed = self.udp_listener_failed or lost_udp;
                 // This tells `source` how it went.
-                const probe = bound_socket.openAndWait(&self.io, &self.source, .probe) catch return;
+                const probe = bound_socket.openAndWait(&self.io, &self.source, .probe) catch {
+                    if (self.source.trouble != null) self.has_external_inbound_peer = false;
+                    return;
+                };
                 self.io.closeSocket(probe);
             }
+            if (self.source.trouble != null) self.has_external_inbound_peer = false;
             if (self.tcp_listener_failed) self.startTcpListener() catch |err| log.debug("still no TCP listener", .{ .reason = err });
             if (self.udp_listener_failed) self.startUtpListener() catch |err| log.debug("still no UDP listener", .{ .reason = err });
         }
@@ -2800,6 +2826,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             utp_handler.utpTick(self);
             dht_handler.dhtTick(self);
             self.checkSource();
+            if (self.source.trouble != null) self.has_external_inbound_peer = false;
             self.processPeerCandidates();
             self.startWantedUtpListener();
             if (self.http_executor) |he| he.tick();
@@ -3690,6 +3717,26 @@ pub fn EventLoopOf(comptime IO: type) type {
                 return engine.table.nodeCount();
             }
             return 0;
+        }
+
+        /// Remember that a remote address reached our listener with a valid
+        /// BitTorrent handshake. Local networks and loopback do not count.
+        pub fn noteInboundHandshake(self: *Self, address: *const net.Address) void {
+            if (self.source.trouble == null and !addr_mod.isLocal(address)) {
+                self.has_external_inbound_peer = true;
+            }
+        }
+
+        /// Passive inbound reachability for the WebAPI, as libtorrent reports
+        /// it: a non-local inbound handshake proves our listener is reachable.
+        pub fn connectionStatus(self: *Self) ConnectionStatus {
+            if (self.source.trouble != null) {
+                self.has_external_inbound_peer = false;
+                return .disconnected;
+            }
+            if (self.has_external_inbound_peer) return .connected;
+            if (self.peer_count > 0 or self.getDhtNodeCount() > 0) return .firewalled;
+            return .disconnected;
         }
 
         /// Set per-torrent download rate limit (bytes/sec). 0 = unlimited.

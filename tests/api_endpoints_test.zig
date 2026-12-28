@@ -518,7 +518,7 @@ test "a long list of torrents is made in parts" {
     }
     {
         const body = try readParts(a, ctx.handle("GET", "/api/v2/transfer/info", ""));
-        try std.testing.expect(std.mem.find(u8, body, "\"connection_status\":\"connected\"") != null);
+        try std.testing.expect(std.mem.find(u8, body, "\"connection_status\":\"disconnected\"") != null);
     }
 }
 
@@ -682,6 +682,93 @@ test "many torrents in one request are added a few at a time" {
         } else try std.testing.expectEqual(0, case.damaged.?);
         try std.testing.expectEqual(case.status, response.status);
         try std.testing.expectEqual(case.added, ctx.sm.sessions.count());
+    }
+}
+
+test "transfer/info and sync/maindata report passive connection status" {
+    var el = varuna.io.event_loop.EventLoop.initBare(std.testing.allocator, 0) catch |err| {
+        if (err == error.SystemResources) return error.SkipZigTest;
+        return err;
+    };
+    defer el.deinit();
+    var ctx = TestCtx.init();
+    defer ctx.deinit();
+    ctx.sm.shared_event_loop = &el;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const readStatus = struct {
+        fn transfer(ctx_ptr: *TestCtx, alloc: std.mem.Allocator) ![]const u8 {
+            const resp = ctx_ptr.handle("GET", "/api/v2/transfer/info", "");
+            defer if (resp.owned_body) |b| std.testing.allocator.free(b);
+            const parsed = try std.json.parseFromSliceLeaky(struct { connection_status: []const u8 }, alloc, resp.body, .{ .ignore_unknown_fields = true });
+            return alloc.dupe(u8, parsed.connection_status);
+        }
+        fn sync(ctx_ptr: *TestCtx, alloc: std.mem.Allocator, rid: u64) !struct { []const u8, u64 } {
+            const path = try std.fmt.allocPrint(alloc, "/api/v2/sync/maindata?rid={d}", .{rid});
+            const resp = ctx_ptr.handle("GET", path, "");
+            defer if (resp.owned_body) |b| std.testing.allocator.free(b);
+            const parsed = try std.json.parseFromSliceLeaky(struct {
+                rid: u64,
+                server_state: struct { connection_status: []const u8 },
+            }, alloc, resp.body, .{ .ignore_unknown_fields = true });
+            return .{ try alloc.dupe(u8, parsed.server_state.connection_status), parsed.rid };
+        }
+    };
+
+    try std.testing.expectEqualStrings("disconnected", try readStatus.transfer(&ctx, a));
+    const idle = try readStatus.sync(&ctx, a, 0);
+    try std.testing.expectEqualStrings("disconnected", idle[0]);
+
+    el.peer_count = 2;
+    try std.testing.expectEqualStrings("firewalled", try readStatus.transfer(&ctx, a));
+    const firewalled = try readStatus.sync(&ctx, a, idle[1]);
+    try std.testing.expectEqualStrings("firewalled", firewalled[0]);
+
+    const public = try @import("net_compat").Address.parseIp4("1.1.1.1", 6881);
+    el.noteInboundHandshake(&public);
+    try std.testing.expectEqualStrings("connected", try readStatus.transfer(&ctx, a));
+    const connected = try readStatus.sync(&ctx, a, firewalled[1]);
+    try std.testing.expectEqualStrings("connected", connected[0]);
+
+    el.source.trouble = error.BindAddressUnavailable;
+    try std.testing.expectEqualStrings("disconnected", try readStatus.transfer(&ctx, a));
+    const trouble = try readStatus.sync(&ctx, a, connected[1]);
+    try std.testing.expectEqualStrings("disconnected", trouble[0]);
+}
+
+test "torrents/add applies forced only when the torrent starts" {
+    var el = varuna.io.event_loop.EventLoop.initBare(std.testing.allocator, 0) catch |err| {
+        if (err == error.SystemResources) return error.SkipZigTest;
+        return err;
+    };
+    defer el.deinit();
+    var ctx = TestCtx.init();
+    defer ctx.deinit();
+    ctx.sm.shared_event_loop = &el;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    for ([_]struct { forced: bool, stopped: bool, expected: bool }{
+        .{ .forced = true, .stopped = false, .expected = true },
+        .{ .forced = false, .stopped = false, .expected = false },
+        .{ .forced = true, .stopped = true, .expected = false },
+    }, 1..) |case, index| {
+        const hash = try std.fmt.allocPrint(a, "{x:0>40}", .{index});
+        const body = try std.fmt.allocPrint(a, "urls=magnet%3A%3Fxt%3Durn%3Abtih%3A{s}&forced={}&stopped={}", .{
+            hash,
+            case.forced,
+            case.stopped,
+        });
+        const resp = ctx.handle("POST", "/api/v2/torrents/add", body);
+        defer if (resp.owned_body) |b| std.testing.allocator.free(b);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        var key: [40]u8 = undefined;
+        @memcpy(&key, hash);
+        const saved = ctx.sm.sessions.get(&key) orelse return error.MissingTorrent;
+        try std.testing.expectEqual(case.expected, saved.force_start);
     }
 }
 
