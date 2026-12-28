@@ -1759,6 +1759,12 @@ pub fn build(b: *std.Build) void {
     verify_z3_cmd.addPassthruArgs();
     verify_z3_step.dependOn(&verify_z3_cmd.step);
 
+    const verify_lean_step = b.step("verify-lean", "Verify Lean 4 abstract lifetime, allocator, and protocol proofs under formal/lean/");
+    const verify_lean_cmd = b.addRunArtifact(automation_exe);
+    verify_lean_cmd.addArg("verify-lean");
+    verify_lean_cmd.addPassthruArgs();
+    verify_lean_step.dependOn(&verify_lean_cmd.step);
+
     const valgrind_step = b.step("test-valgrind", "Run Valgrind memcheck over C FFI unit and SQLite integration tests");
     const valgrind_cmd = b.addRunArtifact(automation_exe);
     valgrind_cmd.addArgs(&.{ "test-valgrind", "--zig-exe", b.graph.zig_exe });

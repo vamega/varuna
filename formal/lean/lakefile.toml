@@ -1,0 +1,6 @@
+name = "varuna"
+version = "0.1.0"
+defaultTargets = ["Varuna"]
+
+[[lean_lib]]
+name = "Varuna"

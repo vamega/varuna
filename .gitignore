@@ -14,3 +14,4 @@
 .claude/ralph-loop.local.md
 .claude/*.lock
 .codex/worktrees/
+/formal/lean/.lake/

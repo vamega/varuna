@@ -116,7 +116,7 @@
             '';
           };
 
-          # For formal verification (TLA+/TLC, Z3) and C FFI Valgrind memcheck.
+          # For formal verification (TLA+/TLC, Z3, Lean 4) and C FFI Valgrind memcheck.
           formal = pkgs.mkShell {
             packages = [
               # First, to take the place of the plain Python below.
@@ -126,12 +126,13 @@
             ] ++ defaultPackages ++ [
               pkgs.z3
               pkgs.tlaplus
+              pkgs.lean4
               pkgs.valgrind
             ];
             env = defaultEnv;
 
             shellHook = sharedZigCache + ''
-              echo "varuna formal devshell — zig $(zig version), z3 $(z3 --version | awk '{print $3}'), $(valgrind --version)"
+              echo "varuna formal devshell — zig $(zig version), z3 $(z3 --version | awk '{print $3}'), lean $(lean --version | awk '{print $3}' | tr -d ','), $(valgrind --version)"
             '';
           };
         });

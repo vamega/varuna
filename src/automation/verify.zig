@@ -231,6 +231,9 @@ fn checksFor(shell: *Shell, zig_exe: []const u8, mode: Mode) ![]const checks.Che
     try list.step("verify-z3");
     list.last().programs = &.{"z3"};
     list.last().shell_hint = "formal";
+    try list.step("verify-lean");
+    list.last().programs = &.{"lean"};
+    list.last().shell_hint = "formal";
     try list.step("test-valgrind");
     list.last().programs = &.{"valgrind"};
     list.last().shell_hint = "formal";

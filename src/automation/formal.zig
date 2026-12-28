@@ -1,8 +1,9 @@
-//! Formal verification (TLA+/TLC, Z3) and C FFI Valgrind checks.
+//! Formal verification (TLA+/TLC, Z3, Lean 4) and C FFI Valgrind checks.
 //!
 //! Run inside `nix develop .#formal`:
 //!   - `zig build verify-tla`
 //!   - `zig build verify-z3`
+//!   - `zig build verify-lean`
 //!   - `zig build test-valgrind`
 
 const std = @import("std");
@@ -11,29 +12,44 @@ const fs = @import("fs_compat");
 const Shell = @import("shell.zig");
 const harness = @import("harness.zig");
 
+const TlaExpect = union(enum) {
+    /// Positive proof config: must exit 0 with zero violations.
+    pass,
+    /// Negative bug config: must exit 11 (TLC deadlock).
+    deadlock,
+    /// Negative bug config: must exit 12 and report the named invariant violated.
+    invariant: []const u8,
+    /// Negative bug config: must exit 13 (TLC temporal/liveness violation).
+    liveness,
+};
+
 const TlaCase = struct {
     spec: []const u8,
     cfg: []const u8,
-    /// True for current-`main` models (must pass with 0 violations).
-    /// False for historical counterexample configs (must fail, proving invariants catch the bug).
-    expect_pass: bool,
+    expect: TlaExpect,
 };
 
 const tla_cases = [_]TlaCase{
     // Current-main proof configs: must succeed (exit 0).
-    .{ .spec = "formal/tla/RpcClientSlot.tla", .cfg = "formal/tla/RpcClientSlot_fix_slab.cfg", .expect_pass = true },
-    .{ .spec = "formal/tla/RpcClientSlot.tla", .cfg = "formal/tla/RpcClientSlot_fix_slab_gen3.cfg", .expect_pass = true },
-    .{ .spec = "formal/tla/SeedCache.tla", .cfg = "formal/tla/SeedCache_refcounted.cfg", .expect_pass = true },
-    .{ .spec = "formal/tla/SeedCache.tla", .cfg = "formal/tla/SeedCache_refcounted_3buf.cfg", .expect_pass = true },
-    .{ .spec = "formal/tla/UtpSharedPacket.tla", .cfg = "formal/tla/UtpSharedPacket.cfg", .expect_pass = true },
-    .{ .spec = "formal/tla/UtpSharedPacket.tla", .cfg = "formal/tla/UtpSharedPacket_3sends.cfg", .expect_pass = true },
-    // Historical counterexample configs: must fail (non-zero exit), proving non-vacuous checks.
-    .{ .spec = "formal/tla/RpcClientSlot.tla", .cfg = "formal/tla/RpcClientSlot_bug_safety.cfg", .expect_pass = false },
-    .{ .spec = "formal/tla/RpcClientSlot.tla", .cfg = "formal/tla/RpcClientSlot_bug_reset.cfg", .expect_pass = false },
-    .{ .spec = "formal/tla/RpcClientSlot.tla", .cfg = "formal/tla/RpcClientSlot_bug_doubleclose.cfg", .expect_pass = false },
-    .{ .spec = "formal/tla/RpcClientSlot.tla", .cfg = "formal/tla/RpcClientSlot_bug_hang.cfg", .expect_pass = false },
-    .{ .spec = "formal/tla/SeedCache.tla", .cfg = "formal/tla/SeedCache_bug.cfg", .expect_pass = false },
-    .{ .spec = "formal/tla/SeedCache.tla", .cfg = "formal/tla/SeedCache_bug_deadlock.cfg", .expect_pass = false },
+    .{ .spec = "formal/tla/RpcClientSlot.tla", .cfg = "formal/tla/RpcClientSlot_fix_slab.cfg", .expect = .pass },
+    .{ .spec = "formal/tla/RpcClientSlot.tla", .cfg = "formal/tla/RpcClientSlot_fix_slab_gen3.cfg", .expect = .pass },
+    .{ .spec = "formal/tla/BlockingOpPool.tla", .cfg = "formal/tla/BlockingOpPool_fix.cfg", .expect = .pass },
+    .{ .spec = "formal/tla/SeedCache.tla", .cfg = "formal/tla/SeedCache_refcounted.cfg", .expect = .pass },
+    .{ .spec = "formal/tla/SeedCache.tla", .cfg = "formal/tla/SeedCache_refcounted_3buf.cfg", .expect = .pass },
+    .{ .spec = "formal/tla/UtpSharedPacket.tla", .cfg = "formal/tla/UtpSharedPacket.cfg", .expect = .pass },
+    .{ .spec = "formal/tla/UtpSharedPacket.tla", .cfg = "formal/tla/UtpSharedPacket_3sends.cfg", .expect = .pass },
+    // Historical counterexample configs: must fail with the EXACT expected TLC
+    // exit code and violation message (syntax/config errors exit 150 and fail!).
+    .{ .spec = "formal/tla/RpcClientSlot.tla", .cfg = "formal/tla/RpcClientSlot_bug_safety.cfg", .expect = .{ .invariant = "NoUAF" } },
+    .{ .spec = "formal/tla/RpcClientSlot.tla", .cfg = "formal/tla/RpcClientSlot_bug_reset.cfg", .expect = .{ .invariant = "NoResetInFlight" } },
+    .{ .spec = "formal/tla/RpcClientSlot.tla", .cfg = "formal/tla/RpcClientSlot_bug_doubleclose.cfg", .expect = .{ .invariant = "NoDoubleClose" } },
+    .{ .spec = "formal/tla/RpcClientSlot.tla", .cfg = "formal/tla/RpcClientSlot_bug_hang.cfg", .expect = .deadlock },
+    .{ .spec = "formal/tla/RpcClientSlot.tla", .cfg = "formal/tla/RpcClientSlot_bug_uncancelled_pause.cfg", .expect = .deadlock },
+    .{ .spec = "formal/tla/BlockingOpPool.tla", .cfg = "formal/tla/BlockingOpPool_bug_close_overtakes.cfg", .expect = .{ .invariant = "NoStaleFdAccess" } },
+    .{ .spec = "formal/tla/BlockingOpPool.tla", .cfg = "formal/tla/BlockingOpPool_bug_cancel_unmaps_early.cfg", .expect = .{ .invariant = "NoUseAfterUnmap" } },
+    .{ .spec = "formal/tla/BlockingOpPool.tla", .cfg = "formal/tla/BlockingOpPool_bug_deadlock.cfg", .expect = .deadlock },
+    .{ .spec = "formal/tla/SeedCache.tla", .cfg = "formal/tla/SeedCache_bug.cfg", .expect = .{ .invariant = "CachePairConsistent" } },
+    .{ .spec = "formal/tla/SeedCache.tla", .cfg = "formal/tla/SeedCache_bug_deadlock.cfg", .expect = .{ .invariant = "NoUploadRoomDeadlock" } },
 };
 
 const z3_scripts = [_][]const u8{
@@ -98,23 +114,63 @@ pub fn runTla(shell: *Shell, args: []const []const u8) !void {
             shell.allocator.free(result.stderr);
         }
 
-        const ok = switch (result.term) {
-            .exited => |code| code == 0,
-            else => false,
+        const exit_code: ?u8 = switch (result.term) {
+            .exited => |code| code,
+            else => null,
         };
-        if (case.expect_pass and !ok) {
-            printReport("FAIL [TLA+ proof]: {s} ({s})\n{s}\n{s}\n", .{ case.spec, case.cfg, result.stdout, result.stderr });
-            return error.TlaProofFailed;
+        const verdict = checkTlaResult(case.expect, exit_code, result.stdout);
+        if (!verdict.ok) {
+            printReport("FAIL [TLA+ {s}]: {s} ({s}) — {s}\n{s}\n{s}\n", .{
+                if (case.expect == .pass) "proof" else "bug check",
+                case.spec,
+                case.cfg,
+                verdict.reason,
+                result.stdout,
+                result.stderr,
+            });
+            return if (case.expect == .pass) error.TlaProofFailed else error.TlaCounterexampleMismatch;
         }
-        if (!case.expect_pass and ok) {
-            printReport("FAIL [TLA+ bug check unexpectedly passed]: {s} ({s})\n", .{ case.spec, case.cfg });
-            return error.TlaCounterexampleMissing;
-        }
-        const kind = if (case.expect_pass) "proved" else "counterexample confirmed";
-        printReport("  pass  {s} ({s})\n", .{ case.cfg, kind });
+        printReport("  pass  {s} ({s})\n", .{ case.cfg, verdict.reason });
         passed += 1;
     }
     printReport("TLA+ verification passed: {d}/{d} cases\n", .{ passed, tla_cases.len });
+}
+
+const TlaVerdict = struct {
+    ok: bool,
+    reason: []const u8,
+};
+
+fn checkTlaResult(expect: TlaExpect, exit_code: ?u8, stdout: []const u8) TlaVerdict {
+    const code = exit_code orelse return .{ .ok = false, .reason = "tlc terminated by signal" };
+    return switch (expect) {
+        .pass => if (code == 0)
+            .{ .ok = true, .reason = "proved" }
+        else
+            .{ .ok = false, .reason = "expected exit 0" },
+        .deadlock => if (code == 11 and std.mem.indexOf(u8, stdout, "Deadlock reached.") != null)
+            .{ .ok = true, .reason = "deadlock counterexample confirmed" }
+        else if (code == 0)
+            .{ .ok = false, .reason = "bug check unexpectedly passed" }
+        else
+            .{ .ok = false, .reason = "expected TLC deadlock exit 11 (not syntax/config error)" },
+        .invariant => |inv| blk: {
+            var buf: [256]u8 = undefined;
+            const needle = std.fmt.bufPrint(&buf, "Invariant {s} is violated.", .{inv}) catch
+                break :blk .{ .ok = false, .reason = "invariant name too long" };
+            if (code == 12 and std.mem.indexOf(u8, stdout, needle) != null)
+                break :blk .{ .ok = true, .reason = "invariant counterexample confirmed" };
+            if (code == 0)
+                break :blk .{ .ok = false, .reason = "bug check unexpectedly passed" };
+            break :blk .{ .ok = false, .reason = "expected TLC invariant exit 12 naming expected invariant" };
+        },
+        .liveness => if (code == 13 and std.mem.indexOf(u8, stdout, "Temporal properties were violated.") != null)
+            .{ .ok = true, .reason = "liveness counterexample confirmed" }
+        else if (code == 0)
+            .{ .ok = false, .reason = "bug check unexpectedly passed" }
+        else
+            .{ .ok = false, .reason = "expected TLC liveness exit 13 (not syntax/config error)" },
+    };
 }
 
 pub fn runZ3(shell: *Shell, args: []const []const u8) !void {
@@ -136,6 +192,167 @@ pub fn runZ3(shell: *Shell, args: []const []const u8) !void {
         printReport("  pass  {s}\n", .{script});
     }
     printReport("Z3 verification passed: {d}/{d} scripts\n", .{ z3_scripts.len, z3_scripts.len });
+}
+
+pub fn runLean(shell: *Shell, args: []const []const u8) !void {
+    if (args.len > 0) return error.InvalidArgument;
+    const lake = (try harness.findExecutable(shell, "lake")) orelse {
+        printReport("error: `lake` is not on PATH; run inside `nix develop .#formal`\n", .{});
+        return error.MissingTool;
+    };
+    _ = (try harness.findExecutable(shell, "lean")) orelse {
+        printReport("error: `lean` is not on PATH; run inside `nix develop .#formal`\n", .{});
+        return error.MissingTool;
+    };
+
+    // 1. Validate provenance headers on all Lean modules under formal/lean/Varuna/.
+    const prov_count = try validateLeanProvenance(shell);
+    printReport("  pass  provenance headers ({d} Lean modules mapped to live Zig files & symbols)\n", .{prov_count});
+
+    // 2. Build & kernel-check every module via Lake (pure stdlib, offline).
+    const build_res = try shell.execCapture(&.{ lake, "-d", "formal/lean", "build" }, .{});
+    defer build_res.deinit(shell.allocator);
+    printReport("  pass  formal/lean (lake build)\n", .{});
+
+    // 3. Enforce zero-`sorry` and standard-axioms-only across every top-level theorem.
+    const axioms_res = try shell.execCapture(&.{ lake, "-d", "formal/lean", "env", "lean", "formal/lean/CheckAxioms.lean" }, .{});
+    defer axioms_res.deinit(shell.allocator);
+    const checked_theorems = verifyAxiomsOutput(axioms_res.stdout) catch |err| {
+        printReport("FAIL [Lean axiom audit]: {s}\n{s}\n", .{ @errorName(err), axioms_res.stdout });
+        return err;
+    };
+    printReport("  pass  formal/lean/CheckAxioms.lean ({d} theorems, 0 sorry, standard axioms only)\n", .{checked_theorems});
+    printReport("Lean 4 verification passed\n", .{});
+}
+
+/// Walks `formal/lean/Varuna/` recursively and validates that every `.lean`
+/// module begins with a `-- @provenance:` header referencing existing Zig files
+/// and symbols present in those files.
+fn validateLeanProvenance(shell: *Shell) !usize {
+    const arena = shell.arena.allocator();
+    var files: std.ArrayList([]const u8) = .empty;
+    collectLeanFiles(arena, "formal/lean/Varuna", &files) catch |err| switch (err) {
+        error.FileNotFound => return 0,
+        else => return err,
+    };
+    for (files.items) |lean_path| {
+        const text = try fs.cwd().readFileAlloc(arena, lean_path, 4 * 1024 * 1024);
+        const prov = parseProvenance(text) orelse {
+            printReport("FAIL [Lean provenance]: {s} is missing `-- @provenance: commit=... files=[...] symbols=[...]`\n", .{lean_path});
+            return error.MissingProvenance;
+        };
+        var combined: std.ArrayList(u8) = .empty;
+        var file_it = std.mem.tokenizeAny(u8, prov.files, ", ");
+        var file_count: usize = 0;
+        while (file_it.next()) |src_path| {
+            file_count += 1;
+            const src_text = fs.cwd().readFileAlloc(arena, src_path, 8 * 1024 * 1024) catch {
+                printReport("FAIL [Lean provenance]: {s} cites missing Zig file `{s}`\n", .{ lean_path, src_path });
+                return error.MissingProvenanceFile;
+            };
+            try combined.appendSlice(arena, src_text);
+            try combined.append(arena, '\n');
+        }
+        if (file_count == 0) {
+            printReport("FAIL [Lean provenance]: {s} has empty `files=[]`\n", .{lean_path});
+            return error.MissingProvenanceFile;
+        }
+        var sym_it = std.mem.tokenizeAny(u8, prov.symbols, ", ");
+        while (sym_it.next()) |raw_sym| {
+            const sym = if (std.mem.lastIndexOfScalar(u8, raw_sym, '.')) |dot| raw_sym[dot + 1 ..] else raw_sym;
+            if (sym.len == 0) continue;
+            if (std.mem.indexOf(u8, combined.items, sym) == null) {
+                printReport("FAIL [Lean provenance]: {s} cites symbol `{s}` not found in [{s}]\n", .{ lean_path, raw_sym, prov.files });
+                return error.MissingProvenanceSymbol;
+            }
+        }
+    }
+    return files.items.len;
+}
+
+fn collectLeanFiles(arena: std.mem.Allocator, dir_path: []const u8, out: *std.ArrayList([]const u8)) !void {
+    var dir = try fs.cwd().openDir(dir_path, .{ .iterate = true });
+    defer dir.close();
+    var it = dir.iterate();
+    while (try it.next()) |entry| {
+        const child = try fs.path.join(arena, &.{ dir_path, entry.name });
+        if (entry.kind == .directory) {
+            try collectLeanFiles(arena, child, out);
+        } else if (entry.kind == .file and std.mem.endsWith(u8, entry.name, ".lean")) {
+            try out.append(arena, child);
+        }
+    }
+}
+
+const Provenance = struct {
+    commit: []const u8,
+    files: []const u8,
+    symbols: []const u8,
+};
+
+fn parseProvenance(text: []const u8) ?Provenance {
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \t\r");
+        const prefix = "-- @provenance:";
+        if (!std.mem.startsWith(u8, line, prefix)) continue;
+        const rest = std.mem.trim(u8, line[prefix.len..], " \t");
+        const commit = extractField(rest, "commit=", " ") orelse return null;
+        const files = extractBracketField(rest, "files=[") orelse return null;
+        const symbols = extractBracketField(rest, "symbols=[") orelse return null;
+        if (commit.len == 0) return null;
+        return .{ .commit = commit, .files = files, .symbols = symbols };
+    }
+    return null;
+}
+
+fn extractField(haystack: []const u8, key: []const u8, delim: []const u8) ?[]const u8 {
+    const start = (std.mem.indexOf(u8, haystack, key) orelse return null) + key.len;
+    const tail = haystack[start..];
+    const end = std.mem.indexOfAny(u8, tail, delim) orelse tail.len;
+    return tail[0..end];
+}
+
+fn extractBracketField(haystack: []const u8, key: []const u8) ?[]const u8 {
+    const start = (std.mem.indexOf(u8, haystack, key) orelse return null) + key.len;
+    const tail = haystack[start..];
+    const end = std.mem.indexOfScalar(u8, tail, ']') orelse return null;
+    return tail[0..end];
+}
+
+/// Checks `#print axioms` output from `CheckAxioms.lean`.
+/// Accepts only Lean's standard core axioms (`propext`, `Classical.choice`, `Quot.sound`)
+/// plus `Lean.ofReduceBool` / `Lean.trustCompiler` for `bv_decide` LRAT proof checking.
+/// Rejects `sorryAx` and any custom axioms.
+fn verifyAxiomsOutput(stdout: []const u8) !usize {
+    var count: usize = 0;
+    var lines = std.mem.splitScalar(u8, stdout, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \t\r");
+        if (line.len == 0) continue;
+        if (std.mem.indexOf(u8, line, "does not depend on any axioms") != null) {
+            count += 1;
+            continue;
+        }
+        const marker = "depends on axioms: [";
+        const idx = std.mem.indexOf(u8, line, marker) orelse continue;
+        const after = line[idx + marker.len ..];
+        const close = std.mem.indexOfScalar(u8, after, ']') orelse return error.MalformedAxiomOutput;
+        const list = after[0..close];
+        var it = std.mem.tokenizeAny(u8, list, ", ");
+        while (it.next()) |ax| {
+            if (std.mem.eql(u8, ax, "sorryAx")) return error.LeanProofUsesSorry;
+            const allowed = std.mem.eql(u8, ax, "propext") or
+                std.mem.eql(u8, ax, "Classical.choice") or
+                std.mem.eql(u8, ax, "Quot.sound") or
+                std.mem.eql(u8, ax, "Lean.ofReduceBool") or
+                std.mem.eql(u8, ax, "Lean.trustCompiler");
+            if (!allowed) return error.LeanProofUsesCustomAxiom;
+        }
+        count += 1;
+    }
+    if (count == 0) return error.NoAxiomsChecked;
+    return count;
 }
 
 pub fn runValgrind(shell: *Shell, args: []const []const u8) !void {
@@ -229,4 +446,40 @@ fn runMemcheck(shell: *Shell, valgrind: []const u8, binary: []const u8, out_dir:
             printReport("  [{s} C FFI] {s}\n", .{ label, line });
         }
     }
+}
+
+test "checkTlaResult rejects syntax errors and wrong invariants on bug configs" {
+    try std.testing.expect(checkTlaResult(.pass, 0, "").ok);
+    try std.testing.expect(!checkTlaResult(.pass, 12, "Error: Invariant NoUAF is violated.").ok);
+    try std.testing.expect(checkTlaResult(.{ .invariant = "NoUAF" }, 12, "Error: Invariant NoUAF is violated.").ok);
+    // Syntax error (exit 150) must NEVER pass as a confirmed counterexample.
+    try std.testing.expect(!checkTlaResult(.{ .invariant = "NoUAF" }, 150, "Parsing error").ok);
+    try std.testing.expect(!checkTlaResult(.{ .invariant = "NoUAF" }, 12, "Error: Invariant TypeOK is violated.").ok);
+    try std.testing.expect(checkTlaResult(.deadlock, 11, "Error: Deadlock reached.").ok);
+    try std.testing.expect(!checkTlaResult(.deadlock, 150, "Config error").ok);
+    try std.testing.expect(checkTlaResult(.liveness, 13, "Error: Temporal properties were violated.").ok);
+}
+
+test "parseProvenance extracts commit, files, and symbols" {
+    const header =
+        \\-- @provenance: commit=c932d447 files=[src/io/io_interface.zig, src/io/real_io.zig] symbols=[Completion, closeSocket]
+        \\namespace Varuna
+    ;
+    const prov = parseProvenance(header).?;
+    try std.testing.expectEqualStrings("c932d447", prov.commit);
+    try std.testing.expectEqualStrings("src/io/io_interface.zig, src/io/real_io.zig", prov.files);
+    try std.testing.expectEqualStrings("Completion, closeSocket", prov.symbols);
+    try std.testing.expectEqual(@as(?Provenance, null), parseProvenance("namespace Varuna\n"));
+}
+
+test "verifyAxiomsOutput accepts standard axioms and rejects sorry or custom axioms" {
+    const good =
+        \\'Varuna.foo' does not depend on any axioms
+        \\'Varuna.bar' depends on axioms: [propext, Classical.choice, Quot.sound]
+        \\'Varuna.bv' depends on axioms: [propext, Lean.ofReduceBool, Lean.trustCompiler]
+    ;
+    try std.testing.expectEqual(@as(usize, 3), try verifyAxiomsOutput(good));
+    try std.testing.expectError(error.LeanProofUsesSorry, verifyAxiomsOutput("'Varuna.bad' depends on axioms: [propext, sorryAx]"));
+    try std.testing.expectError(error.LeanProofUsesCustomAxiom, verifyAxiomsOutput("'Varuna.bad' depends on axioms: [propext, Varuna.cheat]"));
+    try std.testing.expectError(error.NoAxiomsChecked, verifyAxiomsOutput(""));
 }

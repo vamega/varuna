@@ -329,6 +329,8 @@ pub fn main(init: std.process.Init) !void {
         try formal.runTla(&shell, args[2..]);
     } else if (std.mem.eql(u8, args[1], "verify-z3")) {
         try formal.runZ3(&shell, args[2..]);
+    } else if (std.mem.eql(u8, args[1], "verify-lean")) {
+        try formal.runLean(&shell, args[2..]);
     } else if (std.mem.eql(u8, args[1], "test-valgrind")) {
         try formal.runValgrind(&shell, args[2..]);
     } else {
@@ -380,6 +382,7 @@ fn printUsage() void {
         \\  mutants        seed known bugs and report the ones the tests miss
         \\  verify-tla     model-check TLA+ lifetime specs under formal/tla/ with TLC
         \\  verify-z3      run Z3 SMT allocator and protocol proofs under formal/z3/
+        \\  verify-lean    verify Lean 4 inductive lifetime and protocol proofs under formal/lean/
         \\  test-valgrind  run Valgrind memcheck over C FFI unit and SQLite integration tests
         \\
         \\real-torrents useful options:
@@ -2297,6 +2300,7 @@ test {
     _ = @import("verify.zig");
     _ = @import("harness.zig");
     _ = api_compat;
+    _ = formal;
     _ = mutants;
     _ = @import("test_binary.zig");
 }
