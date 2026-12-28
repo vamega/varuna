@@ -1,6 +1,6 @@
 # Native macOS development
 
-The native macOS daemon uses `kqueue_posix` by default. `kqueue_mmap` is also available for testing. As on the other mmap backends, a disk fault can raise `SIGBUS` and stop the daemon. macOS uses the system resolver, and TLS defaults to the pinned vendored BoringSSL.
+Native macOS development is supported on Apple silicon only; Intel macOS is not a supported target. The daemon uses kqueue_posix by default. kqueue_mmap is also available for testing. As on the other mmap backends, a disk fault can raise SIGBUS and stop the daemon. macOS uses the system resolver, and TLS defaults to the pinned vendored BoringSSL.
 
 ## Toolchain and checkout
 

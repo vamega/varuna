@@ -24,8 +24,9 @@ executables at its root.
 | --- | --- |
 | Linux x86-64 | `varuna-x86_64-linux-musl.zip` |
 | Linux Arm64 | `varuna-aarch64-linux-musl.zip` |
-| macOS Intel | `varuna-x86_64-macos.zip` |
 | macOS Apple silicon | `varuna-aarch64-macos.zip` |
+
+Varuna supports macOS distribution on Apple silicon only. Intel macOS is not a supported build or distribution target.
 
 Extract the archive for the destination system and run `./varuna`. Open
 `./varuna-tui` on the same machine to connect to the daemon. The daemon reads

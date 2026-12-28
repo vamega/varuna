@@ -83,7 +83,7 @@ Requires `zip` (included in `nix develop`):
 zig build dist
 ```
 
-This builds `ReleaseSafe` baseline-CPU ZIP archives under `zig-out/dist/` containing all four binaries (`varuna`, `varuna-tui`, `varuna-ctl`, `varuna-tools`) for Linux x86-64/Arm64 (statically linked with musl) and macOS Intel/Apple silicon (macOS 15+). Pass `-Ddist-target=x86_64-linux-musl` (or another target from [docs/distribution.md](docs/distribution.md)) to build a single target, and `-j1` to reduce peak memory usage.
+This builds `ReleaseSafe` baseline-CPU ZIP archives under `zig-out/dist/` containing all four binaries (`varuna`, `varuna-tui`, `varuna-ctl`, `varuna-tools`) for Linux x86-64/Arm64 (statically linked with musl) and Apple silicon macOS (macOS 15+). Intel macOS is not a supported target. Pass `-Ddist-target=x86_64-linux-musl` (or another target from [docs/distribution.md](docs/distribution.md)) to build a single target, and `-j1` to reduce peak memory usage.
 
 ## Quick Start
 

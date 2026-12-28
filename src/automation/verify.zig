@@ -198,12 +198,10 @@ fn checksFor(shell: *Shell, zig_exe: []const u8, mode: Mode) ![]const checks.Che
     if (mode == .small) return list.items.items;
 
     // Code that the default options leave out of the build.
-    const macos_target = if (builtin.os.tag == .macos and builtin.cpu.arch == .aarch64) "-Dtarget=x86_64-macos" else "-Dtarget=aarch64-macos";
-    if (builtin.os.tag == .macos) {
-        // The host SQLite library cannot link a different macOS architecture.
-        try list.zigBuild("macos-types", &.{ "check-all", macos_target, "-Dsqlite=amalgamation", "-Dtls=none" });
-    } else {
-        try list.zigBuild("macos-types", &.{ "check-all", macos_target, "-Dtls=none" });
+    // Cross-compile Apple silicon from Linux. Native macOS runs cover the
+    // host architecture in the program and kqueue checks above and below.
+    if (builtin.os.tag == .linux) {
+        try list.zigBuild("macos-types", &.{ "check-all", "-Dtarget=aarch64-macos", "-Dtls=none" });
     }
     if (builtin.os.tag == .linux) {
         try list.zigBuild("epoll-posix-types", &.{ "check-all", "-Dio=epoll_posix" });

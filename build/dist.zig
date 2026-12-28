@@ -3,7 +3,6 @@ const std = @import("std");
 const Target = enum {
     @"x86_64-linux-musl",
     @"aarch64-linux-musl",
-    @"x86_64-macos",
     @"aarch64-macos",
 };
 

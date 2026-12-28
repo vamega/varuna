@@ -20,7 +20,7 @@ Update it whenever a milestone lands, the near-term backlog changes, or a new op
 
 - [WebAPI slot lifetimes](progress-reports/2026-12-27-rpc-client-slab.md) keep a connection's memory until its last callback via a `.free`/`.open`/`.closing` slab, and fix a failed wait for `listen`, a reply without memory and the cap of the request arena.
 
-- [Distribution builds](docs/distribution.md) package the daemon, terminal client, control CLI, and torrent tools together. Linux uses static musl builds and macOS uses Apple's system library. See the [build notes](progress-reports/2026-12-26-distribution-bundles.md).
+- [Distribution builds](docs/distribution.md) package the daemon, terminal client, control CLI, and torrent tools together. Linux supports x86-64 and Arm64; macOS distribution supports Apple silicon only. See the [build notes](progress-reports/2026-12-26-distribution-bundles.md) and [current macOS target support](progress-reports/2026-12-28-macos-arm64-only.md).
 
 - [Async lifetime handoff completion](progress-reports/2026-12-26-async-lifetimes-completion.md) fixes peer teardown, cache release, failed waits, simulation coverage, persistence status and shutdown buffer ownership.
 

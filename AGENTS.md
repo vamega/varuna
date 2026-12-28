@@ -224,6 +224,7 @@ See [docs/io_uring_static_violation_analysis.md](docs/io_uring_static_violation_
 ## Key Docs
 - [Transfer accounting](progress-reports/2026-12-28-transfer-accounting.md) - wire bytes vs verified bytes, daemon-run session totals, qBittorrent share ratios and persisted monotonic active time
 - [Bug audit sweep](progress-reports/2026-12-28-bug-audit-sweep.md) - DHT IPv6 persistence round-trip, OOM-safe `MerkleCache`/`BanList`, epoll re-entrant `tick` guards, and whole-daemon simulator handling of lost requests and slot changes between polls
+- [Apple silicon-only macOS support](progress-reports/2026-12-28-macos-arm64-only.md) - distribution target removal, explicit Intel target rejection, and host-aware verification.
 - [Native macOS daemon checks](progress-reports/2026-12-28-macos-native-daemon.md) - real kqueue backend validation, Varlink family values, and loopback test portability
 - [Native macOS build verification](progress-reports/2026-12-28-macos-build-verification.md) - pinned setup, host-aware verify matrix, and cross-architecture SQLite follow-up
 - [Adversarial review fixes and piece-count caps](progress-reports/2026-12-27-astra-review-fixes.md) - torrent creator double-free/double-join, `max_piece_count` cap, overflow-safe bitfields, refcounted abandoned storage waits, and IPv6 DHT reply budgeting

@@ -10,6 +10,10 @@ const test_binaries = @import("build/test_binaries.zig");
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
+    if (target.result.os.tag == .macos and target.result.cpu.arch == .x86_64) {
+        std.log.err("Intel macOS (x86_64-macos) is not a supported Varuna target; use aarch64-macos on Apple silicon.", .{});
+        std.process.exit(1);
+    }
     const optimize = b.standardOptimizeOption(.{});
     const dist_build = b.option(bool, "dist-build", "Install only distribution programs (set by the dist step)") orelse false;
     if (!dist_build) dist.add(b);
