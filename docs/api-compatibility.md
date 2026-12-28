@@ -224,6 +224,58 @@ is the scheduled wait interval, zero outside backoff. Pending entries
 remain distinct from `dropped`. Poll `/api/v2/log/main` for outage and
 recovery messages.
 
+### Active runtime warnings
+
+`GET /api/v2/varuna/warnings` returns a live snapshot of conditions that are
+active now. It requires a session (403 without one); other methods return 405.
+Unlike `/api/v2/log/main`, it never replays history and clears a condition as
+soon as the underlying state recovers. The response has `dns` (`backend` one
+of `varlink`, `c_ares` or `threadpool`, `binding_enforced`, `bind_device`,
+`bind_address`), `file_pool` (`open`, `limit`, `waiting`) and `warnings`, a
+list of objects with stable `code`, `severity` (`warning` or `critical`),
+`message` and `action`. Codes are `network_binding_unavailable`,
+`dns_binding_unenforced`, `webapi_listener_unavailable`,
+`log_output_degraded`, `log_outputs_failed`, `file_pool_pressure` and
+`torrents_in_error`. The snapshot omits tracker URLs, queried hostnames,
+passkeys and log paths. The error-torrent check reads session states only and
+does not build statistics or hash pieces.
+
+### Preview deleting torrents
+
+`POST /api/v2/varuna/torrents/delete/preview` accepts `hashes=<h1|h2|...>` or
+`hashes=all` and evaluates the whole selection without changing sessions,
+SQLite or disk. It returns `selected_count`, `blocked` (`hash`, `name`,
+`reason` for moving, unloadable, busy or metadata-less torrents),
+`will_delete` (`path`, `size`, `torrent_hash`, `torrent_name`),
+`will_delete_count`, `will_delete_bytes`, `will_keep` (`path`, `size`,
+`reason`, `other_owners` with `hash` and `name`), `will_keep_count` and
+`will_keep_bytes`. Shared files are kept while another unselected torrent owns
+them; selecting both owners makes a cross-seeded file exclusive. Moving and
+unloadable torrents are blocked conservatively, and restoring or unusable
+torrents make ownership unresolved (`restore_in_progress`,
+`unusable_torrents`, `ownership_unknown`). The returned arrays are capped at
+200 entries while the counts and byte sums cover the full selection. File
+ownership uses normalized manifest paths; actual deletion still runs the
+asynchronous directory alias scan on the ring and re-validates ownership
+before unlinking.
+
+### Move preview
+
+`POST /api/v2/varuna/torrents/move/preview` accepts `hashes=<hash>` (or
+`hash=<hash>`) and `location=<absolute-path>`. It requires one hash (400 for
+invalid selection or path, 404 for an unknown torrent) and returns `hash`,
+`name`, `source`, `destination`, `same_destination`, `file_count`,
+`total_bytes`, `can_move`, `reason`, `conflicts` and `shared_sources` (each
+with `path`, `size`, `reason` and `other_owners`), plus `conflict_count` and
+`shared_source_count`. Arrays are capped at 200 entries. Moving, loading,
+unfinished-move, checking and unloadable states are reported with `can_move`
+false and a stable reason. Destination conflicts are checked against other
+Varuna torrents' in-memory manifests, and shared cross-seeded source paths are
+listed with their other owners. Previews create no directories and touch no
+files; existing non-Varuna files at the destination are not probed on the
+event-loop thread and are still rejected atomically by the move job's
+no-replace publication during execution.
+
 ### Async file-move
 
 `setLocation` starts the same job and commits it by itself. This endpoint

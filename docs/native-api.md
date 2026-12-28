@@ -30,6 +30,13 @@ single entry, for example through a symlink to its parent directory. Resolve
 ownership by the entry that will be unlinked, and keep entries whose ownership
 cannot be determined.
 
+Implemented read-only endpoint: `POST /api/v2/varuna/torrents/delete/preview`
+evaluates the entire selection and reports blocked torrents and exclusive and
+shared paths with their other owners. It uses normalized manifest paths and
+keeps files conservatively while restoring, unusable, moving or unloadable
+torrents make ownership uncertain; the executing deletion still runs the
+asynchronous directory alias scan on the ring before unlinking.
+
 A client might ask to preview deletion of A and see that one unique subtitle
 will be removed and two paths used by B will be preserved. It can then choose
 to remove A and its unique data, remove A alone, or cancel. Revalidate the
@@ -51,7 +58,7 @@ an ordinary mutation response. Varuna already offers job IDs, progress,
 cancellation and commit as extensions. [qBittorrent location change](https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-%28qBittorrent-5.0%29#set-torrent-location).
 [Varuna move extensions](api-compatibility.md#async-file-move).
 
-A future move preview can show every source and destination, conflicts, and
+A move preview can show every source and destination, conflicts, and
 expected actions. Offer a different destination, or consider explicit reuse
 only after verifying the required torrent pieces, including pieces that span
 files. A move must never overwrite an existing destination implicitly. A
@@ -59,6 +66,12 @@ preview can go stale while the job is waiting or copying and another program
 creates the destination. Enforce the no-overwrite rule during publication as
 well. Retain source entries used by other torrents by copying or declining the
 move.
+
+Implemented read-only endpoint: `POST /api/v2/varuna/torrents/move/preview`
+checks the torrent state and manifest ownership for destination conflicts and
+shared cross-seeded sources, creates no directories and touches no files.
+Non-Varuna files already on disk are not probed on the event-loop thread; the
+move job's no-replace publication remains the enforcement point.
 
 Distinguish data safety from rollback. A same-filesystem rename changes a
 file's location without copying it. Across filesystems the job stages and
@@ -163,6 +176,12 @@ cleared a warning, or reconnected after a daemon restart.
   Removing the interface while a source address remains updates the warning.
   Removing both clears it. A failed change leaves the old condition intact.
   Clearing the warning does not establish that a VPN protects the connection.
+
+Implemented endpoint: `GET /api/v2/varuna/warnings` returns the live `dns` and
+`file_pool` snapshot and active `warnings` with stable codes, severities,
+messages and suggested actions. It is authenticated, has no history, and never
+includes queried hostnames, tracker URLs, passkeys or log paths. See
+[current compatibility and extensions](api-compatibility.md#active-runtime-warnings).
 
 ## Other candidates
 
