@@ -368,6 +368,10 @@ See `progress-reports/2026-04-25-stage2-event-loop-migration.md` for the Stage 2
 
 ## Next
 
+### WebAPI compatibility
+
+- **Upgrade compatibility baseline to qBittorrent 5.3.2**: bump `qbittorrent-nox` in `flake.lock` from `5.1.4` to `5.3.2`, run `zig build test-api-compat` and `zig build test-qbittorrent` against 5.3.2, adopt the 5.3.x response changes (login `204`, wrong password `401`, duplicate add `409`, tracker error fields, and per-torrent `share_limit_action` serialization), and raise `/api/v2/app/version` and `/api/v2/app/webapiVersion` together. See [DECISIONS.md](DECISIONS.md) and [docs/api-compatibility.md](docs/api-compatibility.md).
+
 ### Memory and locality
 
 - The [evaluation](perf/memory-locality.md) led to [measured changes](progress-reports/2026-12-26-locality-implementation.md) to packet slabs, metainfo ownership, WebAPI spills, piece tracking, file lookup, peer timers and send queues. The default uTP payload allocation starts at 8 MiB and can grow to 256 MiB. Upload and download admission use separate soft budgets.

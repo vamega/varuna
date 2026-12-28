@@ -15,6 +15,13 @@ Use [STATUS.md](STATUS.md) for the running list of completed work, next work, an
 
 ## Decision Entries
 
+### 2026-12-28 Target qBittorrent 5.3.2 for WebAPI compatibility
+
+The target comparison release for Varuna's qBittorrent-compatible WebAPI is now **qBittorrent 5.3.2** (the current latest release).
+
+- Keep reporting `v5.1.4` and WebAPI `2.11.4` until `flake.lock`'s `qbittorrent-nox` package, `zig build test-api-compat`, and the daemon's 5.3.x reply differences (such as login `204`, wrong password `401`, duplicate add `409`, tracker error fields, and per-torrent `share_limit_action` serialization) are upgraded and verified together.
+- Supersedes the follow-up target version noted in the 2026-12-23 `5.1.4` entry.
+
 ### 2026-12-28 Split formal verification across Lean 4, TLA+, and Z3 by tool strength
 
 Keep `formal/` organized into three complementary pillars inside `nix develop .#formal` instead of forcing one solver past its limits:
