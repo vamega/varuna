@@ -1,9 +1,9 @@
 # Apple silicon-only macOS support
 
-Removed x86_64-macos from the distribution target list and archives. A normal Zig build that explicitly selects x86_64-macos now stops with a message that names the supported Apple silicon target. Linux x86-64 and Arm64 distribution targets remain available.
+Removed `x86_64-macos` from the distribution target list and archives. An explicit `-Dtarget=x86_64-macos` selection returns a clear error directing users to `aarch64-macos` on Apple silicon. Linux x86-64 and Arm64 distribution targets remain available.
 
-Linux zig build verify keeps the aarch64-macos cross-typecheck. Native Mac verification uses its host architecture and kqueue checks, so it no longer spends a second target check on Intel macOS. Earlier Intel cross-build results remain dated historical evidence.
+Linux `zig build verify` keeps the `aarch64-macos` cross-typecheck. Native Mac verification uses its host architecture and kqueue checks, so it no longer schedules a separate Intel cross-typecheck. Earlier Intel cross-build results remain dated historical evidence.
+
+Key code references: `build/dist.zig:3` (distribution target enum), `build.zig:13` (explicit target rejection), and `src/automation/verify.zig:203` (Linux-only macOS cross-typecheck).
 
 What changed: build/dist.zig, build.zig, src/automation/verify.zig, docs/distribution.md, docs/macos-development.md, README.md, STATUS.md, and AGENTS.md.
-
-Follow-up: the Mac host verification and the normal dist build are still in progress.

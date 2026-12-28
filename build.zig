@@ -11,7 +11,7 @@ const test_binaries = @import("build/test_binaries.zig");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     if (target.result.os.tag == .macos and target.result.cpu.arch == .x86_64) {
-        std.log.err("Intel macOS (x86_64-macos) is not a supported Varuna target; use aarch64-macos on Apple silicon.", .{});
+        std.log.err("Intel macOS (x86_64-macos) is not a supported Varuna target. Use aarch64-macos on Apple silicon.", .{});
         std.process.exit(1);
     }
     const optimize = b.standardOptimizeOption(.{});
