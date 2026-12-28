@@ -5541,4 +5541,22 @@
         .old = "pub const client_version = version.bep10_client;",
         .new = "pub const client_version = \"varuna\";",
     },
+    .{
+        .name = "api-client-https-url-uses-http",
+        .file = "src/ctl/api_client.zig",
+        .old = "@tagName(self.scheme),",
+        .new = "\"http\",",
+    },
+    .{
+        .name = "api-client-drops-base-path",
+        .file = "src/ctl/api_client.zig",
+        .old = "const base = if (base_raw.len == 0) \"\" else try std.fmt.allocPrint(self.arena, \"/{s}\", .{base_raw});",
+        .new = "const base = if (true) \"\" else try std.fmt.allocPrint(self.arena, \"/{s}\", .{base_raw});",
+    },
+    .{
+        .name = "tls-custom-ca-file-not-loaded",
+        .file = "src/io/tls.zig",
+        .old = "        if (ca_file) |path| {\n            if (!loadVerifyFile(ctx, path)) return error.CertificateLoadFailed;\n            loaded = true;\n        }",
+        .new = "        if (ca_file) |_| {\n            loaded = true;\n        }",
+    },
 }

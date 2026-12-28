@@ -43,11 +43,20 @@ pub fn formBody(arena: std.mem.Allocator, fields: []const Field) ![]u8 {
     return out.toOwnedSlice();
 }
 
+pub const Scheme = enum { http, https };
+
 pub const Client = struct {
     /// Replies stay valid until the arena is freed.
     arena: std.mem.Allocator,
     host: []const u8,
     port: u16,
+    /// Defaults to plain HTTP, as used by the local daemon.
+    scheme: Scheme = .http,
+    /// Prefix of a reverse proxy, for example `/varuna`. Trailing and leading
+    /// slashes are normalized when the request URL is built.
+    base_path: []const u8 = "",
+    /// Optional CA bundle for HTTPS, loaded in addition to the default roots.
+    ca_file: ?[]const u8 = null,
     sid: ?[]const u8 = null,
     /// Null for the executor's default.
     max_response_size: ?usize = null,
@@ -67,15 +76,25 @@ pub const Client = struct {
         self.sid = sidFromSetCookie(response.headers) orelse return error.AuthenticationFailed;
     }
 
-    pub fn send(self: *Client, request: Request) !Reply {
+    fn requestUrl(self: *Client, path: []const u8) ![]const u8 {
         const is_ip6 = std.mem.indexOfScalar(u8, self.host, ':') != null;
-        const url = try std.fmt.allocPrint(self.arena, "http://{s}{s}{s}:{d}{s}", .{
+        const base_raw = std.mem.trim(u8, self.base_path, "/");
+        const base = if (base_raw.len == 0) "" else try std.fmt.allocPrint(self.arena, "/{s}", .{base_raw});
+        const slash = if (path.len == 0 or path[0] != '/') "/" else "";
+        return std.fmt.allocPrint(self.arena, "{s}://{s}{s}{s}:{d}{s}{s}{s}", .{
+            @tagName(self.scheme),
             if (is_ip6) "[" else "",
             self.host,
             if (is_ip6) "]" else "",
             self.port,
-            request.path,
+            base,
+            slash,
+            path,
         });
+    }
+
+    pub fn send(self: *Client, request: Request) !Reply {
+        const url = try self.requestUrl(request.path);
 
         var exchange = Exchange{ .arena = self.arena };
         var job = try HttpExecutor.Job.init(&exchange, Exchange.onComplete, try varuna.net.Url.parse(url));
@@ -91,6 +110,7 @@ pub const Client = struct {
         defer io.deinit();
         var config = HttpExecutor.Config{ .max_concurrent = 1, .max_per_host = 1 };
         if (self.max_response_size) |max| config.max_response_size = max;
+        if (self.scheme == .https) config.ca_file = self.ca_file;
         const executor = try HttpExecutor.create(self.arena, &io, config);
         defer {
             executor.destroy();
@@ -188,6 +208,48 @@ const TestServer = struct {
         return client.login("u", password);
     }
 };
+
+test "request URLs carry the scheme, port, base path and IPv6 brackets" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var secure = Client{
+        .arena = allocator,
+        .host = "box.example",
+        .port = 8443,
+        .scheme = .https,
+        .base_path = "/varuna/",
+    };
+    try testing.expectEqualStrings(
+        "https://box.example:8443/varuna/api/v2/sync/maindata?rid=7",
+        try secure.requestUrl("/api/v2/sync/maindata?rid=7"),
+    );
+
+    var plain = Client{ .arena = allocator, .host = "127.0.0.1", .port = 8080 };
+    try testing.expectEqualStrings(
+        "http://127.0.0.1:8080/api/v2/auth/login",
+        try plain.requestUrl("/api/v2/auth/login"),
+    );
+
+    var ipv6 = Client{
+        .arena = allocator,
+        .host = "::1",
+        .port = 443,
+        .scheme = .https,
+        .base_path = "varuna",
+    };
+    try testing.expectEqualStrings("https://[::1]:443/varuna/api", try ipv6.requestUrl("/api"));
+
+    var root_path = Client{
+        .arena = allocator,
+        .host = "box.example",
+        .port = 443,
+        .scheme = .https,
+        .base_path = "/",
+    };
+    try testing.expectEqualStrings("https://box.example:443/api", try root_path.requestUrl("/api"));
+}
 
 test "login escapes the password and stores the session id" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);

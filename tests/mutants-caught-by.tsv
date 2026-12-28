@@ -19,7 +19,9 @@ api-body-not-awaited	tests.all	rpc_server_sim_test.test.a request that comes dur
 api-client-asks-all-addresses	src.root	config.test.the WebAPI settings take one string or a list
 api-client-asks-the-first-address	src.root	config.test.the WebAPI settings take one string or a list
 api-client-closed-twice	tests.all	rpc_server_sim_test.test.nothing uses the server after deinit
+api-client-drops-base-path	src.ctl.root	api_client.test.request URLs carry the scheme, port, base path and IPv6 brackets
 api-client-freed-in-flight	src.root	rpc.server.test.api server handles request via io_uring
+api-client-https-url-uses-http	src.ctl.root	api_client.test.request URLs carry the scheme, port, base path and IPv6 brackets
 api-closing-slot-reused	tests.all	rpc_server_sim_test.test.a closing connection keeps its slot until the kernel is done
 api-device-only-means-loopback-address	src.root	rpc.listen_places.test.the WebAPI listens where both settings allow it
 api-device-setting-of-one-string-lost	src.root	config.test.the WebAPI settings take one string or a list
@@ -732,6 +734,7 @@ thread-for-each-start	tests.all	restore_test.test.many torrents come back a few 
 threadpool-ignores-bound-device	src.root	io.dns_threadpool.test.threadpool refuses new system lookups after a live Linux device binding
 tls-address-not-checked	src.root	io.tls.test.a server must have a certificate for the name or address in the URL
 tls-allows-nul-hostname	src.root	io.tls.test.a name that BoringSSL would read as another one is refused
+tls-custom-ca-file-not-loaded	src.root	io.tls.test.a custom CA bundle file is trusted, but the name is still checked
 tls-name-not-checked	src.root	io.tls.test.a server must have a certificate for the name or address in the URL
 torrent-file-ends-with-newline	tests.all	bep52_torrents_test.test.v2 and hybrid torrents load or fail as in libtorrent
 torrent-id-used-again	src.root	io.event_loop.test.event loop supports high torrent counts with hashed lookup and slot reuse
