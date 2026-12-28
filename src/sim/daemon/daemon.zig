@@ -115,6 +115,7 @@ pub const Daemon = struct {
             task.beginTurn("one pass of the main loop", turn_limit);
             if (p.main_loop.beginDrain()) w.log("{s}: draining", .{self.host.name});
             p.main_loop.tick();
+            if (observeTick) |f| f(self);
             w.now += w.between(5 * World.us, 200 * World.us);
             // The flag is global, and other daemons share it.
             if (varuna.io.signal.isShutdownRequested()) {
@@ -261,6 +262,9 @@ pub const Daemon = struct {
 };
 
 var by_host: [16]?*Daemon = @splat(null);
+
+/// Called after every pass of the main loop, for the simulator's own records.
+pub var observeTick: ?*const fn (*Daemon) void = null;
 
 fn current() *Daemon {
     const host = (World.world.task orelse @panic("a daemon runs outside its thread")).host;

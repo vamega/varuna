@@ -99,8 +99,12 @@ const Entry = struct {
     next_path: []const u8 = "",
     /// The last time the disk failed for one of its files.
     disk_error_at: u64 = 0,
-    /// The last time the user started it.
+    /// The last time the user started it, as far as an answer confirmed.
     resumed_at: u64 = 0,
+    /// The value `resumed_at` had before the latest start request, kept until
+    /// the request is answered. A kill that loses the request, or the saved
+    /// state, must not expect the start to have taken effect.
+    resumed_before: ?u64 = null,
     /// Since when no write worked.
     writes_fail_since: u64 = 0,
     stopped_by_disk: bool = false,
@@ -174,6 +178,11 @@ pub const Run = struct {
     crafted: std.ArrayList(Crafted) = .empty,
     /// Of torrents that the model does not know: their states, to see a change.
     strangers: []u64,
+    /// Event-time slot summary of each daemon: what each torrent takes from the
+    /// queue, whether it is finished, and the queue limits. A change means a
+    /// place may have come free even if the next poll does not see it.
+    slot_hashes: []u64,
+    slot_known: []bool,
     polling: bool = true,
     last_silence: u64 = 0,
     /// Since when every tracker request gets an answer.
@@ -233,6 +242,8 @@ pub const Run = struct {
             .hostile = r.boolean(),
             .bad_disks = !quiet and r.boolean(),
             .strangers = undefined,
+            .slot_hashes = undefined,
+            .slot_known = undefined,
             .restart_at = undefined,
             .stop_by = undefined,
         };
@@ -243,6 +254,11 @@ pub const Run = struct {
         self.stop_by = alloc(?u64, self.daemons.len);
         self.strangers = alloc(u64, self.daemons.len);
         @memset(self.strangers, 0);
+        self.slot_hashes = alloc(u64, self.daemons.len);
+        @memset(self.slot_hashes, 0);
+        self.slot_known = alloc(bool, self.daemons.len);
+        @memset(self.slot_known, false);
+        daemon_mod.observeTick = observeTick;
         @memset(self.restart_at, null);
         @memset(self.stop_by, null);
         var rumour: seed_mod.Rumour = .{ 10, 0, 5, 1, 0, 0 };
@@ -432,8 +448,16 @@ pub const Run = struct {
             if (unanswered) |at| if (e.changed >= at) {
                 e.unsure = true;
             };
-            if (e.unsure) @memset(e.kept, false);
-            if (e.unsure) w.count(.unsure_restarts);
+            if (e.unsure) {
+                // The daemon may not have seen the start request, or may not
+                // have saved it. Do not use its grace for the disk error.
+                if (e.resumed_before) |before| {
+                    e.resumed_at = before;
+                    e.resumed_before = null;
+                }
+                @memset(e.kept, false);
+                w.count(.unsure_restarts);
+            }
         }
     }
 
@@ -572,7 +596,13 @@ pub const Run = struct {
                 if (!e.present) return;
                 self.said(i, "{s} resumes {s}", .{ d.host.name, if (all) "all" else t.name });
                 self.change(di, ti, all, .@"resume");
-                client.post("/api/v2/torrents/resume", "hashes={s}", .{hash});
+                client.call(.{
+                    .method = "POST",
+                    .path = "/api/v2/torrents/resume",
+                    .body = std.fmt.allocPrint(gpa, "hashes={s}", .{hash}) catch @panic("OOM"),
+                    .ctx = if (all) null else e,
+                    .done = resumeAnswered,
+                });
                 w.count(.resumes);
             },
             .delete => {
@@ -702,7 +732,13 @@ pub const Run = struct {
                 // Such a limit may have stopped a torrent before it was undone.
                 if (limits_seeding) for (self.entries[di], self.torrents, 0..) |*x, other, k| if (x.present and !x.paused) {
                     self.change(di, k, false, .@"resume");
-                    client.post("/api/v2/torrents/resume", "hashes={s}", .{&other.hex});
+                    client.call(.{
+                        .method = "POST",
+                        .path = "/api/v2/torrents/resume",
+                        .body = std.fmt.allocPrint(gpa, "hashes={s}", .{&other.hex}) catch @panic("OOM"),
+                        .ctx = x,
+                        .done = resumeAnswered,
+                    });
                 };
                 if (e.present) hostile.undoFiles(client, t);
             },
@@ -912,6 +948,11 @@ pub const Run = struct {
             if (what != .reannounce and !(what == .@"resume" and !e.paused)) e.disturbed = true;
             e.announces.clearRetainingCapacity();
             e.active_since = null;
+            if (what == .@"resume") {
+                e.resumed_before = e.resumed_at;
+            } else {
+                e.resumed_before = null;
+            }
             switch (what) {
                 .pause => {
                     if (!e.paused) e.left_at = self.world.now;
@@ -920,7 +961,8 @@ pub const Run = struct {
                 .@"resume" => {
                     e.paused = false;
                     e.left_at = null;
-                    e.resumed_at = self.world.now;
+                    // `resumed_at` waits for the answer: a request that the
+                    // kill lost must not give the disk error a new grace.
                     e.writes_fail_since = 0;
                     e.stopped_by_disk = false;
                 },
@@ -943,6 +985,51 @@ pub const Run = struct {
     }
 
     const Request = struct { run: *Run, entry: *Entry, path: []const u8 };
+
+    fn resumeAnswered(client: *Client, call: client_mod.Call, status: u16, _: []const u8) void {
+        if (status >= 300) return;
+        const self = run_state;
+        if (call.ctx) |ctx| {
+            const e: *Entry = @ptrCast(@alignCast(ctx));
+            e.resumed_at = client.world.now;
+        } else {
+            for (self.entries[client.daemon.index]) |*e| if (e.present and !e.paused) {
+                e.resumed_at = client.world.now;
+            };
+        }
+    }
+
+    /// A daemon finished a pass of its main loop. Record what takes a queue
+    /// place at this moment, so a completion or a stopped torrent between two
+    /// polls resets the queue movement count even when both polls look the same.
+    fn observeTick(d: *Daemon) void {
+        const self = run_state;
+        const p = d.program orelse return;
+        const di = d.index;
+        const Wyhash = std.hash.Wyhash;
+        var h: u64 = 0;
+        var it = p.sessions.sessions.iterator();
+        while (it.next()) |entry| {
+            const session = entry.value_ptr.*;
+            const kind: u8 = if (session.force_start) 0 else switch (session.state) {
+                .paused, .stopped => if (session.resume_after_move) (if (session.isFinished()) 5 else 4) else 1,
+                .@"error" => 1,
+                .checking => 2,
+                .metadata_fetching => if (session.isFinished()) 9 else 8,
+                .downloading, .seeding, .queued => if (session.isFinished()) 5 else 4,
+            };
+            h = Wyhash.hash(h, entry.key_ptr.*);
+            h = Wyhash.hash(h, &[_]u8{kind});
+        }
+        const cfg = p.sessions.queue_manager.config;
+        h = Wyhash.hash(h, std.mem.asBytes(&cfg.enabled));
+        h = Wyhash.hash(h, std.mem.asBytes(&cfg.max_active_downloads));
+        h = Wyhash.hash(h, std.mem.asBytes(&cfg.max_active_uploads));
+        h = Wyhash.hash(h, std.mem.asBytes(&cfg.max_active_torrents));
+        if (self.slot_known[di] and self.slot_hashes[di] != h) self.forgetFlips(di);
+        self.slot_hashes[di] = h;
+        self.slot_known[di] = true;
+    }
 
     fn moveAnswered(_: *Client, call: client_mod.Call, status: u16, _: []const u8) void {
         const req: *Request = @ptrCast(@alignCast(call.ctx.?));
@@ -975,6 +1062,7 @@ pub const Run = struct {
         e.category = "";
         e.disk_error_at = 0;
         e.resumed_at = self.world.now;
+        e.resumed_before = null;
         e.writes_fail_since = 0;
         e.stopped_by_disk = false;
         // Sooner or later the memory of the files is needed for something else.
@@ -1661,7 +1749,7 @@ pub const Run = struct {
             } else false;
             if (any) {
                 self.change(i, 0, true, .@"resume");
-                c.post("/api/v2/torrents/resume", "hashes=all", .{});
+                c.call(.{ .method = "POST", .path = "/api/v2/torrents/resume", .body = "hashes=all", .done = resumeAnswered });
             }
         }
         // After failures a daemon waits longer before each announce, at most 30
