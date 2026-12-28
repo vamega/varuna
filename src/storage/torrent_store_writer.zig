@@ -107,7 +107,9 @@ pub const TorrentStoreWriter = struct {
         assert(!self.stopping);
         if (self.waiting.arena.queryCapacity() >= self.options.backlog_bytes_max) return error.StoreBacklogFull;
         const arena = self.waiting.arena.allocator();
-        try self.waiting.changes.append(arena, try clone(arena, change));
+        const slot = try self.waiting.changes.addOne(arena);
+        errdefer _ = self.waiting.changes.pop();
+        try cloneInto(arena, slot, &change);
         self.submitted += 1;
         self.changed.broadcast();
         return self.submitted;
@@ -278,25 +280,36 @@ test "a rejected store ticket cannot appear saved after allocation failure" {
     try std.testing.expectEqual(@as(u64, 1), writer.unrecorded_rejections);
 }
 
-/// Copy a value with everything that it points to.
-fn clone(arena: std.mem.Allocator, value: anytype) error{OutOfMemory}!@TypeOf(value) {
-    const T = @TypeOf(value);
+/// Copy a value with everything that it points to directly into `dest`,
+/// avoiding multi-KiB stack copies of large structs like `TorrentRecord`.
+fn cloneInto(arena: std.mem.Allocator, dest: anytype, src: anytype) error{OutOfMemory}!void {
+    const T = @TypeOf(dest.*);
     switch (@typeInfo(T)) {
         .pointer => |pointer| {
             comptime assert(pointer.size == .slice);
-            const copy = try arena.alloc(pointer.child, value.len);
-            for (copy, value) |*to, from| to.* = try clone(arena, from);
-            return copy;
+            const copy = try arena.alloc(pointer.child, src.*.len);
+            for (copy, src.*) |*to, *from| try cloneInto(arena, to, from);
+            dest.* = copy;
         },
-        .optional => return if (value) |v| try clone(arena, v) else null,
+        .optional => {
+            if (src.*) |*v| {
+                dest.* = @as(@typeInfo(T).optional.child, undefined);
+                try cloneInto(arena, &dest.*.?, v);
+            } else {
+                dest.* = null;
+            }
+        },
         .@"struct" => |info| {
-            var copy = value;
-            inline for (info.field_names) |name| @field(copy, name) = try clone(arena, @field(value, name));
-            return copy;
+            inline for (info.field_names) |name| {
+                try cloneInto(arena, &@field(dest.*, name), &@field(src.*, name));
+            }
         },
-        .@"union" => switch (value) {
-            inline else => |payload, tag| return @unionInit(T, @tagName(tag), try clone(arena, payload)),
+        .@"union" => switch (src.*) {
+            inline else => |*payload, tag| {
+                dest.* = @unionInit(T, @tagName(tag), undefined);
+                try cloneInto(arena, &@field(dest.*, @tagName(tag)), payload);
+            },
         },
-        else => return value,
+        else => dest.* = src.*,
     }
 }

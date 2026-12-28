@@ -105,16 +105,26 @@ test "c-ares io_uring honors the Varuna timeout while the nameserver stays silen
 }
 
 test "c-ares io_uring falls back to TCP when the UDP answer is truncated" {
+    // UDP port 0 does not reserve the same TCP port; retry if a parallel test
+    // already holds that TCP port on loopback.
     var h: Harness = undefined;
-    try h.init(null, 3000);
-    defer h.deinit();
-
     var address: net.Address = .initIp4(.{ 127, 0, 0, 1 }, 0);
-    var address_len = address.getOsSockLen();
-    try posix.getsockname(h.server, &address.any, &address_len);
-    const listener = try posix.socket(posix.AF.INET, posix.SOCK.STREAM | posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK, 0);
+    const listener: posix.fd_t = bind_pair: for (0..16) |_| {
+        try h.init(null, 3000);
+        address = .initIp4(.{ 127, 0, 0, 1 }, 0);
+        var address_len = address.getOsSockLen();
+        try posix.getsockname(h.server, &address.any, &address_len);
+        const fd = try posix.socket(posix.AF.INET, posix.SOCK.STREAM | posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK, 0);
+        posix.bind(fd, &address.any, address_len) catch |err| {
+            posix.close(fd);
+            h.deinit();
+            if (err == error.AddressInUse) continue;
+            return err;
+        };
+        break :bind_pair fd;
+    } else return error.AddressInUse;
+    defer h.deinit();
     defer posix.close(listener);
-    try posix.bind(listener, &address.any, address_len);
     try posix.listen(listener, 8);
     var stream: ?posix.fd_t = null;
     defer if (stream) |fd| posix.close(fd);
