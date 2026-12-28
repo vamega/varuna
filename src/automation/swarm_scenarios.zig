@@ -44,7 +44,14 @@ const bindings = blk: {
     break :blk list;
 };
 
-const scenarios = bindings ++ [_]Scenario{
+// The upload and download speed-limit checks are independent, so `verify`
+// schedules them as separate checks. `limits` remains an alias for both.
+const limits = [_]Scenario{
+    .{ .name = "limits-upload", .run = runLimitsUpload },
+    .{ .name = "limits-download", .run = runLimitsDownload },
+};
+
+const scenarios = bindings ++ limits ++ [_]Scenario{
     .{ .name = "churn", .run = runChurn },
     .{
         .name = "goodbye",
@@ -69,10 +76,6 @@ const scenarios = bindings ++ [_]Scenario{
         .run = runTorrentList,
     },
     .{
-        .name = "limits",
-        .run = runLimits,
-    },
-    .{
         .name = "empty-file",
         .run = runEmptyFile,
     },
@@ -94,18 +97,29 @@ pub fn checkList(shell: *Shell) ![]checks.Check {
 /// Runs the named scenarios in this process, or all of them as parallel checks.
 pub fn run(shell: *Shell, args: []const []const u8) !void {
     const all_bindings = harness.argsContain(args, "bind-settings");
-    if (args.len == 0 or (args.len == 1 and all_bindings)) {
+    const all_limits = harness.argsContain(args, "limits");
+    if (args.len == 0 or (args.len == 1 and (all_bindings or all_limits))) {
         const list = try checkList(shell);
-        const selected = if (all_bindings) list[0..bindings.len] else list;
-        return try checks.run(shell, if (all_bindings) "network binding" else "transfers between daemons", selected, .{
-            .log_dir = try checks.newLogDir(shell, if (all_bindings) "bind-settings" else "scenarios"),
-            .jobs = try shell.envInt(usize, "JOBS", 6),
-        });
+        const selected = if (all_bindings)
+            list[0..bindings.len]
+        else if (all_limits)
+            list[bindings.len .. bindings.len + limits.len]
+        else
+            list;
+        return try checks.run(
+            shell,
+            if (all_bindings) "network binding" else if (all_limits) "speed limits" else "transfers between daemons",
+            selected,
+            .{
+                .log_dir = try checks.newLogDir(shell, if (all_bindings) "bind-settings" else if (all_limits) "limits" else "scenarios"),
+                .jobs = try shell.envInt(usize, "JOBS", 6),
+            },
+        );
     }
     const chosen_dir = shell.envOpt("WORK_DIR");
     const work_dir = chosen_dir orelse try shell.createTempDir("varuna-scenarios");
     for (args) |arg| {
-        if (std.mem.eql(u8, arg, "bind-settings")) continue;
+        if (std.mem.eql(u8, arg, "bind-settings") or std.mem.eql(u8, arg, "limits")) continue;
         for (scenarios) |scenario| {
             if (std.mem.eql(u8, arg, scenario.name)) break;
         } else {
@@ -114,7 +128,9 @@ pub fn run(shell: *Shell, args: []const []const u8) !void {
         }
     }
     for (scenarios, 0..) |scenario, i| {
-        if (!(all_bindings and i < bindings.len) and !harness.argsContain(args, scenario.name)) continue;
+        const in_bindings = all_bindings and i < bindings.len;
+        const in_limits = all_limits and i >= bindings.len and i < bindings.len + limits.len;
+        if (!in_bindings and !in_limits and !harness.argsContain(args, scenario.name)) continue;
         printReport("--- scenario {s} ---\n", .{scenario.name});
         const start = Shell.nowSeconds();
         const dir = try shell.path(&.{ work_dir, scenario.name });
@@ -376,31 +392,37 @@ fn runTorrentList(shell: *Shell, dir: []const u8) !void {
 }
 
 /// Speed limits slow a transfer down to about the limit, for either side.
-fn runLimits(shell: *Shell, dir: []const u8) !void {
+fn runLimitsUpload(shell: *Shell, dir: []const u8) !void {
+    try runLimitSide(shell, dir, true);
+}
+
+fn runLimitsDownload(shell: *Shell, dir: []const u8) !void {
+    try runLimitSide(shell, dir, false);
+}
+
+fn runLimitSide(shell: *Shell, dir: []const u8, upload: bool) !void {
     const fixture = try Fixture.create(shell, dir, unused_tracker, 6);
     // So low that a busy machine without a limiter is still far faster.
     const limit = 2 * mib;
     // A limiter may send one second's worth at once.
     const fastest = @as(f64, @floatFromInt(Fixture.total_size - limit)) / limit;
-    for ([_][]const u8{ "upload", "download" }, 0..) |side, i| {
-        const limit_upload = i == 0;
-        var seeder: Node = try .create(shell, dir, try shell.fmt("{s}-seeder", .{side}), fixture, .{ .has = .everything, .bind_address = "127.0.0.1", .disable_trackers = true, .upload_limit = if (limit_upload) limit else 0 });
-        defer seeder.stop();
-        var leecher: Node = try .create(shell, dir, try shell.fmt("{s}-leecher", .{side}), fixture, .{ .bind_address = "127.0.0.1", .disable_trackers = true, .download_limit = if (limit_upload) 0 else limit });
-        defer leecher.stop();
-        try seeder.start();
-        try seeder.addAndCheck(fixture, 1);
-        try leecher.start();
-        try leecher.add(fixture);
-        try leecher.waitUntilActive();
-        const start = Shell.nowSeconds();
-        try leecher.connectTo(&seeder);
-        try leecher.waitForProgress(1, 60);
-        const seconds = Shell.nowSeconds() - start;
-        try fixture.expectIn(shell, leecher.data_dir);
-        printReport("{s} limit: took {d:.2} s, expected at least {d:.2} s\n", .{ side, seconds, fastest });
-        if (seconds < fastest * 0.8) return error.SpeedLimitIgnored;
-    }
+    const side = if (upload) "upload" else "download";
+    var seeder: Node = try .create(shell, dir, try shell.fmt("{s}-seeder", .{side}), fixture, .{ .has = .everything, .bind_address = "127.0.0.1", .disable_trackers = true, .upload_limit = if (upload) limit else 0 });
+    defer seeder.stop();
+    var leecher: Node = try .create(shell, dir, try shell.fmt("{s}-leecher", .{side}), fixture, .{ .bind_address = "127.0.0.1", .disable_trackers = true, .download_limit = if (upload) 0 else limit });
+    defer leecher.stop();
+    try seeder.start();
+    try seeder.addAndCheck(fixture, 1);
+    try leecher.start();
+    try leecher.add(fixture);
+    try leecher.waitUntilActive();
+    const start = Shell.nowSeconds();
+    try leecher.connectTo(&seeder);
+    try leecher.waitForProgress(1, 60);
+    const seconds = Shell.nowSeconds() - start;
+    try fixture.expectIn(shell, leecher.data_dir);
+    printReport("{s} limit: took {d:.2} s, expected at least {d:.2} s\n", .{ side, seconds, fastest });
+    if (seconds < fastest * 0.8) return error.SpeedLimitIgnored;
 }
 
 /// A torrent may contain empty files.
