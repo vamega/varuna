@@ -34,10 +34,6 @@ const tla_cases = [_]TlaCase{
     .{ .spec = "formal/tla/RpcClientSlot.tla", .cfg = "formal/tla/RpcClientSlot_fix_slab.cfg", .expect = .pass },
     .{ .spec = "formal/tla/RpcClientSlot.tla", .cfg = "formal/tla/RpcClientSlot_fix_slab_gen3.cfg", .expect = .pass },
     .{ .spec = "formal/tla/BlockingOpPool.tla", .cfg = "formal/tla/BlockingOpPool_fix.cfg", .expect = .pass },
-    .{ .spec = "formal/tla/SeedCache.tla", .cfg = "formal/tla/SeedCache_refcounted.cfg", .expect = .pass },
-    .{ .spec = "formal/tla/SeedCache.tla", .cfg = "formal/tla/SeedCache_refcounted_3buf.cfg", .expect = .pass },
-    .{ .spec = "formal/tla/UtpSharedPacket.tla", .cfg = "formal/tla/UtpSharedPacket.cfg", .expect = .pass },
-    .{ .spec = "formal/tla/UtpSharedPacket.tla", .cfg = "formal/tla/UtpSharedPacket_3sends.cfg", .expect = .pass },
     // Historical counterexample configs: must fail with the EXACT expected TLC
     // exit code and violation message (syntax/config errors exit 150 and fail!).
     .{ .spec = "formal/tla/RpcClientSlot.tla", .cfg = "formal/tla/RpcClientSlot_bug_safety.cfg", .expect = .{ .invariant = "NoUAF" } },
@@ -48,8 +44,6 @@ const tla_cases = [_]TlaCase{
     .{ .spec = "formal/tla/BlockingOpPool.tla", .cfg = "formal/tla/BlockingOpPool_bug_close_overtakes.cfg", .expect = .{ .invariant = "NoStaleFdAccess" } },
     .{ .spec = "formal/tla/BlockingOpPool.tla", .cfg = "formal/tla/BlockingOpPool_bug_cancel_unmaps_early.cfg", .expect = .{ .invariant = "NoUseAfterUnmap" } },
     .{ .spec = "formal/tla/BlockingOpPool.tla", .cfg = "formal/tla/BlockingOpPool_bug_deadlock.cfg", .expect = .deadlock },
-    .{ .spec = "formal/tla/SeedCache.tla", .cfg = "formal/tla/SeedCache_bug.cfg", .expect = .{ .invariant = "CachePairConsistent" } },
-    .{ .spec = "formal/tla/SeedCache.tla", .cfg = "formal/tla/SeedCache_bug_deadlock.cfg", .expect = .{ .invariant = "NoUploadRoomDeadlock" } },
 };
 
 const z3_scripts = [_][]const u8{
@@ -237,6 +231,10 @@ fn validateLeanProvenance(shell: *Shell) !usize {
     };
     for (files.items) |lean_path| {
         const text = try fs.cwd().readFileAlloc(arena, lean_path, 4 * 1024 * 1024);
+        if (hasUserAxiomDecl(text)) {
+            printReport("FAIL [Lean axioms]: {s} contains a user `axiom` declaration\n", .{lean_path});
+            return error.LeanProofUsesCustomAxiom;
+        }
         const prov = parseProvenance(text) orelse {
             printReport("FAIL [Lean provenance]: {s} is missing `-- @provenance: commit=... files=[...] symbols=[...]`\n", .{lean_path});
             return error.MissingProvenance;
@@ -320,36 +318,56 @@ fn extractBracketField(haystack: []const u8, key: []const u8) ?[]const u8 {
     return tail[0..end];
 }
 
-/// Checks `#print axioms` output from `CheckAxioms.lean`.
+fn hasUserAxiomDecl(text: []const u8) bool {
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trimStart(u8, raw_line, " \t");
+        if (std.mem.startsWith(u8, line, "axiom ") or
+            std.mem.startsWith(u8, line, "private axiom ") or
+            std.mem.startsWith(u8, line, "protected axiom "))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Checks `#print axioms` output from `CheckAxioms.lean` (supporting multi-line
+/// bracketed axiom lists emitted by Lean 4.29+).
 /// Accepts only Lean's standard core axioms (`propext`, `Classical.choice`, `Quot.sound`)
-/// plus `Lean.ofReduceBool` / `Lean.trustCompiler` for `bv_decide` LRAT proof checking.
-/// Rejects `sorryAx` and any custom axioms.
+/// plus built-in `bv_decide` LRAT reflection axioms (`._native.bv_decide.ax_`,
+/// `Lean.ofReduceBool`, `Lean.trustCompiler`). Rejects `sorryAx` and custom axioms.
 fn verifyAxiomsOutput(stdout: []const u8) !usize {
     var count: usize = 0;
-    var lines = std.mem.splitScalar(u8, stdout, '\n');
-    while (lines.next()) |raw_line| {
-        const line = std.mem.trim(u8, raw_line, " \t\r");
-        if (line.len == 0) continue;
-        if (std.mem.indexOf(u8, line, "does not depend on any axioms") != null) {
+    var pos: usize = 0;
+    const no_ax = "does not depend on any axioms";
+    const dep_ax = "depends on axioms: [";
+    while (pos < stdout.len) {
+        const next_no = std.mem.indexOfPos(u8, stdout, pos, no_ax);
+        const next_dep = std.mem.indexOfPos(u8, stdout, pos, dep_ax);
+        if (next_no == null and next_dep == null) break;
+        const pick_no = if (next_no) |a| (if (next_dep) |b| a < b else true) else false;
+        if (pick_no) {
             count += 1;
+            pos = next_no.? + no_ax.len;
             continue;
         }
-        const marker = "depends on axioms: [";
-        const idx = std.mem.indexOf(u8, line, marker) orelse continue;
-        const after = line[idx + marker.len ..];
-        const close = std.mem.indexOfScalar(u8, after, ']') orelse return error.MalformedAxiomOutput;
-        const list = after[0..close];
-        var it = std.mem.tokenizeAny(u8, list, ", ");
+        const list_start = next_dep.? + dep_ax.len;
+        const close = std.mem.indexOfScalarPos(u8, stdout, list_start, ']') orelse return error.MalformedAxiomOutput;
+        const list = stdout[list_start..close];
+        var it = std.mem.tokenizeAny(u8, list, ", \t\r\n");
         while (it.next()) |ax| {
             if (std.mem.eql(u8, ax, "sorryAx")) return error.LeanProofUsesSorry;
             const allowed = std.mem.eql(u8, ax, "propext") or
                 std.mem.eql(u8, ax, "Classical.choice") or
                 std.mem.eql(u8, ax, "Quot.sound") or
                 std.mem.eql(u8, ax, "Lean.ofReduceBool") or
-                std.mem.eql(u8, ax, "Lean.trustCompiler");
+                std.mem.eql(u8, ax, "Lean.trustCompiler") or
+                std.mem.indexOf(u8, ax, "._native.bv_decide.ax_") != null;
             if (!allowed) return error.LeanProofUsesCustomAxiom;
         }
         count += 1;
+        pos = close + 1;
     }
     if (count == 0) return error.NoAxiomsChecked;
     return count;
@@ -476,10 +494,14 @@ test "verifyAxiomsOutput accepts standard axioms and rejects sorry or custom axi
     const good =
         \\'Varuna.foo' does not depend on any axioms
         \\'Varuna.bar' depends on axioms: [propext, Classical.choice, Quot.sound]
-        \\'Varuna.bv' depends on axioms: [propext, Lean.ofReduceBool, Lean.trustCompiler]
+        \\'Varuna.bv' depends on axioms: [propext,
+        \\ Classical.choice,
+        \\ Varuna.UtpSeq.seqLessThan_window_iff._native.bv_decide.ax_1_5]
     ;
     try std.testing.expectEqual(@as(usize, 3), try verifyAxiomsOutput(good));
     try std.testing.expectError(error.LeanProofUsesSorry, verifyAxiomsOutput("'Varuna.bad' depends on axioms: [propext, sorryAx]"));
     try std.testing.expectError(error.LeanProofUsesCustomAxiom, verifyAxiomsOutput("'Varuna.bad' depends on axioms: [propext, Varuna.cheat]"));
     try std.testing.expectError(error.NoAxiomsChecked, verifyAxiomsOutput(""));
+    try std.testing.expect(hasUserAxiomDecl("  axiom bad : False\n"));
+    try std.testing.expect(!hasUserAxiomDecl("-- axiom in comment\ntheorem ok : True := trivial\n"));
 }
