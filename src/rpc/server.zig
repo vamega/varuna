@@ -950,6 +950,10 @@ pub const ApiClient = struct {
     /// A `closing` slot has no socket any more, but the backend still uses its
     /// operations and buffers, so it takes no new client.
     const State = enum { free, open, closing };
+
+    pub fn occupied(self: *const ApiClient) bool {
+        return self.state != .free;
+    }
 };
 
 const ParsedRequest = struct {

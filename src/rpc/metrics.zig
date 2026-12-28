@@ -207,7 +207,7 @@ fn webApi(w: *Writer, api: anytype) Error!void {
     var spills: u64 = 0;
     var refused: u64 = 0;
     for (&api.clients) |*client| {
-        if (client.fd >= 0) clients += 1;
+        if (client.occupied()) clients += 1;
         if (client.request_arena) |*arena| {
             reserved += arena.slabCapacity();
             spills +|= arena.spills;
