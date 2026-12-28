@@ -265,13 +265,17 @@ fn formatAddress(addr: net.Address, buf: *[46]u8) ?[]const u8 {
         },
         posix.AF.INET6 => blk: {
             const ip6 = @as(*const posix.sockaddr.in6, @ptrCast(@alignCast(&addr.any)));
-            // `{f}` invokes `Ip6Address.format` and produces "[2001:db8::]:0".
-            // `{any}` (the previous spec) falls back to Zig's generic
-            // struct dump in 0.15.2, e.g. ".{ .sa = .{ .family = 10, ... } }",
-            // which overflows the 46-byte buffer and silently drops every
-            // IPv6 node from persistence. Surfaced by the previously-dark
-            // "DhtPersistence format IPv6 address" test.
-            break :blk std.fmt.bufPrint(buf, "{f}", .{net.Ip6Address.init(ip6.addr, 0, 0, 0)}) catch null;
+            // `Ip6Address.format` wraps the address in brackets and appends
+            // the port (e.g. "[2001:db8::]:0"), but `loadNodes` parses with
+            // `Ip6Address.parse`, which rejects the brackets and the `:0`.
+            // Format the bare canonical address through `Unresolved`, which
+            // writes a plain compressed IPv6 string ("2001:db8::") that
+            // `parse` accepts back, matching IPv4's bare dotted-quad format.
+            const bare: std.Io.net.Ip6Address.Unresolved = .{
+                .bytes = ip6.addr,
+                .interface_name = null,
+            };
+            break :blk std.fmt.bufPrint(buf, "{f}", .{bare}) catch null;
         },
         else => null,
     };
@@ -290,7 +294,69 @@ test "DhtPersistence format IPv6 address" {
     const addr = net.Address.initIp6(.{ 0x20, 0x01, 0x0d, 0xb8 } ++ (@as([12]u8, @splat(0))), 6881, 0, 0);
     const result = formatAddress(addr, &buf);
     try std.testing.expect(result != null);
-    try std.testing.expect(std.mem.indexOf(u8, result.?, "2001:db8") != null);
+    // Bare canonical form: no brackets, no appended `:port`.
+    try std.testing.expectEqualStrings("2001:db8::", result.?);
+}
+
+test "DhtPersistence IPv6 addresses survive a save and load" {
+    var db: ?*sqlite.Db = null;
+    try std.testing.expectEqual(
+        sqlite.SQLITE_OK,
+        sqlite.sqlite3_open_v2(
+            ":memory:",
+            &db,
+            sqlite.SQLITE_OPEN_READWRITE | sqlite.SQLITE_OPEN_CREATE | sqlite.SQLITE_OPEN_FULLMUTEX,
+            null,
+        ),
+    );
+    defer _ = sqlite.sqlite3_close(db.?);
+
+    var persistence = try DhtPersistence.init(db.?);
+    defer persistence.deinit();
+
+    // A compressed form, a full form, and a form with trailing zero groups.
+    const compressed: NodeId = @splat(1);
+    const full: NodeId = @splat(2);
+    const trailing: NodeId = @splat(3);
+    const nodes = [_]NodeInfo{
+        .{
+            .id = compressed,
+            .address = net.Address.initIp6(.{ 0x20, 0x01, 0x0d, 0xb8 } ++ (@as([12]u8, @splat(0))), 6881, 0, 0),
+            .last_seen = 42,
+            .ever_responded = true,
+        },
+        .{
+            .id = full,
+            // 2001:db8:0:1:2:3:4:5 in full form (no zero run to compress).
+            .address = net.Address.initIp6(.{ 0x20, 0x01, 0x0d, 0xb8, 0x00, 0x00, 0x00, 0x01, 0x00, 0x02, 0x00, 0x03, 0x00, 0x04, 0x00, 0x05 }, 61680, 0, 0),
+            .last_seen = 43,
+            .ever_responded = true,
+        },
+        .{
+            .id = trailing,
+            // ::1 with the port in the last address byte group slot.
+            .address = net.Address.initIp6(@as([15]u8, @splat(0)) ++ .{1}, 65535, 0, 0),
+            .last_seen = 44,
+            .ever_responded = true,
+        },
+    };
+
+    try persistence.saveNodes(&nodes);
+    const loaded = try persistence.loadNodes(std.testing.allocator);
+    defer std.testing.allocator.free(loaded);
+    try std.testing.expectEqual(@as(usize, 3), loaded.len);
+
+    for (loaded) |node| {
+        const expected = switch (node.id[0]) {
+            1 => nodes[0].address,
+            2 => nodes[1].address,
+            3 => nodes[2].address,
+            else => return error.TestUnexpectedResult,
+        };
+        // The address bytes and the port both survive the round-trip.
+        try std.testing.expect(net.Address.eql(node.address, expected));
+        try std.testing.expectEqual(expected.getPort(), node.address.getPort());
+    }
 }
 
 test "DHT persistence saves nodes before node ID on shutdown" {
