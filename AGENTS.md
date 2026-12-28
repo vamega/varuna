@@ -15,7 +15,7 @@ Keep implementation under `src/`. The current major subsystems are:
 - `src/sim/` - simulator, virtual peers, deterministic I/O backend for simulation-first tests
 - `src/ctl/` - `varuna-ctl` daemon control CLI
 - `src/tui/` - `varuna-tui` terminal client: state (`model.zig`), drawing (`render.zig`), network (`net.zig`), and the harness that shows and tests its screens (`harness/`)
-- `src/tools/` - `varuna-tools` (torrent create / inspect)
+- `src/tools/` - `varuna-tools` (torrent create / inspect / verify, offline qBittorrent and rTorrent collection import dry-run inspector)
 - `src/bench/` - CPU microbenchmarks (parser, bencode, SHA-1, metainfo) wired through `zig build bench`
 - `src/perf/` - benchmarks and profiling helpers exposed through `build.zig`
 - `src/automation/` - Zig-based repository automation and harnesses that replace ad hoc shell scripting; intentionally isolated from daemon/core modules
@@ -29,6 +29,7 @@ Read these first when orienting:
 - [docs/api-compatibility.md](docs/api-compatibility.md) - qBittorrent WebAPI compatibility status
 - [docs/native-api.md](docs/native-api.md) - transport-neutral use cases, file safety and resource diagnostics for future clients
 - [docs/dht-bep52-plan.md](docs/dht-bep52-plan.md) - remaining BEP 52 creation work and longer-range DHT follow-up
+- [Collection import Phase 1](progress-reports/2026-12-28-collection-importer-phase1.md) - `varuna-tools import` offline dry-run inspector for qBittorrent and rTorrent
 
 Keep [DECISIONS.md](DECISIONS.md), [STATUS.md](STATUS.md), and [perf/README.md](perf/README.md) current. If new markdown is needed for plans, risks, workflows, or compatibility notes, add it in the right location and link it from `AGENTS.md` and the most relevant existing doc.
 
