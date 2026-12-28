@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const printReport = @import("logging").report;
 const Shell = @import("shell.zig");
 const harness = @import("harness.zig");
@@ -1549,7 +1550,8 @@ fn runDaemonSeed(shell: *Shell, args: []const []const u8) !void {
     const payload = try shell.path(&.{ seed_root, "payload.bin" });
     try createPatternFile(payload, 50 * 1024);
     const torrent = try shell.path(&.{ work_dir, "test.torrent" });
-    const tracker_url = try shell.fmt("http://127.0.0.1:{d}/announce", .{tracker_port});
+    const tracker_host = if (builtin.os.tag == .macos) "localhost" else "127.0.0.1";
+    const tracker_url = try shell.fmt("http://{s}:{d}/announce", .{ tracker_host, tracker_port });
     try createTorrent(shell, payload, torrent, tracker_url, null, null);
     const info_hash = try torrentInfoHash(shell, torrent);
 
