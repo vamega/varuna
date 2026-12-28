@@ -13,7 +13,7 @@ Keep implementation under `src/`. The current major subsystems are:
 - `src/crypto/` - MSE, hashing helpers, RC4, crypto backends
 - `src/runtime/` - runtime/kernel probing and startup gating
 - `src/sim/` - simulator, virtual peers, deterministic I/O backend for simulation-first tests
-- `src/ctl/` - `varuna-ctl` daemon control CLI
+- `src/ctl/` - `varuna-ctl` daemon control CLI and the shared URL target parser (`target.zig`) used by `varuna-ctl` and `varuna-tui`
 - `src/tui/` - `varuna-tui` terminal client: state (`model.zig`), drawing (`render.zig`), network (`net.zig`), and the harness that shows and tests its screens (`harness/`)
 - `src/tools/` - `varuna-tools` (torrent create / inspect / verify, offline qBittorrent and rTorrent collection import dry-run and explicit resume DB apply)
 - `src/version.zig` - canonical version from `build.zig.zon` (peer ID prefix, HTTP `User-Agent`, BEP 10 client string, and CLI `--version`)
@@ -227,6 +227,7 @@ See [docs/io_uring_static_violation_analysis.md](docs/io_uring_static_violation_
 ## Key Docs
 - [Canonical version identity](progress-reports/2026-12-28-version-identity.md) - `build.zig.zon` as the single version source for binaries, peer IDs, HTTP `User-Agent` and BEP 10 client identification
 - [varuna-tui HTTPS](progress-reports/2026-12-28-tui-https.md) - URL targets, path prefixes, custom CA bundles, fail-closed certificate and host verification, and live reverse-proxy tests
+- [varuna-ctl HTTPS](progress-reports/2026-12-28-ctl-https.md) - shared target parser, `--url` and `--ca-file` global options, path-prefixed reverse-proxy e2e checks, and fail-closed certificate rejection
 - [Lean 4 formal verification suite and audit fixes](progress-reports/2026-12-28-formal-lean-and-audit-fixes.md) - 18 std-only Lean 4 modules (unified `io_uring` `LoanHolder`, BEP 52 Merkle, layout bijection, file ownership, uTP seq/SACK, DHT `PeerStore`, allocators), `BlockingOpPool.tla`, sharpened `QF_BV` Z3 suite, and real fixes in `peer_store`, `file_owners`, `ledbat`, `layout`, and `mutants`
 - [Share limits](progress-reports/2026-12-28-share-limits.md) - inactive seeding limits, per-torrent share-limit actions and schema v8 persistence
 - [Transfer accounting](progress-reports/2026-12-28-transfer-accounting.md) - wire bytes vs verified bytes, daemon-run session totals, qBittorrent share ratios and persisted monotonic active time

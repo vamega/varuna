@@ -70,7 +70,7 @@ zig build build-tui -Doptimize=ReleaseSafe
 
 Useful build flags:
 - `-Dsqlite=system|bundled|amalgamation` — SQLite linking strategy (default `system` for local builds, `amalgamation` for `dist`).
-- `-Dtls=boringssl|system_boringssl|none` — TLS backend for HTTPS trackers, web seeds, HTTPS proxies, and `varuna-tui` connections (default `boringssl`; `nix develop` sets `VARUNA_DEBUG_TLS=system_boringssl` for faster debug builds).
+- `-Dtls=boringssl|system_boringssl|none` — TLS backend for HTTPS trackers, web seeds, HTTPS proxies, and `varuna-tui`/`varuna-ctl` connections (default `boringssl`; `nix develop` sets `VARUNA_DEBUG_TLS=system_boringssl` for faster debug builds).
 - `-Dcares=bundled|system` — c-ares linking strategy for Linux DNS (`system` requires c-ares 1.34+).
 - `-Ddns=linux|threadpool` — DNS resolver implementation (default `linux` on Linux, `threadpool` on macOS).
 - `-Dcrypto=varuna|stdlib|boringssl` — SHA-1 / crypto implementation (default `varuna`, which uses runtime x86-64 SHA-NI / Arm64 SHA1 hardware detection with software fallback).
@@ -183,7 +183,16 @@ You can also pass `--username NAME`, `--password-file FILE`, `--ca-file FILE`, o
 ./zig-out/bin/varuna-ctl resume <info-hash>
 ./zig-out/bin/varuna-ctl --format human stats
 ./zig-out/bin/varuna-ctl shutdown
+
+# Connect to a remote daemon behind a TLS reverse proxy (with an optional path prefix):
+./zig-out/bin/varuna-ctl --url https://box.example/varuna metrics
+./zig-out/bin/varuna-ctl --url https://box.example/varuna --ca-file /etc/ssl/private/proxy-ca.pem list
+
+# Or target a plain HTTP address explicitly:
+./zig-out/bin/varuna-ctl --url 127.0.0.1:8080 list
 ```
+
+`--url` accepts `host[:port]` (HTTP, default port 8080), `http://host[:port][/prefix]` (default 80), or `https://host[:port][/prefix]` (default 443, including IPv6 such as `https://[::1]:8443`). Without `--url` it uses the config file's address over HTTP. `--ca-file FILE` trusts a private or self-signed CA; system roots and `SSL_CERT_FILE` / `NIX_SSL_CERT_FILE` are read too, and certificate and host name/IP verification stay enabled.
 
 Run `varuna-ctl --help` for the full command list (including `move`, tracker editing, banlist management, queue priorities, and `api get|post`).
 
