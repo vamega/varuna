@@ -449,8 +449,10 @@ pub fn Checks(comptime IO: type) type {
 
                 fn run() !void {
                     var io = try IO.init(testing.allocator, .{});
+                    defer io.deinit();
+                    var nested: @This() = .{ .io = &io };
                     var c: Completion = .{};
-                    try io.timeout(.{ .ns = 1 }, &c, &io, callback);
+                    try io.timeout(.{ .ns = 1 }, &c, &nested, callback);
                     try io.tick(1);
                 }
             };
