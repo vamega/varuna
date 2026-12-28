@@ -407,7 +407,10 @@ pub fn build(b: *std.Build) void {
     test_unit_step.dependOn(run_mod_step);
 
     const test_step = b.step("test", "Run the full test suite (or filtered src/ + tests/ when -Dtest-filter is set)");
-    test_step.dependOn(run_mod_step);
+    const test_extra_step = b.step(
+        "test-extra",
+        "Run secondary checks of zig build test not in test-fast: automation, ctl, kqueue, mutants --check, properties, and sim-daemon",
+    );
 
     // Every file in `tests/`, in one program. The per-file steps below exist for
     // focused runs and are not part of the full suite.
@@ -458,7 +461,10 @@ pub fn build(b: *std.Build) void {
     const test_fast_step = b.step("test-fast", "Run src/ unit tests and tests/all.zig without property tests or whole-daemon simulation");
     test_fast_step.dependOn(run_mod_step);
     test_fast_step.dependOn(run_combined_step);
-    test_step.dependOn(run_combined_step);
+    // Unfiltered `test` is the exact shared-step union `test-fast` + `test-extra`.
+    // Filtered `-Dtest-filter=...` runs only filtered `src/` + `tests/all.zig`.
+    test_step.dependOn(test_fast_step);
+    if (!is_filtered) test_step.dependOn(test_extra_step);
 
     // Zero-recompile runtime-filtered test steps (`zig build test-rt -- <substr>...`).
     // Reuse the unfiltered `mod_tests` and `combined_tests` binaries when
@@ -502,7 +508,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .varuna_import = &varuna_import,
         .test_filters = test_filters,
-        .test_step = if (is_filtered or skip_properties) null else test_step,
+        .test_step = if (skip_properties) null else test_extra_step,
         .automation_exe = automation_exe,
         .test_jobs = test_jobs,
     });
@@ -553,7 +559,7 @@ pub fn build(b: *std.Build) void {
     const run_automation_tests = b.addRunArtifact(automation_tests);
     const test_automation_step = b.step("test-automation", "Run automation harness unit tests");
     test_automation_step.dependOn(&run_automation_tests.step);
-    if (!is_filtered) test_step.dependOn(&run_automation_tests.step);
+    test_extra_step.dependOn(&run_automation_tests.step);
 
     // Runs every time. As a unit test it would come from the cache after a change
     // to one of the files that the mutants edit.
@@ -561,7 +567,7 @@ pub fn build(b: *std.Build) void {
     check_mutants.addArgs(&.{ "mutants", "--check" });
     check_mutants.setCwd(b.path("."));
     check_mutants.has_side_effects = true;
-    if (!is_filtered) test_step.dependOn(&check_mutants.step);
+    test_extra_step.dependOn(&check_mutants.step);
 
     const ctl_tests = b.addTest(.{
         .root_module = b.createModule(.{
@@ -575,7 +581,7 @@ pub fn build(b: *std.Build) void {
     const run_ctl_tests = b.addRunArtifact(ctl_tests);
     const test_ctl_step = b.step("test-ctl", "Run varuna-ctl focused tests");
     test_ctl_step.dependOn(&run_ctl_tests.step);
-    if (!is_filtered) test_step.dependOn(&run_ctl_tests.step);
+    test_extra_step.dependOn(&run_ctl_tests.step);
 
     const dht_source_tests = b.addTest(.{
         .root_module = varuna_mod,
@@ -1002,7 +1008,7 @@ pub fn build(b: *std.Build) void {
     if (can_exec_kqueue_posix_io_tests) {
         const run_kqueue_posix_io_inline_tests = b.addRunArtifact(kqueue_posix_io_inline_tests);
         test_kqueue_posix_io_step.dependOn(&run_kqueue_posix_io_inline_tests.step);
-        if (!is_filtered) test_step.dependOn(&run_kqueue_posix_io_inline_tests.step);
+        test_extra_step.dependOn(&run_kqueue_posix_io_inline_tests.step);
     } else {
         test_kqueue_posix_io_step.dependOn(&kqueue_posix_io_inline_tests.step);
     }
@@ -1054,7 +1060,7 @@ pub fn build(b: *std.Build) void {
     if (can_exec_kqueue_mmap_io_tests) {
         const run_kqueue_mmap_io_inline_tests = b.addRunArtifact(kqueue_mmap_io_inline_tests);
         test_kqueue_mmap_io_step.dependOn(&run_kqueue_mmap_io_inline_tests.step);
-        if (!is_filtered) test_step.dependOn(&run_kqueue_mmap_io_inline_tests.step);
+        test_extra_step.dependOn(&run_kqueue_mmap_io_inline_tests.step);
     } else {
         test_kqueue_mmap_io_step.dependOn(&kqueue_mmap_io_inline_tests.step);
     }
@@ -1664,7 +1670,7 @@ pub fn build(b: *std.Build) void {
         const sim_short_cmd = b.addRunArtifact(sim_daemon_exe);
         sim_short_cmd.addArgs(&.{ "--seeds", "462,634,376,110,132,16,823,892,713,957,102,3,960,38,177,9,10,66,57,2,5,19,78,100,663,1142,1938,1342,2024", "--jobs", "4", "--twice", "--require" });
         b.step("test-sim-daemon", "Simulate whole daemons with a few fixed seeds").dependOn(&sim_short_cmd.step);
-        if (!is_filtered) test_step.dependOn(&sim_short_cmd.step);
+        test_extra_step.dependOn(&sim_short_cmd.step);
 
         const sim_long_cmd = b.addRunArtifact(sim_daemon_exe);
         sim_long_cmd.addArgs(&.{ "--seeds", "1..1000000", "--minutes", "10", "--require", "--keep-going" });

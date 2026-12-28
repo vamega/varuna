@@ -1,5 +1,20 @@
 # Repository Guidelines
 
+## Quick Verification Ladder
+
+| Goal | Command |
+|---|---|
+| Single unit test | `zig build test-unit -Dtest-filter="..."` |
+| Single integration test | `zig build test-int -Dtest-filter="..."` |
+| Multiple filters on built binaries | `zig build test-rt -- "..."` |
+| Both primary suites | `zig build test-fast` |
+| Escalate to full local suite without re-running `test-fast` | `zig build test-extra` (or `zig build test` directly) |
+| Escalate to cross-config types / E2E / formal without re-running `test` | `zig build verify -- --group types`, `--group e2e`, `--group formal` |
+| Full handover gate | `zig build verify` |
+| New regression mutant | `zig build test-mutants -- --hint <substr> <name>` |
+
+Notes: `zig build test -Dtest-filter=...` is incomplete (it skips `test-extra`: properties, `sim-daemon`, `ctl`, `automation`, `kqueue`, `mutants --check`); `test-properties` requires `nix develop`; optional checks (`qbittorrent-nox`, `strace`, formal provers) skip when their tools are absent from `PATH`; keep a per-worktree `.zig-cache/`; never use `-fno-llvm` on `aarch64`. See [Test hierarchy](#test-hierarchy-pick-the-smallest-tier-that-proves-your-change) below for the full scope matrix.
+
 ## Current Layout
 Keep implementation under `src/`. The current major subsystems are:
 - `src/daemon/` - session orchestration, torrent lifecycle, queueing, relocation
@@ -145,11 +160,11 @@ Do not run `zig build verify` on every edit or for isolated changes. Use the tie
 | Formal-modeled files or C FFI | Tier 2/3 + matching `.#formal` check (`verify-lean`/`tla`/`z3` or `test-valgrind`) |
 
 Core commands:
-- `zig build test-unit` / `zig build test-int` / `zig build test-fast` - parallel unit, integration, or combined fast suites (support `-Dtest-filter=...` and `-Dtest-jobs=N`)
+- `zig build test-unit` / `zig build test-int` / `zig build test-fast` / `zig build test-extra` - parallel unit, integration, combined primary suites, or the remaining secondary checks of `test` (`test = test-fast + test-extra` when unfiltered; support `-Dtest-filter=...` and `-Dtest-jobs=N`)
 - `zig build test-rt -- <substr>...` (`test-unit-rt`, `test-int-rt`) - zero-recompile runtime-filtered test runs via `--listen=-`
-- `zig build test` - full parallel test suite (`-Dtest-filter=...` runs only filtered `src/` + `tests/all.zig`, skipping `sim-daemon` and `mutants --check`)
+- `zig build test` - full parallel test suite (`test-fast` + `test-extra`; `-Dtest-filter=...` runs only filtered `src/` + `tests/all.zig`, skipping `test-extra`)
 - `zig build check-all` / `zig build compile-all` - type-check (~6.5 s) or compile every unique program and test root
-- `zig build verify` (`-- --small | --quick | --full`, `-- --check-steps`)
+- `zig build verify` (`-- --small | --quick | --full`, `-- --group core|types|e2e|formal`, `-- --check-steps`)
 - `zig build prebuild-deps` (`mise run deps`) - compile pinned C/C++ static libraries once into `$VARUNA_PREBUILT_DEPS` (`~/.cache/varuna-deps`)
 - `zig build dist` - [distribution bundles for Linux and macOS](docs/distribution.md)
 - `zig build test-scenarios` - harder transfers between daemons (`-- <name>` runs one)

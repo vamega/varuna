@@ -23,6 +23,11 @@ pub const Check = struct {
     programs: []const []const u8 = &.{},
     /// Nix devShell name suggested when a required program is absent.
     shell_hint: []const u8 = "performance-tools",
+    /// Top-level `build.zig` step names explicitly covered by this check
+    /// (checked by `verify -- --check-steps` instead of scanning arbitrary argv tokens).
+    covers: []const []const u8 = &.{},
+    /// Optional logical group tag (e.g. `core`, `types`, `e2e`, `formal`) for positive filtering.
+    group: []const u8 = "",
 };
 
 /// A check that cannot do its work prints this at the start of a line.
