@@ -15,7 +15,7 @@ Keep implementation under `src/`. The current major subsystems are:
 - `src/sim/` - simulator, virtual peers, deterministic I/O backend for simulation-first tests
 - `src/ctl/` - `varuna-ctl` daemon control CLI
 - `src/tui/` - `varuna-tui` terminal client: state (`model.zig`), drawing (`render.zig`), network (`net.zig`), and the harness that shows and tests its screens (`harness/`)
-- `src/tools/` - `varuna-tools` (torrent create / inspect / verify, offline qBittorrent and rTorrent collection import dry-run inspector)
+- `src/tools/` - `varuna-tools` (torrent create / inspect / verify, offline qBittorrent and rTorrent collection import dry-run and explicit resume DB apply)
 - `src/bench/` - CPU microbenchmarks (parser, bencode, SHA-1, metainfo) wired through `zig build bench`
 - `src/perf/` - benchmarks and profiling helpers exposed through `build.zig`
 - `src/automation/` - Zig-based repository automation and harnesses that replace ad hoc shell scripting; intentionally isolated from daemon/core modules
@@ -31,6 +31,7 @@ Read these first when orienting:
 - [docs/native-api.md](docs/native-api.md) - transport-neutral use cases, file safety and resource diagnostics for future clients
 - [docs/dht-bep52-plan.md](docs/dht-bep52-plan.md) - remaining BEP 52 creation work and longer-range DHT follow-up
 - [Collection import Phase 1](progress-reports/2026-12-28-collection-importer-phase1.md) - `varuna-tools import` offline dry-run inspector for qBittorrent and rTorrent
+- [Collection import Phase 2](progress-reports/2026-12-28-collection-importer-phase2.md) - explicit offline `resume.db` apply, stopped-by-default state, stat-only revalidation and idempotency
 
 Keep [DECISIONS.md](DECISIONS.md), [STATUS.md](STATUS.md), and [perf/README.md](perf/README.md) current. If new markdown is needed for plans, risks, workflows, or compatibility notes, add it in the right location and link it from `AGENTS.md` and the most relevant existing doc.
 
@@ -121,6 +122,7 @@ Core commands:
 - `zig build test`
 - `zig build test -Dtest-filter="part of a test name"` (repeatable; the fastest way to run one test)
 - `zig build test-torrent-session`
+- `zig build test-importer` - synthetic filesystem/SQLite-only importer tests; does not run daemon or network fixtures
 - `zig build bench`
 - `zig build test-mutants -- [NAME...]` - seeds known bugs from `tests/mutants.zon` and lists the ones that `test` misses. It runs the likely tests first and all of `test` only for a bug that they miss, so one bug takes about 15 s, or a few minutes if it is new, and all of them about 30 minutes. A survivor takes 10 minutes. Commit what it writes to `tests/mutants-caught-by.tsv`: the next run starts with those tests. Not part of `test`, which only checks that the entries still fit the source
 - `zig build perf-history -- --runs 7` - measures a transfer and idle torrents, and compares with earlier runs on this machine (`perf/README.md`)

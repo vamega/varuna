@@ -359,6 +359,11 @@ fn runImport(
     var format: importer.Format = .human;
     var resume_db: ?[]const u8 = null;
     var limit: ?usize = null;
+    var apply_mode = false;
+    var start_state: importer.StartState = .stopped;
+    var include_incomplete = false;
+    var batch_size: usize = 64;
+    var atomic = false;
     var source_dir: ?[]const u8 = null;
     var path_maps: std.ArrayList(importer.PathMap) = .empty;
 
@@ -369,7 +374,24 @@ fn runImport(
             try importer.writeUsage(writer);
             return;
         }
-        if (std.mem.eql(u8, arg, "--from") or std.mem.startsWith(u8, arg, "--from=")) {
+        if (std.mem.eql(u8, arg, "--apply")) {
+            apply_mode = true;
+        } else if (std.mem.eql(u8, arg, "--include-incomplete")) {
+            include_incomplete = true;
+        } else if (std.mem.eql(u8, arg, "--atomic")) {
+            atomic = true;
+        } else if (std.mem.eql(u8, arg, "--start-state") or std.mem.startsWith(u8, arg, "--start-state=")) {
+            const value = try optionValue(sub_args, &i, arg, "--start-state");
+            start_state = if (std.mem.eql(u8, value, "stopped"))
+                .stopped
+            else if (std.mem.eql(u8, value, "preserve"))
+                .preserve
+            else
+                return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--batch-size") or std.mem.startsWith(u8, arg, "--batch-size=")) {
+            batch_size = std.fmt.parseInt(usize, try optionValue(sub_args, &i, arg, "--batch-size"), 10) catch return error.InvalidArguments;
+            if (batch_size == 0) return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--from") or std.mem.startsWith(u8, arg, "--from=")) {
             const value = try optionValue(sub_args, &i, arg, "--from");
             from = if (std.mem.eql(u8, value, "auto"))
                 .auto
@@ -407,13 +429,35 @@ fn runImport(
     }
 
     const dir = source_dir orelse return error.InvalidArguments;
-    const report = try importer.inspect(arena, .{
+    if (apply_mode and resume_db == null) {
+        try writer.writeAll("error: --apply requires explicit --resume-db <path>\n");
+        return error.ResumeDbRequired;
+    }
+    var report = try importer.inspect(arena, .{
+        .source_dir = dir,
+        .from = from,
+        .path_maps = path_maps.items,
+        .resume_db = if (apply_mode) null else resume_db,
+        .format = format,
+        .limit = limit,
+        .apply = apply_mode,
+        .start_state = start_state,
+        .include_incomplete = include_incomplete,
+        .batch_size = batch_size,
+        .atomic = atomic,
+    });
+    if (apply_mode) try importer.apply(arena, &report, .{
         .source_dir = dir,
         .from = from,
         .path_maps = path_maps.items,
         .resume_db = resume_db,
         .format = format,
         .limit = limit,
+        .apply = true,
+        .start_state = start_state,
+        .include_incomplete = include_incomplete,
+        .batch_size = batch_size,
+        .atomic = atomic,
     });
     switch (format) {
         .human => try importer.writeHuman(report, writer),
@@ -442,7 +486,12 @@ fn writeUsage(writer: *std.Io.Writer) !void {
             "  varuna-tools import [options] <source-dir>\n" ++
             "    --from <auto|qbittorrent|rtorrent>  Source format (default: auto)\n" ++
             "    --path-map <old>=<new>             Prefix-translate save paths (repeatable)\n" ++
-            "    --resume-db <path>                 Read-only check against a Varuna resume DB\n" ++
+            "    --resume-db <path>                 Dry-run check or explicit --apply target\n" ++
+            "    --apply                            Apply offline into explicit --resume-db\n" ++
+            "    --start-state <stopped|preserve>   Initial run state (default: stopped)\n" ++
+            "    --include-incomplete               Import missing/size-mismatch as stopped\n" ++
+            "    --batch-size <n>                   Torrents per transaction (default: 64)\n" ++
+            "    --atomic                           One transaction for the whole import\n" ++
             "    --format <human|json>              Output format (default: human)\n" ++
             "    --limit <n>                        Inspect at most n torrents\n" ++
             "    -h, --help                         Show import help\n" ++

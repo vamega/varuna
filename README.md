@@ -15,7 +15,7 @@ Core downloading, seeding, private-tracker handling, persistence, and WebAPI com
 | `varuna` | The BitTorrent daemon and HTTP WebAPI server. |
 | `varuna-tui` | Keyboard-driven terminal client for managing a running daemon. |
 | `varuna-ctl` | Command-line client for scripting and controlling the daemon over its WebAPI. |
-| `varuna-tools` | Standalone offline utility to `create`, `inspect`, and `verify` `.torrent` files. |
+| `varuna-tools` | Standalone offline torrent utilities and qBittorrent/rTorrent collection import. |
 
 ## What It Supports
 
@@ -185,7 +185,18 @@ Run `varuna-ctl --help` for the full command list (including `move`, tracker edi
 ./zig-out/bin/varuna-tools create -a https://tracker.example/announce -p -o release.torrent /path/to/data
 ./zig-out/bin/varuna-tools inspect release.torrent
 ./zig-out/bin/varuna-tools verify release.torrent /path/to/parent-dir
+# Inspect a qBittorrent BT_backup or rTorrent session directory (read-only):
+./zig-out/bin/varuna-tools import --format json /path/to/collection
+# Apply only to an explicitly named Varuna resume DB; imported torrents stay stopped:
+./zig-out/bin/varuna-tools import --apply --resume-db /path/to/resume.db /path/to/collection
 ```
+
+Collection import never starts the daemon or opens network sockets. It reads
+source metadata, validates payload locations with `stat` only, and never reads
+payload bytes. `--apply` is the only write mode and writes only the explicit
+`--resume-db` target; incomplete files require `--include-incomplete`, and
+`--atomic` makes the whole import one SQLite transaction. Tracker passkeys are
+redacted from reports.
 
 **WebUIs**: Point any qBittorrent v2-compatible client (such as qui or Flood) at `http://127.0.0.1:8080` with the configured username and password.
 

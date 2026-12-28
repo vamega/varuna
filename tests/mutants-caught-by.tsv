@@ -330,6 +330,11 @@ importer-forgets-mapped-files-warning	tests.all	importer_test.test.qbittorrent f
 importer-leaks-tracker-passkey	src.root	tools.importer.test.redact tracker URLs removes passkeys in paths and queries
 importer-rtorrent-keeps-own-directory	src.root	tools.importer.test.rtorrent multi file directory ending in torrent name uses parent
 importer-skips-file-size-mismatch	tests.all	importer_test.test.qbittorrent flags renames missing files size mismatch corruption duplicates and orphans
+importer-defaults-applied-torrents-to-stopped	tests.all	importer_test.test.offline apply imports safe qBittorrent rows idempotently and restores them
+importer-never-imports-renamed-conflict	tests.all	importer_test.test.offline apply imports safe qBittorrent rows idempotently and restores them
+importer-reimport-replaces-existing-row	tests.all	importer_test.test.offline apply imports safe qBittorrent rows idempotently and restores them
+importer-drops-lifetime-transfer-totals	tests.all	importer_test.test.offline apply imports safe qBittorrent rows idempotently and restores them
+importer-skips-unchecked-piece-bitfield	tests.all	importer_test.test.offline apply imports safe qBittorrent rows idempotently and restores them
 inactive-seeding-limit-ignored	src.root	daemon.session_manager.test.checkTorrentShareLimit inactive seeding time and per-torrent actions
 inactive-time-counts-pauses	src.root	daemon.torrent_session.test.inactive seeding time counts seeding intervals and resets on upload
 inactive-time-keeps-upload-count	tests.all	restore_test.test.inactive seeding time resets on upload and excludes pauses, checks and downtime

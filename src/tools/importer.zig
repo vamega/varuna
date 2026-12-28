@@ -1,9 +1,9 @@
 //! Offline, read-only dry-run inspector for qBittorrent and rTorrent
 //! collections (`varuna-tools import`).
 //!
-//! This module never opens a socket, never starts the daemon, and never
-//! writes to any source file, database or payload file. Payload validation
-//! uses `stat` only: file contents are never read or rehashed.
+//! This module never opens a socket, starts the daemon, or touches payload
+//! bytes. Inspection is read-only; the opt-in apply path writes only to the
+//! explicit target resume DB. Payload validation uses `stat` only.
 //!
 //! Every path computation keeps the resolved root non-empty before touching
 //! the filesystem, and every source file read has a fixed byte bound.
@@ -14,6 +14,10 @@ const metainfo_mod = @import("../torrent/metainfo.zig");
 const layout_mod = @import("../torrent/layout.zig");
 const manifest_mod = @import("../storage/manifest.zig");
 const sqlite = @import("../storage/sqlite3.zig");
+const store_mod = @import("../storage/torrent_store.zig");
+const categories = @import("../daemon/categories.zig");
+const Bitfield = @import("../bitfield.zig").Bitfield;
+const ShareLimitAction = @import("../share_limit_action.zig").ShareLimitAction;
 const http_text = @import("../net/http_text.zig");
 const fs = @import("fs_compat");
 
@@ -34,6 +38,35 @@ pub const SourceClient = enum {
 
 pub const From = enum { auto, qbittorrent, rtorrent };
 pub const Format = enum { human, json };
+pub const StartState = enum { stopped, preserve };
+pub const Outcome = enum {
+    not_applied,
+    imported,
+    skipped_existing,
+    skipped_duplicate,
+    skipped_conflict,
+    skipped_incomplete,
+    skipped_unparseable,
+    failed,
+
+    pub fn label(self: Outcome) []const u8 {
+        return switch (self) {
+            .not_applied => "not_applied",
+            .imported => "imported",
+            .skipped_existing => "skipped_existing",
+            .skipped_duplicate => "skipped_duplicate",
+            .skipped_conflict => "skipped_conflict",
+            .skipped_incomplete => "skipped_incomplete",
+            .skipped_unparseable => "skipped_unparseable",
+            .failed => "failed",
+        };
+    }
+};
+
+pub const RawTracker = struct {
+    url: []const u8,
+    tier: u32,
+};
 
 pub const PathMap = struct {
     from: []const u8,
@@ -47,6 +80,11 @@ pub const Options = struct {
     resume_db: ?[]const u8 = null,
     format: Format = .human,
     limit: ?usize = null,
+    apply: bool = false,
+    start_state: StartState = .stopped,
+    include_incomplete: bool = false,
+    batch_size: usize = 64,
+    atomic: bool = false,
 };
 
 pub const DataStatus = enum {
@@ -103,7 +141,12 @@ pub const Entry = struct {
     ul_limit: u64 = 0,
     ratio_limit: f64 = -2,
     seeding_time_limit: i64 = -2,
+    inactive_seeding_time_limit: i64 = -2,
+    share_limit_action: ShareLimitAction = .default,
     trackers: []const []const u8 = &.{},
+    /// Unredacted source URLs are retained only for the apply path and are
+    /// deliberately excluded from both report formats.
+    raw_trackers: []const RawTracker = &.{},
     total_uploaded: u64 = 0,
     total_downloaded: u64 = 0,
     added_time: i64 = 0,
@@ -125,6 +168,7 @@ pub const Entry = struct {
     already_imported: bool = false,
     shared_paths: usize = 0,
     warnings: []const Warning = &.{},
+    outcome: Outcome = .not_applied,
 };
 
 pub const Summary = struct {
@@ -143,6 +187,13 @@ pub const Summary = struct {
     duplicate_info_hashes: usize,
     shared_file_paths: usize,
     orphan_torrents: usize,
+    imported: usize = 0,
+    skipped_existing: usize = 0,
+    skipped_duplicate: usize = 0,
+    skipped_conflict: usize = 0,
+    skipped_incomplete: usize = 0,
+    skipped_unparseable: usize = 0,
+    failed: usize = 0,
 };
 
 pub const Report = struct {
@@ -150,6 +201,7 @@ pub const Report = struct {
     orphans: []const []const u8,
     warnings: []const Warning,
     entries: []const Entry,
+    applied: bool = false,
 };
 
 const MutableEntry = struct {
@@ -235,18 +287,21 @@ pub fn inspect(arena: std.mem.Allocator, options: Options) !Report {
     var entries: std.ArrayList(MutableEntry) = .empty;
     try entries.ensureTotalCapacity(arena, inspect_count);
 
-    const field_ctx: EntryFieldContext = .{
-        .arena = arena,
-        .source_dir = options.source_dir,
-        .names = names.items,
-        .options = &options,
-    };
-
     for (state_files.items[0..inspect_count]) |state_name| {
-        var mutable: MutableEntry = switch (client) {
+        var item_arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer item_arena_state.deinit();
+        const item_arena = item_arena_state.allocator();
+        const field_ctx: EntryFieldContext = .{
+            .arena = item_arena,
+            .source_dir = options.source_dir,
+            .names = names.items,
+            .options = &options,
+        };
+        const inspected: MutableEntry = switch (client) {
             .qbittorrent => try inspectQbittorrent(&field_ctx, state_name),
             .rtorrent => try inspectRtorrent(&field_ctx, state_name),
         };
+        var mutable = try cloneMutableEntry(arena, inspected);
         if (resume_hashes) |hashes| {
             if (mutable.entry.info_hash_bytes) |hash| {
                 if (hashes.contains(hash)) mutable.entry.already_imported = true;
@@ -304,6 +359,368 @@ pub fn inspect(arena: std.mem.Allocator, options: Options) !Report {
         .warnings = try top_warnings.toOwnedSlice(arena),
         .entries = report_entries,
     };
+}
+
+/// Apply only to the explicit database selected by the caller. Each source
+/// item's bytes and parsed metainfo live in a temporary arena; atomic mode
+/// streams the writes through one SQLite transaction without retaining them.
+pub fn apply(arena: std.mem.Allocator, report: *Report, options: Options) !void {
+    if (!options.apply) return error.ApplyNotRequested;
+    const db_path = options.resume_db orelse return error.ResumeDbRequired;
+    if (options.batch_size == 0) return error.InvalidBatchSize;
+    report.applied = true;
+    const db_z = try std.fmt.allocPrintSentinel(arena, "{s}", .{db_path}, 0);
+    var store = store_mod.TorrentStore.open(db_z) catch |err| {
+        if (err == error.SqliteBusy or err == error.SqliteLocked or err == error.SqlitePragmaFailed)
+            return error.DatabaseBusy;
+        return err;
+    };
+    defer store.close();
+
+    var seen_v1 = std.AutoHashMap([20]u8, void).init(arena);
+    var seen_v2 = std.AutoHashMap([32]u8, void).init(arena);
+    const indexes = try arena.alloc(usize, if (options.atomic) report.entries.len else options.batch_size);
+    var batch_len: usize = 0;
+    var transaction_open = false;
+    defer if (transaction_open) store.rollbackBatch();
+
+    if (options.atomic) {
+        store.beginBatch() catch return error.DatabaseBusy;
+        transaction_open = true;
+    }
+
+    for (report.entries, 0..) |entry, index| {
+        const entries = @constCast(report.entries);
+        if (entry.info_hash_bytes) |hash| {
+            if (store.hasTorrentIdentity(hash, null) catch return error.DatabaseBusy) {
+                entries[index].outcome = .skipped_existing;
+                continue;
+            }
+            if (seen_v1.contains(hash)) {
+                entries[index].outcome = .skipped_duplicate;
+                continue;
+            }
+        }
+        switch (entry.data_status) {
+            .renamed_conflict => {
+                entries[index].outcome = .skipped_conflict;
+                continue;
+            },
+            .unparseable => {
+                entries[index].outcome = .skipped_unparseable;
+                continue;
+            },
+            .missing_files, .size_mismatch => if (!options.include_incomplete) {
+                entries[index].outcome = .skipped_incomplete;
+                continue;
+            },
+            .ready => {},
+        }
+
+        var item_arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer item_arena_state.deinit();
+        const item_arena = item_arena_state.allocator();
+        const torrent_path = try fs.path.join(item_arena, &.{ options.source_dir, entry.torrent_file });
+        const torrent_bytes = fs.cwd().readFileAlloc(item_arena, torrent_path, max_torrent_bytes) catch {
+            entries[index].outcome = .skipped_unparseable;
+            continue;
+        };
+        const meta = metainfo_mod.parse(item_arena, torrent_bytes) catch {
+            entries[index].outcome = .skipped_unparseable;
+            continue;
+        };
+        const info_hash = entry.info_hash_bytes orelse {
+            entries[index].outcome = .skipped_unparseable;
+            continue;
+        };
+        if (!std.mem.eql(u8, &meta.info_hash, &info_hash)) {
+            entries[index].outcome = .skipped_unparseable;
+            continue;
+        }
+        if (try store.hasTorrentIdentity(info_hash, meta.info_hash_v2)) {
+            entries[index].outcome = .skipped_existing;
+            continue;
+        }
+        if (seen_v1.contains(info_hash) or (meta.info_hash_v2 != null and seen_v2.contains(meta.info_hash_v2.?))) {
+            entries[index].outcome = .skipped_duplicate;
+            continue;
+        }
+
+        const apply_status = try revalidateEntry(item_arena, entry, meta);
+        const incomplete = apply_status != .ready;
+        if (apply_status == .renamed_conflict or apply_status == .unparseable) {
+            entries[index].outcome = if (apply_status == .renamed_conflict) .skipped_conflict else .skipped_unparseable;
+            continue;
+        }
+        if (incomplete and !options.include_incomplete) {
+            entries[index].outcome = .skipped_incomplete;
+            continue;
+        }
+
+        if (!transaction_open) {
+            store.beginBatch() catch {
+                entries[index].outcome = .failed;
+                markRemainingFailed(entries, index + 1);
+                break;
+            };
+            transaction_open = true;
+        }
+        indexes[batch_len] = index;
+        batch_len += 1;
+        try seen_v1.put(info_hash, {});
+        if (meta.info_hash_v2) |v2| try seen_v2.put(v2, {});
+
+        const exists_now = store.hasTorrentIdentity(info_hash, meta.info_hash_v2) catch {
+            store.rollbackBatch();
+            transaction_open = false;
+            markFailed(entries, indexes[0..batch_len]);
+            batch_len = 0;
+            markRemainingFailed(entries, index + 1);
+            break;
+        };
+        if (exists_now) {
+            entries[index].outcome = .skipped_existing;
+            batch_len -= 1;
+            continue;
+        }
+        applyEntryChanges(item_arena, &store, entry, meta, torrent_bytes, incomplete, options) catch {
+            store.rollbackBatch();
+            transaction_open = false;
+            markFailed(entries, indexes[0..batch_len]);
+            batch_len = 0;
+            if (options.atomic) {
+                markRemainingFailed(entries, index + 1);
+                break;
+            }
+            continue;
+        };
+
+        if (!options.atomic and batch_len == options.batch_size) {
+            if (store.commitBatch()) |_| {
+                markImported(entries, indexes[0..batch_len]);
+            } else |_| {
+                store.rollbackBatch();
+                markFailed(entries, indexes[0..batch_len]);
+            }
+            batch_len = 0;
+            transaction_open = false;
+        }
+    }
+
+    if (transaction_open and batch_len > 0) {
+        if (store.commitBatch()) |_| {
+            markImported(@constCast(report.entries), indexes[0..batch_len]);
+        } else |_| {
+            store.rollbackBatch();
+            markFailed(@constCast(report.entries), indexes[0..batch_len]);
+            if (options.atomic) markRemainingFailed(@constCast(report.entries), 0);
+        }
+    } else if (transaction_open) {
+        store.commitBatch() catch store.rollbackBatch();
+    }
+    recountOutcomes(report);
+}
+
+fn markImported(entries: []Entry, indexes: []const usize) void {
+    for (indexes) |index| entries[index].outcome = .imported;
+}
+
+fn markFailed(entries: []Entry, indexes: []const usize) void {
+    for (indexes) |index| entries[index].outcome = .failed;
+}
+
+fn markRemainingFailed(entries: []Entry, start: usize) void {
+    for (entries[start..]) |*entry| if (entry.outcome == .not_applied) {
+        entry.outcome = .failed;
+    };
+}
+
+fn recountOutcomes(report: *Report) void {
+    report.summary.imported = 0;
+    report.summary.skipped_existing = 0;
+    report.summary.skipped_duplicate = 0;
+    report.summary.skipped_conflict = 0;
+    report.summary.skipped_incomplete = 0;
+    report.summary.skipped_unparseable = 0;
+    report.summary.failed = 0;
+    for (report.entries) |entry| switch (entry.outcome) {
+        .imported => report.summary.imported += 1,
+        .skipped_existing => report.summary.skipped_existing += 1,
+        .skipped_duplicate => report.summary.skipped_duplicate += 1,
+        .skipped_conflict => report.summary.skipped_conflict += 1,
+        .skipped_incomplete => report.summary.skipped_incomplete += 1,
+        .skipped_unparseable => report.summary.skipped_unparseable += 1,
+        .failed => report.summary.failed += 1,
+        .not_applied => {},
+    };
+}
+
+fn revalidateEntry(arena: std.mem.Allocator, entry: Entry, meta: metainfo_mod.Metainfo) !DataStatus {
+    const layout = try layout_mod.build(arena, &meta);
+    const manifest = manifest_mod.build(arena, entry.save_path, meta, layout) catch return .unparseable;
+    var missing = false;
+    var wrong_size = false;
+    for (manifest.files, 0..) |file, index| {
+        const stat = fs.cwd().statFile(file.full_path) catch {
+            if (index >= entry.file_priorities.len or entry.file_priorities[index] != 0) missing = true;
+            continue;
+        };
+        if (stat.kind != .file or stat.size != file.length) {
+            if (index >= entry.file_priorities.len or entry.file_priorities[index] != 0) wrong_size = true;
+        }
+    }
+    if (wrong_size) return .size_mismatch;
+    if (missing) return .missing_files;
+    return .ready;
+}
+
+fn canSkipCheck(meta: metainfo_mod.Metainfo) bool {
+    if (meta.version != .v2) {
+        const count = meta.pieceCount() catch return false;
+        if (meta.pieces.len != @as(usize, count) * 20) return false;
+    }
+    if (meta.info_hash_v2 != null) {
+        const files = meta.file_tree_v2 orelse return false;
+        for (files) |file| {
+            if (file.length == 0 or file.length <= meta.piece_length) continue;
+            if (file.piece_layer == null) return false;
+        }
+    }
+    return true;
+}
+
+fn applyEntryChanges(
+    arena: std.mem.Allocator,
+    store: *store_mod.TorrentStore,
+    entry: Entry,
+    meta: metainfo_mod.Metainfo,
+    torrent_bytes: []const u8,
+    incomplete: bool,
+    options: Options,
+) !void {
+    if (entry.category.len > 0 and categories.isValidName(entry.category)) {
+        try store.applyChange(.{ .category_saved = .{ .name = entry.category, .save_path = entry.save_path } });
+    }
+    for (entry.tags) |tag| if (tag.len > 0) {
+        try store.applyChange(.{ .tag_saved = tag });
+    };
+
+    const info_hash = entry.info_hash_bytes.?;
+    const skip_check = !incomplete and canSkipCheck(meta) and allManifestFilesPresent(arena, entry, meta);
+    const unchecked = if (skip_check) try allPiecesBitfield(arena, entry.piece_count) else "";
+    const state: store_mod.RunState = if (incomplete or options.start_state == .stopped or entry.paused) .stopped else .running;
+    const added_on = if (entry.added_time > 0) entry.added_time else 1;
+    const priorities = if (allPriorityOne(entry.file_priorities)) "" else entry.file_priorities;
+    const trackers = try makeTrackerOverrides(arena, entry.raw_trackers, meta);
+    const torrent = store_mod.Torrent{
+        .info_hash = info_hash,
+        .source = .{ .metainfo = torrent_bytes },
+        .name = entry.name,
+        .save_path = entry.save_path,
+        .download_path = entry.download_path,
+        .added_on = added_on,
+        .completed_on = @max(0, entry.completed_time),
+        .run_state = state,
+        .needs_recheck = incomplete or (!skip_check and !incomplete),
+        .unchecked_pieces = unchecked,
+        .files_created = false,
+        .sequential_download = entry.sequential_download,
+        .super_seeding = entry.super_seeding,
+        .file_priorities = priorities,
+        .seeding_time = @max(0, entry.seeding_time),
+        .active_time = @max(@max(0, entry.active_time), @max(0, entry.seeding_time)),
+        .inactive_seeding_time = 0,
+        .category = if (categories.isValidName(entry.category)) entry.category else "",
+        .tags = entry.tags,
+        .dl_limit = entry.dl_limit,
+        .ul_limit = entry.ul_limit,
+        .ratio_limit = entry.ratio_limit,
+        .seeding_time_limit = entry.seeding_time_limit,
+        .inactive_seeding_time_limit = entry.inactive_seeding_time_limit,
+        .share_limit_action = entry.share_limit_action,
+        .trackers = trackers,
+    };
+    try store.applyChange(.{ .add = .{ .torrent = torrent } });
+    try store.applyChange(.{ .transfer_stats = .{
+        .info_hash = info_hash,
+        .totals = .{ .total_uploaded = entry.total_uploaded, .total_downloaded = entry.total_downloaded, .total_wasted = 0 },
+    } });
+    if (meta.info_hash_v2) |v2| try store.saveInfoHashV2(info_hash, v2);
+}
+
+fn allPriorityOne(priorities: []const u8) bool {
+    for (priorities) |priority| if (priority != 1) return false;
+    return true;
+}
+
+fn allManifestFilesPresent(arena: std.mem.Allocator, entry: Entry, meta: metainfo_mod.Metainfo) bool {
+    const layout = layout_mod.build(arena, &meta) catch return false;
+    const manifest = manifest_mod.build(arena, entry.save_path, meta, layout) catch return false;
+    for (manifest.files) |file| {
+        const stat = fs.cwd().statFile(file.full_path) catch return false;
+        if (stat.kind != .file or stat.size != file.length) return false;
+    }
+    return true;
+}
+
+fn allPiecesBitfield(arena: std.mem.Allocator, piece_count: u32) ![]const u8 {
+    var bits = try Bitfield.init(arena, piece_count);
+    for (0..piece_count) |piece| try bits.set(@intCast(piece));
+    return bits.bits;
+}
+
+fn makeTrackerOverrides(arena: std.mem.Allocator, source: []const RawTracker, meta: metainfo_mod.Metainfo) ![]const store_mod.TrackerOverride {
+    if (source.len == 0) return &.{};
+    var meta_urls: std.ArrayList([]const u8) = .empty;
+    if (meta.announce) |url| try meta_urls.append(arena, url);
+    for (meta.announce_list) |tier| for (tier) |url| try meta_urls.append(arena, url);
+    var result: std.ArrayList(store_mod.TrackerOverride) = .empty;
+    for (source) |tracker| if (!containsString(meta_urls.items, tracker.url)) {
+        try result.append(arena, .{ .url = tracker.url, .tier = tracker.tier, .action = "add", .orig_url = null });
+    };
+    for (meta_urls.items) |url| if (!containsRawTracker(source, url)) {
+        try result.append(arena, .{ .url = url, .tier = 0, .action = "remove", .orig_url = null });
+    };
+    return result.toOwnedSlice(arena);
+}
+
+fn containsRawTracker(trackers: []const RawTracker, url: []const u8) bool {
+    for (trackers) |tracker| if (std.mem.eql(u8, tracker.url, url)) return true;
+    return false;
+}
+
+fn cloneMutableEntry(arena: std.mem.Allocator, source: MutableEntry) !MutableEntry {
+    var result = source;
+    inline for (.{
+        "source_file",        "torrent_file", "info_hash",     "info_hash_v2", "name",           "version",
+        "original_save_path", "save_path",    "download_path", "category",     "content_layout",
+    }) |field| {
+        @field(result.entry, field) = try arena.dupe(u8, @field(source.entry, field));
+    }
+    result.entry.tags = try cloneStrings(arena, source.entry.tags);
+    result.entry.file_paths = try cloneStrings(arena, source.entry.file_paths);
+    result.entry.file_priorities = try arena.dupe(u8, source.entry.file_priorities);
+    result.entry.trackers = try cloneStrings(arena, source.entry.trackers);
+    const raw_trackers = try arena.alloc(RawTracker, source.entry.raw_trackers.len);
+    for (raw_trackers, source.entry.raw_trackers) |*dst, src| {
+        dst.* = .{ .url = try arena.dupe(u8, src.url), .tier = src.tier };
+    }
+    result.entry.raw_trackers = raw_trackers;
+    result.warnings = .empty;
+    try result.warnings.ensureTotalCapacity(arena, source.warnings.items.len);
+    for (source.warnings.items) |warning| {
+        result.warnings.appendAssumeCapacity(.{
+            .code = try arena.dupe(u8, warning.code),
+            .message = try arena.dupe(u8, warning.message),
+        });
+    }
+    return result;
+}
+
+fn cloneStrings(arena: std.mem.Allocator, strings: []const []const u8) ![]const []const u8 {
+    const result = try arena.alloc([]const u8, strings.len);
+    for (strings, result) |source, *target| target.* = try arena.dupe(u8, source);
+    return result;
 }
 
 fn hasSuffix(names: []const []const u8, suffix: []const u8) bool {
@@ -478,6 +895,8 @@ fn inspectQbittorrent(field_ctx: *const EntryFieldContext, state_name: []const u
     entry.entry.ul_limit = if (ul_raw > 0) @intCast(ul_raw) else 0;
     if (dictInt(state, "qBt-ratioLimit")) |raw| entry.entry.ratio_limit = normalizeQbitRatio(raw);
     entry.entry.seeding_time_limit = dictInt(state, "qBt-seedingTimeLimit") orelse -2;
+    entry.entry.inactive_seeding_time_limit = dictInt(state, "qBt-inactiveSeedingTimeLimit") orelse -2;
+    entry.entry.share_limit_action = parseShareLimitAction(state);
 
     try extractQbitPriorities(arena, state, meta.files.len, &entry);
     try extractQbitMappedFiles(arena, state, &entry);
@@ -858,25 +1277,43 @@ fn extractQbitTrackers(arena: std.mem.Allocator, state: []const bencode.Value.En
     const value = bencode.dictGet(state, "trackers");
     if (value) |v| {
         if (v == .list) {
-            var state_trackers: std.ArrayList([]const u8) = .empty;
-            for (v.list) |tier| {
+            var state_trackers: std.ArrayList(RawTracker) = .empty;
+            for (v.list, 0..) |tier, tier_index| {
                 switch (tier) {
-                    .bytes => |url| try state_trackers.append(arena, url),
+                    .bytes => |url| try state_trackers.append(arena, .{ .url = url, .tier = 0 }),
                     .list => |urls| for (urls) |url_value| switch (url_value) {
-                        .bytes => |url| try state_trackers.append(arena, url),
+                        .bytes => |url| try state_trackers.append(arena, .{ .url = url, .tier = @intCast(tier_index) }),
                         else => {},
                     },
                     else => {},
                 }
             }
-            if (!sameTrackerSet(arena, state_trackers.items, meta)) {
+            const raw_urls = try arena.alloc([]const u8, state_trackers.items.len);
+            for (state_trackers.items, raw_urls) |tracker, *url| url.* = tracker.url;
+            if (!sameTrackerSet(arena, raw_urls, meta)) {
                 try warnEntry(arena, entry, "trackers_differ", "resume tracker list differs from torrent metainfo", .{});
+                entry.entry.raw_trackers = try arena.dupe(RawTracker, state_trackers.items);
             }
-            entry.entry.trackers = try redactTrackers(arena, state_trackers.items);
+            entry.entry.trackers = try redactTrackers(arena, raw_urls);
             return;
         }
     }
     try extractTrackersFromMetainfo(arena, meta, entry);
+}
+
+fn parseShareLimitAction(state: []const bencode.Value.Entry) ShareLimitAction {
+    const value = bencode.dictGet(state, "qBt-shareLimitAction") orelse return .default;
+    return switch (value) {
+        .bytes => |text| ShareLimitAction.parse(text),
+        .integer => |number| switch (number) {
+            1 => .stop,
+            2 => .remove,
+            3 => .remove_with_content,
+            4 => .enable_super_seeding,
+            else => .default,
+        },
+        else => .default,
+    };
 }
 
 fn sameTrackerSet(arena: std.mem.Allocator, state_trackers: []const []const u8, meta: metainfo_mod.Metainfo) bool {
@@ -1214,6 +1651,12 @@ pub fn writeHuman(report: Report, writer: *std.Io.Writer) !void {
     try writer.print("duplicate info hashes: {d}\n", .{s.duplicate_info_hashes});
     try writer.print("shared file paths (cross-seeds): {d}\n", .{s.shared_file_paths});
     try writer.print("orphan torrent files: {d}\n", .{s.orphan_torrents});
+    if (report.applied) {
+        try writer.print("apply: imported={d} existing={d} duplicate={d} conflict={d} incomplete={d} unparseable={d} failed={d}\n", .{
+            s.imported,           s.skipped_existing,    s.skipped_duplicate, s.skipped_conflict,
+            s.skipped_incomplete, s.skipped_unparseable, s.failed,
+        });
+    }
 
     for (report.warnings) |warning| {
         try writer.print("warning: {s}: {s}\n", .{ warning.code, warning.message });
@@ -1222,6 +1665,7 @@ pub fn writeHuman(report: Report, writer: *std.Io.Writer) !void {
     for (report.entries) |entry| {
         const display = if (entry.name.len > 0) entry.name else entry.source_file;
         try writer.print("  {s} {s}", .{ entry.data_status.label(), display });
+        if (entry.outcome != .not_applied) try writer.print(" outcome={s}", .{entry.outcome.label()});
         if (entry.info_hash.len > 0) {
             try writer.print(" hash={s}", .{entry.info_hash});
         }
@@ -1307,6 +1751,15 @@ pub fn writeJson(report: Report, writer: *std.Io.Writer) !void {
         s.shared_file_paths,
         s.orphan_torrents,
     });
+    // Apply totals are separate from the inspection summary and are zero in a
+    // dry run, preserving the original report's meaning.
+    if (report.applied) {
+        try writer.writeAll(",\"apply_summary\":{");
+        try writer.print("\"imported\":{d},\"skipped_existing\":{d},\"skipped_duplicate\":{d},\"skipped_conflict\":{d},\"skipped_incomplete\":{d},\"skipped_unparseable\":{d},\"failed\":{d}}}", .{
+            s.imported,           s.skipped_existing,    s.skipped_duplicate, s.skipped_conflict,
+            s.skipped_incomplete, s.skipped_unparseable, s.failed,
+        });
+    }
     try writer.writeAll(",\"orphans\":");
     try writeJsonStrings(writer, report.orphans);
     try writer.writeAll(",\"warnings\":");
@@ -1362,6 +1815,9 @@ pub fn writeJson(report: Report, writer: *std.Io.Writer) !void {
             entry.ratio_limit,
             entry.seeding_time_limit,
         });
+        try writer.print(",\"inactive_seeding_time_limit\":{d}", .{entry.inactive_seeding_time_limit});
+        try writer.writeAll(",\"share_limit_action\":");
+        try jsonString(writer, @tagName(entry.share_limit_action));
         try writer.writeAll(",\"trackers\":");
         try writeJsonStrings(writer, entry.trackers);
         try writer.print(",\"total_uploaded\":{d},\"total_downloaded\":{d}", .{ entry.total_uploaded, entry.total_downloaded });
@@ -1388,6 +1844,10 @@ pub fn writeJson(report: Report, writer: *std.Io.Writer) !void {
             if (entry.already_imported) "true" else "false",
             entry.shared_paths,
         });
+        if (report.applied) {
+            try writer.writeAll(",\"outcome\":");
+            try jsonString(writer, entry.outcome.label());
+        }
         try writer.writeAll(",\"warnings\":");
         try writeJsonWarnings(writer, entry.warnings);
         try writer.writeByte('}');
@@ -1401,7 +1861,12 @@ pub fn writeUsage(writer: *std.Io.Writer) !void {
             "  varuna-tools import [options] <source-dir>\n" ++
             "    --from <auto|qbittorrent|rtorrent>  Source format (default: auto)\n" ++
             "    --path-map <old>=<new>             Prefix-translate save paths (repeatable)\n" ++
-            "    --resume-db <path>                 Read-only check against a Varuna resume DB\n" ++
+            "    --resume-db <path>                 Dry-run check or explicit --apply target\n" ++
+            "    --apply                            Apply offline into explicit --resume-db\n" ++
+            "    --start-state <stopped|preserve>   Initial state (default: stopped)\n" ++
+            "    --include-incomplete               Import missing/size-mismatch as stopped\n" ++
+            "    --batch-size <n>                   Torrents per transaction (default: 64)\n" ++
+            "    --atomic                           One transaction for the whole import\n" ++
             "    --format <human|json>              Output format (default: human)\n" ++
             "    --limit <n>                        Inspect at most n torrents\n" ++
             "    -h, --help                         Show this help\n" ++

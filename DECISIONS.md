@@ -19,6 +19,19 @@ Use [STATUS.md](STATUS.md) for the running list of completed work, next work, an
 
 The compatibility baseline is **qBittorrent 5.3.2 / WebAPI 2.16.2**. The performance shell uses an exact 5.3.2 source override, while other shells keep their nixpkgs package. Varuna reports the matching version pair, follows the 5.3.2 response forms, serializes per-torrent share actions in torrent info/properties/sync, and retains client support for older `200` login/add responses. The compatibility check and TUI selector cover this contract. This supersedes the 5.1.4 comparison baseline and the earlier 5.3.2 upgrade target.
 
+### 2026-12-28 Keep collection import offline and stopped by default
+
+`varuna-tools import` never starts the daemon or opens network sockets. Inspection
+is read-only; `--apply` requires an explicit `--resume-db` and writes only that
+database. Revalidate manifest paths with `stat` immediately before apply, never
+read payload bytes, and keep the source collection unchanged. Imported torrents
+start stopped unless `--start-state preserve` is explicitly selected. Incomplete
+files require `--include-incomplete` and are saved stopped with a fresh recheck.
+Batch transactions bound normal apply memory and rollback scope; `--atomic`
+streams source entries through one transaction without retaining their metainfo
+buffers. See the
+[Phase 2 collection importer report](progress-reports/2026-12-28-collection-importer-phase2.md).
+
 ### 2026-12-28 Split formal verification across Lean 4, TLA+, and Z3 by tool strength
 
 Keep `formal/` organized into three complementary pillars inside `nix develop .#formal` instead of forcing one solver past its limits:

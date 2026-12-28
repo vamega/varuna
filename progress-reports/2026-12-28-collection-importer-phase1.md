@@ -56,21 +56,22 @@ leak.
 - Keeping redaction as a small pure function makes passkey safety directly
   testable and mutation-tested.
 
-## Remaining issues / follow-up (Phase 2)
+## Phase 2 follow-up
 
-- Phase 2 should apply an approved dry-run plan in bounded batches: add
-  torrents via the existing `skip_checking` path, carry category/tags/limits/
-  stopped state/priorities, and retain per-item results. It must re-validate
-  paths at apply time (the dry run is a snapshot).
+Phase 2 adds the explicit offline `--apply --resume-db <path>` path, bounded
+transactions, stat-only apply-time revalidation, stopped-by-default imports,
+incomplete opt-in, idempotency (including full v2 hashes), and per-item
+outcomes. See [the Phase 2 report](2026-12-28-collection-importer-phase2.md).
 - Renamed files (`mapped_files`) and renamed rTorrent root folders remain
   conflicts rather than automatic moves/copies until storage supports safe
   cross-root relocation.
 - qBittorrent tracker overrides use `trackers` list comparison; edits/removals
   can be surfaced more explicitly if needed. rTorrent `throttle_name` has no
   Varuna equivalent, so only a warning is emitted.
-- The importer keeps source file bytes in its caller arena for the report;
-  large collections could use per-item temporary arenas if memory becomes an
-  issue.
+- The inspector now uses per-item temporary arenas and copies only report
+  fields, so large source metainfo/state files do not accumulate across items.
+- Identical tracker URLs whose tier changes are not represented as a distinct
+  override; source URL additions/removals are carried over.
 
 ## Verification
 

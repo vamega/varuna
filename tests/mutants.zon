@@ -5380,6 +5380,36 @@
         .new = "if (stat.kind != .file) {",
     },
     .{
+        .name = "importer-defaults-applied-torrents-to-stopped",
+        .file = "src/tools/importer.zig",
+        .old = "const state: store_mod.RunState = if (incomplete or options.start_state == .stopped or entry.paused) .stopped else .running;",
+        .new = "const state: store_mod.RunState = if (incomplete or options.start_state == .stopped or entry.paused) .running else .running;",
+    },
+    .{
+        .name = "importer-never-imports-renamed-conflict",
+        .file = "src/tools/importer.zig",
+        .old = "            .renamed_conflict => {\n                entries[index].outcome = .skipped_conflict;\n                continue;\n            },",
+        .new = "            .renamed_conflict => {},",
+    },
+    .{
+        .name = "importer-reimport-replaces-existing-row",
+        .file = "src/storage/torrent_store.zig",
+        .old = "        if (try self.exists(info_hash)) return true;",
+        .new = "        _ = info_hash;\n        if (false) return true;",
+    },
+    .{
+        .name = "importer-drops-lifetime-transfer-totals",
+        .file = "src/tools/importer.zig",
+        .old = ".total_uploaded = entry.total_uploaded",
+        .new = ".total_uploaded = 0",
+    },
+    .{
+        .name = "importer-skips-unchecked-piece-bitfield",
+        .file = "src/tools/importer.zig",
+        .old = "const unchecked = if (skip_check) try allPiecesBitfield(arena, entry.piece_count) else \"\";",
+        .new = "const unchecked = \"\";",
+    },
+    .{
         .name = "dht-ipv6-persisted-with-brackets",
         .file = "src/dht/persistence.zig",
         .old = "            const bare: std.Io.net.Ip6Address.Unresolved = .{\n                .bytes = ip6.addr,\n                .interface_name = null,\n            };\n            break :blk std.fmt.bufPrint(buf, \"{f}\", .{bare}) catch null;",

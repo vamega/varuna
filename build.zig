@@ -381,6 +381,23 @@ pub fn build(b: *std.Build) void {
     const run_combined_tests = b.addRunArtifact(combined_tests);
     run_combined_tests.setCwd(b.path("."));
     test_step.dependOn(&run_combined_tests.step);
+
+    // Phase 2 importer tests use synthetic files and SQLite only. Keeping a
+    // focused target lets safety-sensitive importer changes run without
+    // starting the broader suite's local daemon/network fixtures.
+    const importer_tests = b.addTest(.{
+        .name = "importer-tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/all.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &varuna_import,
+        }),
+        .filters = &.{ "offline ", "qbittorrent single file ready torrent" },
+    });
+    importer_tests.root_module.addOptions("sim_options", few_seeds);
+    const test_importer_step = b.step("test-importer", "Run synthetic offline collection importer tests only");
+    test_importer_step.dependOn(&b.addRunArtifact(importer_tests).step);
     test_step.dependOn(&run_daemon_tests.step);
     properties.add(b, .{
         .target = target,

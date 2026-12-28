@@ -253,6 +253,8 @@ test "qbittorrent single file ready torrent carries fields and redacts trackers"
     try fr.kvInt("max_upload", 0);
     try fr.kvInt("qBt-ratioLimit", 1500);
     try fr.kvInt("qBt-seedingTimeLimit", 60);
+    try fr.kvInt("qBt-inactiveSeedingTimeLimit", 30);
+    try fr.kvBytes("qBt-shareLimitAction", "RemoveWithContent");
     try fr.kvInt("sequential_download", 1);
     try fr.kvInt("super_seeding", 0);
     try fr.kvBytes("qBt-contentLayout", "Original");
@@ -293,6 +295,8 @@ test "qbittorrent single file ready torrent carries fields and redacts trackers"
     try testing.expectEqual(@as(u64, 0), entry.ul_limit);
     try testing.expectEqual(@as(f64, 1.5), entry.ratio_limit);
     try testing.expectEqual(@as(i64, 60), entry.seeding_time_limit);
+    try testing.expectEqual(@as(i64, 30), entry.inactive_seeding_time_limit);
+    try testing.expectEqual(varuna.share_limit_action.ShareLimitAction.remove_with_content, entry.share_limit_action);
     try testing.expectEqual(@as(u64, 123), entry.total_uploaded);
     try testing.expectEqual(@as(u64, 456), entry.total_downloaded);
     try testing.expectEqual(@as(i64, 1000), entry.added_time);
@@ -881,6 +885,319 @@ test "path traversal torrent is a per-item error and does not abort the scan" {
             try testing.expectEqual(importer.DataStatus.ready, entry.data_status);
         }
     }
+}
+
+test "offline apply imports safe qBittorrent rows idempotently and restores them" {
+    var fx = try Fixture.init();
+    defer fx.deinit();
+    const a = fx.a();
+    const qdir = try fx.path("qbit-apply");
+    const ready_meta_bytes = try torrentV1Single(a, "ready.bin", 5, "https://tracker.example/announce");
+    const ready_meta = try parseMetainfoHash(a, ready_meta_bytes);
+    try fx.write("qbit-apply/ready.torrent", ready_meta_bytes);
+    try fx.write("data/ready.bin", "hello");
+    const hybrid_bytes = try torrentHybridSingle(a, "hybrid.bin", 5);
+    const hybrid_meta = try parseMetainfoHash(a, hybrid_bytes);
+    const hybrid_v2 = hybrid_meta.info_hash_v2.?;
+    try fx.write("qbit-apply/hybrid.torrent", hybrid_bytes);
+    try fx.write("data/hybrid.bin", "hello");
+    var hybrid_fr: Builder = .{ .a = a };
+    try hybrid_fr.raw("d");
+    try hybrid_fr.kvBytes("info-hash", &hybrid_meta.info_hash);
+    try hybrid_fr.kvBytes("info-hash2", &hybrid_v2);
+    try hybrid_fr.kvBytes("qBt-savePath", try fx.path("data"));
+    try hybrid_fr.raw("e");
+    try fx.write("qbit-apply/hybrid.fastresume", try hybrid_fr.finish());
+
+    var ready_fr: Builder = .{ .a = a };
+    try ready_fr.raw("d");
+    try ready_fr.kvBytes("info-hash", &ready_meta.info_hash);
+    try ready_fr.kvBytes("qBt-name", "Ready display");
+    try ready_fr.kvBytes("qBt-savePath", try fx.path("data"));
+    try ready_fr.kvBytes("qBt-downloadPath", try fx.path("incomplete"));
+    try ready_fr.kvBytes("qBt-category", "library/movies");
+    try ready_fr.kvStringList("qBt-tags", &.{ "imported", "private" });
+    try ready_fr.kvInt("paused", 0);
+    try ready_fr.kvIntList("file_priority", &.{6});
+    try ready_fr.kvInt("max_download", 111);
+    try ready_fr.kvInt("max_upload", 222);
+    try ready_fr.kvInt("qBt-ratioLimit", 1750);
+    try ready_fr.kvInt("qBt-seedingTimeLimit", 60);
+    try ready_fr.kvInt("qBt-inactiveSeedingTimeLimit", 45);
+    try ready_fr.kvBytes("qBt-shareLimitAction", "EnableSuperSeeding");
+    try ready_fr.kvInt("sequential_download", 1);
+    try ready_fr.kvInt("super_seeding", 1);
+    try ready_fr.kvInt("total_uploaded", 1234);
+    try ready_fr.kvInt("total_downloaded", 5678);
+    try ready_fr.kvInt("added_time", 1000);
+    try ready_fr.kvInt("completed_time", 2000);
+    try ready_fr.kvInt("active_time", 300);
+    try ready_fr.kvInt("seeding_time", 400);
+    try ready_fr.kvTrackersOneTier(&.{"https://tracker.example/announce/REALPASSKEY"});
+    try ready_fr.raw("e");
+    const ready_state_bytes = try ready_fr.finish();
+    try fx.write("qbit-apply/ready.fastresume", ready_state_bytes);
+
+    const missing_bytes = try torrentV1Single(a, "missing.bin", 7, null);
+    const missing_meta = try parseMetainfoHash(a, missing_bytes);
+    try fx.write("qbit-apply/missing.torrent", missing_bytes);
+    var missing_fr: Builder = .{ .a = a };
+    try missing_fr.raw("d");
+    try missing_fr.kvBytes("info-hash", &missing_meta.info_hash);
+    try missing_fr.kvBytes("qBt-savePath", try fx.path("absent"));
+    try missing_fr.kvInt("paused", 0);
+    try missing_fr.raw("e");
+    try fx.write("qbit-apply/missing.fastresume", try missing_fr.finish());
+
+    const conflict_bytes = try torrentV1Single(a, "renamed.bin", 5, null);
+    const conflict_meta = try parseMetainfoHash(a, conflict_bytes);
+    try fx.write("data/renamed.bin", "hello");
+    try fx.write("qbit-apply/renamed.torrent", conflict_bytes);
+    var conflict_fr: Builder = .{ .a = a };
+    try conflict_fr.raw("d");
+    try conflict_fr.kvBytes("info-hash", &conflict_meta.info_hash);
+    try conflict_fr.kvBytes("qBt-savePath", try fx.path("data"));
+    try conflict_fr.kvStringList("mapped_files", &.{"renamed.bin"});
+    try conflict_fr.raw("e");
+    try fx.write("qbit-apply/renamed.fastresume", try conflict_fr.finish());
+
+    const db_path = try fx.path("resume.db");
+    const args = [_][]const u8{ "varuna-tools", "import", "--apply", "--resume-db", db_path, "--format", "json", qdir };
+    const output = try runCli(testing.allocator, &args);
+    defer testing.allocator.free(output);
+    try testing.expect(std.mem.indexOf(u8, output, "REALPASSKEY") == null);
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, output, .{});
+    defer parsed.deinit();
+    const summary = parsed.value.object.get("apply_summary").?.object;
+    try testing.expectEqual(@as(i64, 2), summary.get("imported").?.integer);
+    try testing.expectEqual(@as(i64, 1), summary.get("skipped_incomplete").?.integer);
+    try testing.expectEqual(@as(i64, 1), summary.get("skipped_conflict").?.integer);
+
+    const db_z = try std.fmt.allocPrintSentinel(a, "{s}", .{db_path}, 0);
+    var store = try varuna.storage.torrent_store.TorrentStore.open(db_z);
+    const saved = try store.load(a, ready_meta.info_hash);
+    try testing.expectEqualStrings("Ready display", saved.name);
+    try testing.expectEqualStrings(try fx.path("data"), saved.save_path);
+    try testing.expectEqualStrings(try fx.path("incomplete"), saved.download_path);
+    try testing.expectEqualStrings("library/movies", saved.category);
+    try testing.expectEqual(@as(usize, 2), saved.tags.len);
+    try testing.expectEqual(varuna.storage.torrent_store.RunState.stopped, saved.run_state);
+    try testing.expect(saved.sequential_download and saved.super_seeding);
+    try testing.expectEqual(@as(u64, 111), saved.dl_limit);
+    try testing.expectEqual(@as(u64, 222), saved.ul_limit);
+    try testing.expectEqual(@as(f64, 1.75), saved.ratio_limit);
+    try testing.expectEqual(@as(i64, 60), saved.seeding_time_limit);
+    try testing.expectEqual(@as(i64, 45), saved.inactive_seeding_time_limit);
+    try testing.expectEqual(varuna.share_limit_action.ShareLimitAction.enable_super_seeding, saved.share_limit_action);
+    try testing.expectEqual(@as(i64, 400), saved.seeding_time);
+    try testing.expectEqual(@as(i64, 400), saved.active_time);
+    try testing.expectEqual(@as(i64, 0), saved.inactive_seeding_time);
+    try testing.expectEqual(@as(i64, 1000), saved.added_on);
+    try testing.expectEqual(@as(i64, 2000), saved.completed_on);
+    try testing.expectEqualSlices(u8, &.{6}, saved.file_priorities);
+    try testing.expect(!saved.files_created);
+    try testing.expect(!saved.needs_recheck);
+    try testing.expectEqualSlices(u8, &.{0x80}, saved.unchecked_pieces);
+    try testing.expect(try store.hasTorrentIdentity(@as([20]u8, @splat(0xee)), hybrid_v2));
+    const stats = try store.loadTransferStats(ready_meta.info_hash);
+    try testing.expectEqual(@as(u64, 1234), stats.total_uploaded);
+    try testing.expectEqual(@as(u64, 5678), stats.total_downloaded);
+    try testing.expectEqual(@as(u64, 0), stats.total_wasted);
+    try testing.expectEqual(@as(usize, 2), saved.trackers.len);
+    var real_tracker_found = false;
+    for (saved.trackers) |tracker| {
+        if (std.mem.indexOf(u8, tracker.url, "REALPASSKEY") != null) real_tracker_found = true;
+    }
+    try testing.expect(real_tracker_found);
+
+    // Second application is a no-op, including for the v1 primary key.
+    const again = try runCli(testing.allocator, &args);
+    defer testing.allocator.free(again);
+    const again_parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, again, .{});
+    defer again_parsed.deinit();
+    try testing.expectEqual(@as(i64, 0), again_parsed.value.object.get("apply_summary").?.object.get("imported").?.integer);
+    try testing.expectEqual(@as(i64, 2), again_parsed.value.object.get("apply_summary").?.object.get("skipped_existing").?.integer);
+    store.close();
+
+    // The real restorer must accept this resume row; restoring does not start
+    // the session or perform tracker, DHT, peer, or payload I/O.
+    var list_store = try varuna.storage.torrent_store.TorrentStore.open(db_z);
+    const hashes = try list_store.list(a);
+    list_store.close();
+    const rng = varuna.runtime.Random.simRandom(0x1234);
+    const Restorer = varuna.daemon.torrent_restorer.TorrentRestorerOf(varuna.io.backend.RealIO);
+    var restorer = try Restorer.create(a, .{
+        .db_path = db_z,
+        .hashes = hashes,
+        .deletions = &.{},
+        .random = rng,
+        .masquerade_as = null,
+    });
+    defer restorer.destroy();
+    var restored_count: usize = 0;
+    while (true) {
+        if (restorer.take()) |restored| {
+            switch (restored) {
+                .torrent => |item| {
+                    defer {
+                        item.session.deinit();
+                        a.destroy(item.session);
+                        a.free(item.move_target);
+                    }
+                    try testing.expect(!item.session.is_unloadable);
+                    try testing.expect(item.session.error_message == null);
+                    try testing.expectEqual(varuna.storage.torrent_store.RunState.stopped, item.run_state);
+                    restored_count += 1;
+                },
+                else => return error.RestorerDidNotRestoreTorrent,
+            }
+        } else if (restorer.isFinished()) {
+            break;
+        } else {
+            std.Thread.yield() catch {};
+        }
+    }
+    try testing.expectEqual(@as(usize, 2), restored_count);
+
+    // Missing files stay out by default, then are imported stopped and marked
+    // for a recheck when the operator opts in.
+    const incomplete_args = [_][]const u8{ "varuna-tools", "import", "--apply", "--include-incomplete", "--resume-db", db_path, "--format", "json", qdir };
+    const incomplete_output = try runCli(testing.allocator, &incomplete_args);
+    defer testing.allocator.free(incomplete_output);
+    const incomplete_parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, incomplete_output, .{});
+    defer incomplete_parsed.deinit();
+    try testing.expectEqual(@as(i64, 1), incomplete_parsed.value.object.get("apply_summary").?.object.get("imported").?.integer);
+
+    var verify_store = try varuna.storage.torrent_store.TorrentStore.open(db_z);
+    const incomplete_saved = try verify_store.load(a, missing_meta.info_hash);
+    try testing.expectEqual(varuna.storage.torrent_store.RunState.stopped, incomplete_saved.run_state);
+    try testing.expect(incomplete_saved.needs_recheck);
+    try testing.expectEqual(@as(usize, 0), incomplete_saved.unchecked_pieces.len);
+    verify_store.close();
+
+    // No implicit destination is ever chosen.
+    var error_out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer error_out.deinit();
+    try testing.expectError(error.ResumeDbRequired, varuna.app.run(testing.allocator, &.{ "varuna-tools", "import", "--apply", qdir }, &error_out.writer));
+    try testing.expect(std.mem.indexOf(u8, error_out.writer.buffered(), "--resume-db") != null);
+    try testing.expectEqual(@as(u64, 5), (try fs.cwd().statFile(try fx.path("data/ready.bin"))).size);
+    try testing.expectEqualSlices(u8, ready_state_bytes, try fs.cwd().readFileAlloc(a, try fx.path("qbit-apply/ready.fastresume"), 1 << 20));
+}
+
+test "offline rTorrent apply preserves active state and skips renamed roots" {
+    var fx = try Fixture.init();
+    defer fx.deinit();
+    const a = fx.a();
+    const rdir = try fx.path("rt-session");
+    try fx.mkdir("rt-session");
+
+    const single = try torrentV1Single(a, "one.bin", 5, null);
+    const single_meta = try parseMetainfoHash(a, single);
+    try fx.write("rt-session/one.torrent", single);
+    try fx.write("rt-data/one.bin", "hello");
+    var active: Builder = .{ .a = a };
+    try active.raw("d");
+    try active.kvBytes("directory", try fx.path("rt-data"));
+    try active.kvInt("state", 1);
+    try active.kvBytes("custom1", "films");
+    try active.kvBytes("custom2", "tag%20one");
+    try active.kvInt("custom_addtime", 50);
+    try active.kvInt("timestamp.finished", 100);
+    try active.kvInt("total_uploaded", 17);
+    try active.kvInt("total_downloaded", 29);
+    try active.raw("e");
+    try fx.write("rt-session/one.torrent.rtorrent", try active.finish());
+    var resume_builder: Builder = .{ .a = a };
+    try resume_builder.raw("d");
+    try resume_builder.key("files");
+    try resume_builder.raw("ld");
+    try resume_builder.kvInt("priority", 2);
+    try resume_builder.raw("eee");
+    try fx.write("rt-session/one.torrent.libtorrent_resume", try resume_builder.finish());
+
+    const multi_files = [_]FileSpec{
+        .{ .path = &.{"a"}, .length = 1 },
+        .{ .path = &.{"b"}, .length = 1 },
+    };
+    const renamed = try torrentV1Multi(a, "RightRoot", &multi_files, null);
+    try fx.write("rt-session/renamed.torrent", renamed);
+    var renamed_state: Builder = .{ .a = a };
+    try renamed_state.raw("d");
+    try renamed_state.kvBytes("directory", try fx.path("wrong-root"));
+    try renamed_state.kvBytes("directory_base", try fx.path("rt-data"));
+    try renamed_state.kvInt("state", 1);
+    try renamed_state.raw("e");
+    try fx.write("rt-session/renamed.torrent.rtorrent", try renamed_state.finish());
+
+    const db_path = try fx.path("rt-resume.db");
+    const output = try runCli(testing.allocator, &.{
+        "varuna-tools",  "import",   "--apply",  "--resume-db", db_path,
+        "--start-state", "preserve", "--format", "json",        rdir,
+    });
+    defer testing.allocator.free(output);
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, output, .{});
+    defer parsed.deinit();
+    const summary = parsed.value.object.get("apply_summary").?.object;
+    try testing.expectEqual(@as(i64, 1), summary.get("imported").?.integer);
+    try testing.expectEqual(@as(i64, 1), summary.get("skipped_conflict").?.integer);
+
+    const db_z = try std.fmt.allocPrintSentinel(a, "{s}", .{db_path}, 0);
+    var store = try varuna.storage.torrent_store.TorrentStore.open(db_z);
+    defer store.close();
+    const saved = try store.load(a, single_meta.info_hash);
+    try testing.expectEqual(varuna.storage.torrent_store.RunState.running, saved.run_state);
+    try testing.expectEqualStrings("films", saved.category);
+    try testing.expectEqual(@as(usize, 1), saved.tags.len);
+    try testing.expectEqualStrings("tag one", saved.tags[0]);
+    try testing.expectEqual(@as(i64, 100), saved.completed_on);
+    try testing.expectEqualSlices(u8, &.{6}, saved.file_priorities);
+    const stats = try store.loadTransferStats(single_meta.info_hash);
+    try testing.expectEqual(@as(u64, 17), stats.total_uploaded);
+    try testing.expectEqual(@as(u64, 29), stats.total_downloaded);
+}
+
+test "offline atomic apply rolls back all rows after a database write failure" {
+    var fx = try Fixture.init();
+    defer fx.deinit();
+    const a = fx.a();
+    const qdir = try fx.path("atomic-source");
+    try fx.mkdir("atomic-source");
+    try fx.write("atomic-data/one.bin", "hello");
+    const torrent = try torrentV1Single(a, "one.bin", 5, null);
+    const meta = try parseMetainfoHash(a, torrent);
+    try fx.write("atomic-source/one.torrent", torrent);
+    var state: Builder = .{ .a = a };
+    try state.raw("d");
+    try state.kvBytes("info-hash", &meta.info_hash);
+    try state.kvBytes("qBt-savePath", try fx.path("atomic-data"));
+    try state.kvBytes("qBt-category", "atomic");
+    try state.raw("e");
+    try fx.write("atomic-source/one.fastresume", try state.finish());
+
+    const db_path = try fx.path("atomic.db");
+    const db_z = try std.fmt.allocPrintSentinel(a, "{s}", .{db_path}, 0);
+    {
+        var initial = try varuna.storage.torrent_store.TorrentStore.open(db_z);
+        initial.close();
+    }
+    const sqlite = varuna.storage.sqlite3;
+    var raw_db: ?*sqlite.Db = null;
+    try testing.expectEqual(sqlite.SQLITE_OK, sqlite.sqlite3_open_v2(db_z, &raw_db, sqlite.SQLITE_OPEN_READWRITE, null));
+    defer _ = sqlite.sqlite3_close(raw_db.?);
+    try sqlite.exec(raw_db.?, "CREATE TRIGGER fail_import_stats BEFORE INSERT ON transfer_stats BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END");
+
+    const output = try runCli(testing.allocator, &.{
+        "varuna-tools", "import", "--apply", "--atomic", "--resume-db", db_path,
+        "--format",     "json",   qdir,
+    });
+    defer testing.allocator.free(output);
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, output, .{});
+    defer parsed.deinit();
+    const summary = parsed.value.object.get("apply_summary").?.object;
+    try testing.expectEqual(@as(i64, 1), summary.get("failed").?.integer);
+    var store = try varuna.storage.torrent_store.TorrentStore.open(db_z);
+    defer store.close();
+    try testing.expectEqual(@as(usize, 0), (try store.list(a)).len);
 }
 
 test "CLI auto detection limit JSON help errors and read-only resume DB" {

@@ -574,6 +574,47 @@ pub const TorrentStore = struct {
         };
     }
 
+    /// Import and maintenance tools can stream one logical batch while keeping
+    /// large source metainfo buffers short-lived. The caller must roll back
+    /// after any failed `applyChange` or `commitBatch`.
+    pub fn beginBatch(self: *TorrentStore) sqlite.Error!void {
+        try sqlite.exec(self.db, "BEGIN IMMEDIATE");
+    }
+
+    pub fn applyChange(self: *TorrentStore, change: Change) sqlite.Error!void {
+        try self.applyOne(change);
+    }
+
+    pub fn commitBatch(self: *TorrentStore) sqlite.Error!void {
+        try sqlite.exec(self.db, "COMMIT");
+    }
+
+    pub fn rollbackBatch(self: *TorrentStore) void {
+        sqlite.exec(self.db, "ROLLBACK") catch {};
+    }
+
+    /// Associates the daemon's v1/truncated key with the full BEP 52 hash.
+    pub fn saveInfoHashV2(self: *TorrentStore, info_hash: InfoHash, hash: [32]u8) sqlite.Error!void {
+        try self.run(.save_v2_hash, .{ info_hash, Blob{ .bytes = &hash } });
+    }
+
+    /// A v2 hash can identify a hybrid torrent whose canonical key is its
+    /// unrelated v1 hash, so checking only the primary key is insufficient.
+    pub fn hasTorrentIdentity(self: *TorrentStore, info_hash: InfoHash, info_hash_v2: ?[32]u8) sqlite.Error!bool {
+        if (try self.exists(info_hash)) return true;
+        const hash = info_hash_v2 orelse return false;
+        const stmt = try sqlite.prepare(self.db, "SELECT 1 FROM info_hash_v2 WHERE info_hash_v2 = ?1 LIMIT 1");
+        defer _ = sqlite.sqlite3_finalize(stmt);
+        const bind_code = sqlite.sqlite3_bind_blob(stmt, 1, &hash, hash.len, sqlite.SQLITE_TRANSIENT);
+        if (bind_code != sqlite.SQLITE_OK) return sqlite.errorOf(bind_code);
+        const code = sqlite.sqlite3_step(stmt);
+        return switch (code) {
+            sqlite.SQLITE_ROW => true,
+            sqlite.SQLITE_DONE => false,
+            else => sqlite.errorOf(code),
+        };
+    }
+
     /// Why the last `apply` failed, in the words of SQLite.
     pub fn failureText(self: *const TorrentStore) []const u8 {
         return self.failure.buffer[0..self.failure.len];
@@ -895,6 +936,7 @@ const Query = enum {
     set_share_limits,
     add_tracker,
     set_stats,
+    save_v2_hash,
     set_dht_search,
     add_deletion,
     set_deletion_selection,
@@ -977,6 +1019,7 @@ const Query = enum {
             .ban_address => "INSERT OR REPLACE INTO banned_ips (address, source, reason, created_at) VALUES (?1, ?2, ?3, ?4)",
             .ban_range => "INSERT INTO banned_ranges (start_addr, end_addr, source, created_at) VALUES (?1, ?2, ?3, ?4)",
             .set_stats => "INSERT OR REPLACE INTO transfer_stats (info_hash, total_uploaded, total_downloaded, total_wasted) VALUES (?1, ?2, ?3, ?4)",
+            .save_v2_hash => "INSERT INTO info_hash_v2 (info_hash, info_hash_v2) VALUES (?1, ?2) ON CONFLICT(info_hash) DO UPDATE SET info_hash_v2 = excluded.info_hash_v2",
 
             .set_dht_search => "UPDATE torrents SET dht_searched_on = ?2 WHERE info_hash = ?1",
 
