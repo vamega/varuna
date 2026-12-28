@@ -15,6 +15,15 @@ Use [STATUS.md](STATUS.md) for the running list of completed work, next work, an
 
 ## Decision Entries
 
+### 2026-12-28 Split formal verification across Lean 4, TLA+, and Z3 by tool strength
+
+Keep `formal/` organized into three complementary pillars inside `nix develop .#formal` instead of forcing one solver past its limits:
+- **Lean 4 (`formal/lean/`, std-only, no Mathlib)** owns unbounded inductive data structures (`HugePageCache`, `DownloadPool`, `BuffersAndBitfield`), algebraic refcount/ownership conservation (`IoContract`/`LoanHolder`, `SeedCache`, `UtpSharedPacket`, `FileHandles`, `TorrentStoreWriter`), and frozen protocol/math specifications (BEP 52 Merkle, layout bijection, `file_owners`, uTP modular seq/SACK, DHT `PeerStore`, `SmartBan`, `QueueManager`). Every module carries a `-- @provenance:` header checked against live Zig files/symbols, pairs safety proofs with non-vacuity bug witnesses, and passes a zero-`sorry` `CheckAxioms.lean` audit.
+- **TLA+ / TLC (`formal/tla/`)** owns bounded reactive interleavings, fine-grained multi-thread lock/condvar races, and temporal liveness under weak fairness (`RpcClientSlot.tla`, `BlockingOpPool.tla`), with strict TLC exit-code and invariant-name verification on negative bug configs.
+- **Z3 (`formal/z3/`)** owns fixed-width 32/64-bit `QF_BV` arithmetic, alignment, struct layouts, and `Optimize` minimal-threshold discovery (`proof1`–`proof5`).
+
+See [formal/README.md](formal/README.md) and the [implementation report](progress-reports/2026-12-28-formal-lean-and-audit-fixes.md).
+
 ### 2026-12-28 Keep inactive seeding time monotonic and reset it on upload
 
 qBittorrent 5.1.4 derives inactive seeding time from libtorrent's time since

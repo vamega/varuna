@@ -57,7 +57,7 @@ Required local setup:
 - Nix default dev shell (`nix develop`) includes the normal build/test harness tools: SQLite, c-ares, BoringSSL, liburing, opentracker, Python, curl, diffutils (`cmp`), zip, pkg-config, and git
 - Nix terminal client dev shell (`nix develop .#tui`) adds `rsvg-convert` and fonts for pictures of `varuna-tui`
 - Nix performance dev shell (`nix develop .#performance-tools`) adds `strace`, Linux `perf`, and `qbittorrent-nox` for profiling and public-swarm parity checks
-- Nix formal verification dev shell (`nix develop .#formal`) adds `tlaplus` (`tlc`), `z3`, Python `z3-solver`, and `valgrind` for `zig build verify-tla`, `zig build verify-z3`, and `zig build test-valgrind` (see [formal/README.md](formal/README.md))
+- Nix formal verification dev shell (`nix develop .#formal`) adds `lean4`, `tlaplus` (`tlc`), `z3`, Python `z3-solver`, and `valgrind` for `zig build verify-lean`, `zig build verify-tla`, `zig build verify-z3`, and `zig build test-valgrind` (see [formal/README.md](formal/README.md))
 - local Linux/io_uring docs for substantial kernel work: `man-db`, `manpages`, `manpages-dev`, `manpages-posix`, `manpages-posix-dev`, `liburing-dev`
 - git submodules initialized with `git submodule update --init`
 - `vendor/boringssl` and `vendor/c-ares` initialized for default bundled builds, or use the system-link build flags with matching system packages
@@ -134,7 +134,7 @@ Core commands:
 - `zig build sim-daemon-long` (new seeds for 10 minutes; run it after changes to sessions, peers or trackers)
 - `zig build test-ctl-e2e`
 - `zig build test-syscalls`
-- `zig build verify-tla` / `zig build verify-z3` / `zig build test-valgrind` - formal models (TLA+/TLC, Z3) and C FFI Valgrind memcheck (needs `nix develop .#formal`; see [formal/README.md](formal/README.md))
+- `zig build verify-lean` / `zig build verify-tla` / `zig build verify-z3` / `zig build test-valgrind` - formal models (Lean 4, TLA+/TLC, Z3) and C FFI Valgrind memcheck (needs `nix develop .#formal`; see [formal/README.md](formal/README.md))
 - `zig build test-api-compat` - compares the WebAPI with a real qBittorrent (needs `nix develop .#performance-tools`)
 - `zig build test-magnets` - magnet links with varuna and a real qBittorrent (needs `nix develop .#performance-tools`)
 - `zig build test-restart-e2e` - stops and kills real daemons, and checks that their torrents come back
@@ -222,6 +222,7 @@ When adding daemon I/O, use the ring or event loop and run `zig build test-sysca
 See [docs/io_uring_static_violation_analysis.md](docs/io_uring_static_violation_analysis.md) for the static analysis of current and historical violations.
 
 ## Key Docs
+- [Lean 4 formal verification suite and audit fixes](progress-reports/2026-12-28-formal-lean-and-audit-fixes.md) - 18 std-only Lean 4 modules (unified `io_uring` `LoanHolder`, BEP 52 Merkle, layout bijection, file ownership, uTP seq/SACK, DHT `PeerStore`, allocators), `BlockingOpPool.tla`, sharpened `QF_BV` Z3 suite, and real fixes in `peer_store`, `file_owners`, `ledbat`, `layout`, and `mutants`
 - [Share limits](progress-reports/2026-12-28-share-limits.md) - inactive seeding limits, per-torrent share-limit actions and schema v8 persistence
 - [Transfer accounting](progress-reports/2026-12-28-transfer-accounting.md) - wire bytes vs verified bytes, daemon-run session totals, qBittorrent share ratios and persisted monotonic active time
 - [Bug audit sweep](progress-reports/2026-12-28-bug-audit-sweep.md) - DHT IPv6 persistence round-trip, OOM-safe `MerkleCache`/`BanList`, epoll re-entrant `tick` guards, and whole-daemon simulator handling of lost requests and slot changes between polls
