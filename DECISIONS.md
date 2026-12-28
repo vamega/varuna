@@ -15,6 +15,33 @@ Use [STATUS.md](STATUS.md) for the running list of completed work, next work, an
 
 ## Decision Entries
 
+### 2026-12-28 Keep inactive seeding time monotonic and reset it on upload
+
+qBittorrent 5.1.4 derives inactive seeding time from libtorrent's time since
+the last upload or download, which continues across pauses and daemon
+downtime. That would charge a stopped torrent or an offline daemon for time
+when it could not seed. Keep a monotonic counter for seconds while the torrent
+is running in `.seeding` with no payload upload. A payload upload observed on
+the main loop resets it to zero, and leaving seeding for downloading clears it.
+Stopped, paused, queued, checking, moving, errored and offline time pauses the
+counter. Persist whole seconds in schema v8 (`torrents.inactive_seeding_time`
+plus `share_limits.inactive_seeding_time_limit` and `share_limits.share_limit_action`)
+at transitions, staggered five-minute checkpoints and shutdown. See the
+[share-limits report](progress-reports/2026-12-28-share-limits.md).
+
+### 2026-12-28 Resolve share-limit actions per torrent
+
+Keep qBittorrent's four global `max_ratio_act` codes (stop, remove, enable
+super-seeding, remove with content) instead of collapsing the last two. Let a
+per-torrent action override the global one; `Default` inherits it. A
+`RemoveWithContent` action must use the same ownership-checked event-loop
+deletion path as `torrents/delete` with `deleteFiles=true`, so shared files
+survive and active moves or unloadable torrents are never force-deleted.
+Enabling super-seeding is idempotent: already-super-seeding torrents produce no
+action. `torrents/setShareLimits` requires all three limits as qBittorrent 5.1.4
+does, and accepting `shareLimitAction` there is a varuna extension that preserves
+the stored action when omitted; unknown names map to `Default`.
+
 ### 2026-12-27 Keep the peers of the DHT in one table of fixed size
 
 Anybody can announce any info-hash to a DHT node, so the store must have

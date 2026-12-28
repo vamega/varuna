@@ -222,6 +222,7 @@ When adding daemon I/O, use the ring or event loop and run `zig build test-sysca
 See [docs/io_uring_static_violation_analysis.md](docs/io_uring_static_violation_analysis.md) for the static analysis of current and historical violations.
 
 ## Key Docs
+- [Share limits](progress-reports/2026-12-28-share-limits.md) - inactive seeding limits, per-torrent share-limit actions and schema v8 persistence
 - [Transfer accounting](progress-reports/2026-12-28-transfer-accounting.md) - wire bytes vs verified bytes, daemon-run session totals, qBittorrent share ratios and persisted monotonic active time
 - [Bug audit sweep](progress-reports/2026-12-28-bug-audit-sweep.md) - DHT IPv6 persistence round-trip, OOM-safe `MerkleCache`/`BanList`, epoll re-entrant `tick` guards, and whole-daemon simulator handling of lost requests and slot changes between polls
 - [Apple silicon-only macOS support](progress-reports/2026-12-28-macos-arm64-only.md) - distribution target removal, explicit Intel target rejection, and host-aware verification.
