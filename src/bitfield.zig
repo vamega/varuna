@@ -1,4 +1,5 @@
 const std = @import("std");
+const posix = @import("posix_compat");
 
 pub const Bitfield = struct {
     bits: []u8,
@@ -29,13 +30,14 @@ pub const Bitfield = struct {
 
     /// Whether any piece from `first` to before `end` is there.
     pub fn hasAny(self: Bitfield, first: u32, end: u32) bool {
-        var i = first;
-        while (i < @min(end, self.piece_count)) {
-            if (i % 8 == 0 and self.bits[i / 8] == 0) {
+        const limit: u64 = @min(end, self.piece_count);
+        var i: u64 = first;
+        while (i < limit) {
+            if (i % 8 == 0 and self.bits[@intCast(i / 8)] == 0) {
                 i += 8;
                 continue;
             }
-            if (self.has(i)) return true;
+            if (self.has(@intCast(i))) return true;
             i += 1;
         }
         return false;
@@ -73,7 +75,8 @@ pub const Bitfield = struct {
     }
 
     pub fn byteCount(piece_count: u32) usize {
-        return @intCast((piece_count + 7) / 8);
+        if (piece_count == 0) return 0;
+        return @as(usize, (piece_count - 1) / 8) + 1;
     }
 
     fn countSetBits(bits: []const u8, piece_count: u32) u32 {
@@ -153,4 +156,32 @@ test "out of range index returns false for has" {
     try std.testing.expect(!bf.has(4));
     try std.testing.expect(!bf.has(100));
     try std.testing.expectError(error.InvalidPieceIndex, bf.set(4));
+}
+
+test "the byte count does not overflow for the most pieces" {
+    try std.testing.expectEqual(0, Bitfield.byteCount(0));
+    try std.testing.expectEqual(1, Bitfield.byteCount(1));
+    try std.testing.expectEqual(1, Bitfield.byteCount(8));
+    try std.testing.expectEqual(2, Bitfield.byteCount(9));
+    const most = std.math.maxInt(u32);
+    try std.testing.expectEqual(1 << 29, Bitfield.byteCount(most));
+    for (most - 6..@as(u64, most) + 1) |count| try std.testing.expectEqual(1 << 29, Bitfield.byteCount(@intCast(count)));
+    try std.testing.expectEqual((1 << 29) - 1, Bitfield.byteCount(most - 7));
+}
+
+/// Only the pages that a test touches take memory.
+fn zeroPages(size: usize) ![]align(std.heap.page_size_min) u8 {
+    return posix.mmap(null, size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0) catch error.SkipZigTest;
+}
+
+test "a range up to the last possible piece ends" {
+    if (@sizeOf(usize) < 8) return error.SkipZigTest;
+    const most = std.math.maxInt(u32);
+    const bits = try zeroPages(1 << 29);
+    defer posix.munmap(bits);
+    var bf: Bitfield = .{ .bits = bits, .piece_count = most };
+    for (0..20) |back| try std.testing.expect(!bf.hasAny(most - @as(u32, @intCast(back)), most));
+    try bf.set(most - 1);
+    try std.testing.expect(bf.hasAny(most - 20, most));
+    try std.testing.expect(!bf.hasAny(most - 20, most - 1));
 }

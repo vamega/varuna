@@ -57,11 +57,11 @@ pub const MissingHashes = struct {
                 for (file.first_piece..file.end_piece_exclusive) |piece| self.known.set(@intCast(piece)) catch unreachable;
                 continue;
             }
-            const step = hash_exchange.usual_length;
-            var first = std.mem.alignForward(u32, file.end_piece_exclusive - file.first_piece, step);
+            const step: u64 = hash_exchange.usual_length;
+            var first: u64 = std.mem.alignForward(u64, file.end_piece_exclusive - file.first_piece, step);
             while (first > 0) {
                 first -= step;
-                try self.waiting.append(allocator, .{ .file_index = @intCast(i), .first = first });
+                try self.waiting.append(allocator, .{ .file_index = @intCast(i), .first = @intCast(first) });
             }
         }
         self.saved_count = self.known.count;
