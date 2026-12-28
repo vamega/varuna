@@ -48,9 +48,8 @@ pub fn build(b: *std.Build) void {
     // - `epoll_mmap`: Linux epoll readiness + mmap-backed file I/O via
     //   `src/io/epoll_mmap_io.zig`. Scaffold today (see commit 2 of the
     //   bifurcation work for the full implementation).
-    // - `kqueue_posix` / `kqueue_mmap`: macOS / BSD analogues, owned by the
-    //   parallel kqueue-bifurcation engineer. Stubs land on this branch so
-    //   the 6-way backend selector compiles; the engineer replaces them.
+    // - kqueue_posix / kqueue_mmap: macOS and BSD implementations using
+    //   kqueue readiness with POSIX or mmap file operations.
     // - `sim`: in-process SimIO simulator. Resolves `RealIO` to `SimIO` for
     //   tests that exercise the comptime selector itself.
     //
@@ -886,10 +885,8 @@ pub fn build(b: *std.Build) void {
         test_kqueue_posix_io_step.dependOn(&kqueue_posix_io_inline_tests.step);
     }
 
-    // Bridge tests via varuna_mod (Linux-only; pulls kqueue_posix_io
-    // through `varuna.io.kqueue_posix_io`). Cross-targets that skip
-    // varuna_mod also skip this; that's fine — the standalone target
-    // above keeps the cross-compile signal clean.
+    // Bridge tests via varuna_mod exercise the backend through the shared daemon library.
+    // macOS uses the native kqueue backend by default.
     const kqueue_posix_io_bridge_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("tests/kqueue_posix_io_test.zig"),
@@ -940,10 +937,8 @@ pub fn build(b: *std.Build) void {
         test_kqueue_mmap_io_step.dependOn(&kqueue_mmap_io_inline_tests.step);
     }
 
-    // Bridge tests via varuna_mod (Linux-only; pulls kqueue_mmap_io
-    // through `varuna.io.kqueue_mmap_io`). Reuses the shared
-    // `tests/kqueue_mmap_io_test.zig` file for fixtures that prefer
-    // the varuna_mod surface over the standalone file.
+    // Bridge tests via varuna_mod exercise the mmap backend through the shared library.
+    // macOS uses the native kqueue readiness backend by default.
     const kqueue_mmap_io_bridge_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("tests/kqueue_mmap_io_test.zig"),
