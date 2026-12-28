@@ -42,6 +42,7 @@ api-server-freed-in-flight	tests.all	rpc_server_sim_test.test.nothing uses the s
 api-unusable-interface-accepted	src.root	rpc.listen_places.test.settings that can never work are refused, and the reason says which
 api-wider-not-noticed	src.root	rpc.listen_places.test.the warnings are for the right settings
 bad-piece-blamed-on-empty-slot	tests.all	peer_rules_test.test.a peer that sent all of a bad piece may leave before its hash is known
+ban-clear-source-keeps-entries-on-oom	src.root	net.ban_list.test.clearSource removes every matching ban even without memory
 ban-copies-reason-after-insert	src.root	net.ban_list.test.a ban that runs out of memory adds nothing
 ban-list-leaks-reason-copy	src.root	net.ban_list.test.a list of the bans leaks nothing after any allocation failure
 ban-list-omits-entries-on-oom	src.root	net.ban_list.test.a list of the bans is whole or fails, and leaks nothing, after any allocation failure
@@ -161,6 +162,7 @@ dht-hybrid-saved-after-one-swarm	src.root	dht.dht.test.torrents of the last run 
 dht-integration-makes-old-torrents-new	src.root	dht.dht.test.torrents of the last run go on in the order in which they waited
 dht-ipv6-host-has-many-sources	src.root	dht.peer_store.test.the addresses of one IPv6 network are one source
 dht-ipv6-peers-exceed-packet	src.root	dht.dht.test.a torrent with many IPv6 peers gets an answer with as many as fit
+dht-ipv6-persisted-with-brackets	src.root	dht.persistence.test.DhtPersistence format IPv6 address
 dht-keeps-a-stopped-torrent	tests.all	magnet_test.test.the DHT knows the active public torrents, and which of them want peers
 dht-late-answer-for-another-torrent	tests.all	dht_many_torrents_test.test.a late answer to a search that ended gives no peers to the next one
 dht-lost-nodes-not-noticed	tests.all	dht_bootstrap_test.test.a daemon that lost all its nodes finds new ones
@@ -243,6 +245,8 @@ endgame-before-free-blocks	tests.all	peer_rules_test.test.a quick peer gets the 
 endgame-block-lost-with-its-first-peer	src.root	io.downloading_piece.test.a block is asked of two peers at most, and stays requested until both are gone
 endgame-block-not-cancelled	tests.all	peer_rules_test.test.in the endgame a block is asked of two peers at most, and once of each
 epoll-mmap-latest-timer-first	tests.all	epoll_mmap_io_test.test.EpollMmapIO multiple timers fire in deadline order
+epoll-mmap-tick-inside-callback-unchecked	tests.all	epoll_mmap_io_test.test.EpollMmapIO panics when a callback calls tick
+epoll-posix-tick-inside-callback-unchecked	tests.all	epoll_posix_io_test.test.EpollPosixIO panics when a callback calls tick
 epoll-registration-without-memory-stays-in-flight	tests.all	epoll_mmap_io_test.test.EpollMmapIO accepts a completion again after a submission without memory
 epoll-timer-without-memory-stays-in-flight	tests.all	epoll_mmap_io_test.test.EpollMmapIO accepts a completion again after a submission without memory
 error-page-stored-as-the-file	tests.all	redirects_test.test.a large page around a redirect or an error is not read
@@ -379,6 +383,7 @@ manifest-overlong-parent	src.root	storage.manifest.test.manifest rejects an over
 manifest-unterminated-path	src.root	storage.manifest.test.manifest reserves the terminator in the full storage path
 many-torrents-added-in-one-pass	tests.all	api_endpoints_test.test.many torrents in one request are added a few at a time
 merkle-cache-leaks-trees	src.root	torrent.merkle_cache.test.a cache frees its tables after any allocation failure
+merkle-finish-job-loses-requests-on-oom	src.root	torrent.merkle_cache.test.finishJob keeps the cache whole when allocation fails
 merkle-layer-outside-list	src.root	torrent.merkle.test.a tree frees its layers after any allocation failure
 metadata-answers-without-end	src.root	io.utp_handler.test.a uTP peer that asks for metadata and reads no answer is dropped
 metadata-asked-in-plaintext	tests.all	magnet_test.test.metadata is asked for with the encryption that is set

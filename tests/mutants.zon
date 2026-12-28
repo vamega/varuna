@@ -5379,4 +5379,34 @@
         .old = "if (stat.kind != .file or stat.size != file.length) {",
         .new = "if (stat.kind != .file) {",
     },
+    .{
+        .name = "dht-ipv6-persisted-with-brackets",
+        .file = "src/dht/persistence.zig",
+        .old = "            const bare: std.Io.net.Ip6Address.Unresolved = .{\n                .bytes = ip6.addr,\n                .interface_name = null,\n            };\n            break :blk std.fmt.bufPrint(buf, \"{f}\", .{bare}) catch null;",
+        .new = "            break :blk std.fmt.bufPrint(buf, \"{f}\", .{net.Ip6Address.init(ip6.addr, 0, 0, 0)}) catch null;",
+    },
+    .{
+        .name = "merkle-finish-job-loses-requests-on-oom",
+        .file = "src/torrent/merkle_cache.zig",
+        .old = "        var count: usize = 0;\n        for (self.pending_requests.items) |pending| count += @intFromBool(std.meta.eql(pending.job, job));\n        const done = try self.allocator.alloc(PendingRequest, count);\n        for (self.jobs.items, 0..) |running, i| {\n            if (!std.meta.eql(running, job)) continue;\n            _ = self.jobs.swapRemove(i);\n            break;\n        }",
+        .new = "        for (self.jobs.items, 0..) |running, i| {\n            if (!std.meta.eql(running, job)) continue;\n            _ = self.jobs.swapRemove(i);\n            break;\n        }\n        var count: usize = 0;\n        for (self.pending_requests.items) |pending| count += @intFromBool(std.meta.eql(pending.job, job));\n        const done = try self.allocator.alloc(PendingRequest, count);",
+    },
+    .{
+        .name = "ban-clear-source-keeps-entries-on-oom",
+        .file = "src/net/ban_list.zig",
+        .old = "        while (true) {\n            var target: ?AddrKey = null;\n            var it = self.banned_ips.keyIterator();\n            while (it.next()) |key| {\n                if (self.banned_ips.get(key.*).?.source == source) {\n                    target = key.*;\n                    break;\n                }\n            }\n            const key = target orelse break;\n            if (self.banned_ips.fetchRemove(key)) |kv| {\n                if (kv.value.reason) |r| self.allocator.free(r);\n            }\n        }",
+        .new = "        var to_remove = std.ArrayList(AddrKey).empty;\n        defer to_remove.deinit(self.allocator);\n\n        var it = self.banned_ips.iterator();\n        while (it.next()) |entry| {\n            if (entry.value_ptr.source == source) {\n                to_remove.append(self.allocator, entry.key_ptr.*) catch continue;\n            }\n        }\n        for (to_remove.items) |key| {\n            if (self.banned_ips.fetchRemove(key)) |kv| {\n                if (kv.value.reason) |r| self.allocator.free(r);\n            }\n        }",
+    },
+    .{
+        .name = "epoll-posix-tick-inside-callback-unchecked",
+        .file = "src/io/epoll_posix_io.zig",
+        .old = "        assert(!self.in_tick);\n        self.in_tick = true;",
+        .new = "        self.in_tick = true;",
+    },
+    .{
+        .name = "epoll-mmap-tick-inside-callback-unchecked",
+        .file = "src/io/epoll_mmap_io.zig",
+        .old = "        assert(!self.in_tick);\n        self.in_tick = true;",
+        .new = "        self.in_tick = true;",
+    },
 }
