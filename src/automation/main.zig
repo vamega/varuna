@@ -476,7 +476,7 @@ fn parseSwarmConfig(shell: *Shell, args: []const []const u8) !SwarmConfig {
 
 fn runBackendSwarmMatrix(shell: *Shell, args: []const []const u8) !void {
     var mode = shell.envString("SWARM_MATRIX_MODE", "test");
-    var backends_raw = shell.envString("BACKENDS", "io_uring epoll_posix epoll_mmap");
+    var backends_raw = shell.envString("BACKENDS", harness.matrix_backends);
     var runs = try shell.envInt(u32, "RUNS", 1);
     var payload_bytes = try shell.envInt(u64, "PAYLOAD_BYTES", if (std.mem.eql(u8, mode, "perf")) 16 * 1024 * 1024 else 1024 * 1024);
     var timeout_seconds = try shell.envInt(u64, "TIMEOUT", if (std.mem.eql(u8, mode, "perf")) 180 else 90);
@@ -1241,7 +1241,7 @@ fn qbtProtocolForTransport(transport: []const u8) u8 {
 }
 
 fn buildForBackend(shell: *Shell, zig_exe: []const u8, backend: []const u8, extra_args: []const []const u8) !void {
-    if (std.mem.eql(u8, backend, "io_uring")) {
+    if (std.mem.eql(u8, backend, harness.default_backend)) {
         var argv = std.ArrayList([]const u8).empty;
         defer argv.deinit(shell.allocator);
         try argv.appendSlice(shell.allocator, &.{ zig_exe, "build" });
@@ -1250,7 +1250,7 @@ fn buildForBackend(shell: *Shell, zig_exe: []const u8, backend: []const u8, extr
         return;
     }
 
-    try buildForBackend(shell, zig_exe, "io_uring", extra_args);
+    try buildForBackend(shell, zig_exe, harness.default_backend, extra_args);
     var argv = std.ArrayList([]const u8).empty;
     defer argv.deinit(shell.allocator);
     try argv.appendSlice(shell.allocator, &.{ zig_exe, "build", try shell.fmt("-Dio={s}", .{backend}) });
@@ -1476,7 +1476,7 @@ fn runLargeTransfer(shell: *Shell, args: []const []const u8) !void {
     if (!skip_build) {
         const extra = try splitWords(shell.allocator, shell.envString("ZIG_BUILD_EXTRA_ARGS", ""));
         defer shell.allocator.free(extra);
-        try buildForBackend(shell, shell.envString("ZIG_EXE", "zig"), "io_uring", extra);
+        try buildForBackend(shell, shell.envString("ZIG_EXE", "zig"), harness.default_backend, extra);
     }
     const work_dir = shell.envOpt("WORK_DIR") orelse try shell.createTempDir("varuna-stress");
     try shell.makePath(work_dir);
@@ -1522,7 +1522,7 @@ fn runDaemonSeed(shell: *Shell, args: []const []const u8) !void {
     if (!skip_build) {
         const extra = try splitWords(shell.allocator, shell.envString("ZIG_BUILD_EXTRA_ARGS", ""));
         defer shell.allocator.free(extra);
-        try buildForBackend(shell, shell.envString("ZIG_EXE", "zig"), "io_uring", extra);
+        try buildForBackend(shell, shell.envString("ZIG_EXE", "zig"), harness.default_backend, extra);
     }
     const work_dir = shell.envOpt("WORK_DIR") orelse try shell.createTempDir("varuna-daemon-seed");
     try shell.makePath(work_dir);
@@ -1745,7 +1745,7 @@ fn runWebSeed(shell: *Shell, args: []const []const u8) !void {
     if (!skip_build) {
         const extra = try splitWords(shell.allocator, shell.envString("ZIG_BUILD_EXTRA_ARGS", ""));
         defer shell.allocator.free(extra);
-        try buildForBackend(shell, shell.envString("ZIG_EXE", "zig"), "io_uring", extra);
+        try buildForBackend(shell, shell.envString("ZIG_EXE", "zig"), harness.default_backend, extra);
     }
 
     const work_dir = shell.envOpt("WORK_DIR") orelse try shell.createTempDir("varuna-webseed");
@@ -1917,7 +1917,7 @@ fn runSelectiveDownload(shell: *Shell, args: []const []const u8) !void {
     if (!skip_build) {
         const extra = try splitWords(shell.allocator, shell.envString("ZIG_BUILD_EXTRA_ARGS", ""));
         defer shell.allocator.free(extra);
-        try buildForBackend(shell, shell.envString("ZIG_EXE", "zig"), "io_uring", extra);
+        try buildForBackend(shell, shell.envString("ZIG_EXE", "zig"), harness.default_backend, extra);
     }
 
     const work_dir = shell.envOpt("WORK_DIR") orelse try shell.createTempDir("varuna-selective");

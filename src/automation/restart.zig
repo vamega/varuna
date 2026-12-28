@@ -10,7 +10,6 @@
 
 const std = @import("std");
 const printReport = @import("logging").report;
-const builtin = @import("builtin");
 const Shell = @import("shell.zig");
 const harness = @import("harness.zig");
 const thread = @import("thread_compat");
@@ -119,9 +118,14 @@ pub fn run(shell: *Shell) !void {
     try checkPreferences(shell);
     const both = [_]posix.SIG{ .TERM, .KILL };
     for (both) |signal| try runOne(shell, signal, harness.default_backend);
-    // A daemon that may not use io_uring takes one of these.
-    if (builtin.os.tag == .linux) {
-        for (both, [_][]const u8{ "epoll_mmap", "epoll_posix" }) |signal, backend| try runOne(shell, signal, backend);
+    if (harness.alternate_backends.len == both.len) {
+        // Keep one signal per Linux alternate backend, as before.
+        for (harness.alternate_backends, both) |backend, signal| try runOne(shell, signal, backend);
+    } else {
+        // On macOS, exercise both shutdown paths for the one alternate backend.
+        for (harness.alternate_backends) |backend| {
+            for (both) |signal| try runOne(shell, signal, backend);
+        }
     }
     printReport("restart scenarios PASSED\n", .{});
 }

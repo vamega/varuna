@@ -17,6 +17,16 @@ pub const DaemonPorts = struct {
 
 /// The IO backend that users of this system get.
 pub const default_backend = if (builtin.os.tag == .macos) "kqueue_posix" else "io_uring";
+pub const alternate_backends: []const []const u8 = if (builtin.os.tag == .linux)
+    &.{ "epoll_mmap", "epoll_posix" }
+else if (builtin.os.tag == .macos)
+    &.{"kqueue_mmap"}
+else
+    &.{};
+pub const matrix_backends = if (builtin.os.tag == .macos)
+    "kqueue_posix kqueue_mmap"
+else
+    "io_uring epoll_posix epoll_mmap";
 
 pub const TorrentSnapshot = struct {
     hash: []const u8 = "",
