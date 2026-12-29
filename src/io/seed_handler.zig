@@ -1326,7 +1326,7 @@ test "a waiting request released by tokens sends its block before the loop waits
 
     const cached = try el.createPieceBuffer(block_len);
     @memset(cached.buf, 'a');
-    el.seed_cache.put(&el, .{ .torrent_id = torrent_id, .piece_index = 0 }, cached);
+    try std.testing.expect(el.seed_cache.tryPut(&el, .{ .torrent_id = torrent_id, .piece_index = 0 }, cached));
 
     // No upload tokens now; the request waits for them.
     el.setTorrentUlLimit(torrent_id, block_len);
@@ -2310,8 +2310,8 @@ test "plaintext and copied sends keep absolute offsets while slicing from piece_
         .state = .active_recv_header,
         .torrent_id = torrent_id,
         .send_stalled = true,
-        .crypto = .{ .encrypt = null, .decrypt = null, .crypto_method = mse.crypto_rc4 },
     };
+    try el.peers[0].installCrypto(allocator, .{ .encrypt = null, .decrypt = null, .crypto_method = mse.crypto_rc4 });
     try queuePieceBlockResponse(&el, 0, 3, block_offset, block_length, piece);
     flushQueuedResponses(&el);
     try std.testing.expectEqual(@as(usize, 1), el.pending_sends.items.len);
