@@ -178,9 +178,97 @@ pub fn DiskOpOf(comptime EL: type) type {
 pub fn failTorrent(el: anytype, torrent_id: TorrentId, failure: Failure) void {
     const tc = el.getTorrentContext(torrent_id) orelse return;
     if (tc.disk.failure != null) return;
+    const device = deviceForFile(el, tc, failure.file_index);
+    markFailed(el, torrent_id, failure);
+    if (disk_failure.isDeviceWide(failure.err)) {
+        if (device) |d| failDevice(el, d, failure, torrent_id);
+    }
+}
+
+/// Set the first failure of `torrent_id`, without device propagation.
+pub fn markFailed(el: anytype, torrent_id: TorrentId, failure: Failure) void {
+    const tc = el.getTorrentContext(torrent_id) orelse return;
+    if (tc.disk.failure != null) return;
     tc.disk.failure = failure;
     if (@hasDecl(@TypeOf(el.*), "invalidateSeedCacheForTorrent")) {
         el.invalidateSeedCacheForTorrent(torrent_id);
+    }
+}
+
+/// Device identity of file `file_index` of `tc`, from the pool for pooled
+/// descriptors or from the startup snapshot otherwise. Null if unknown or
+/// out of bounds; never guessed from another file.
+pub fn deviceForFile(el: anytype, tc: *const types.TorrentContext, file_index: ?u32) ?u64 {
+    const index = file_index orelse return null;
+    if (index >= tc.shared_fds.len) return null;
+    return deviceAtIndex(el, tc, index);
+}
+
+fn deviceAtIndex(el: anytype, tc: *const types.TorrentContext, index: usize) ?u64 {
+    const fd = tc.shared_fds[index];
+    if (fd < -1) {
+        if (@hasField(@TypeOf(el.*), "data_files") and @hasDecl(@TypeOf(el.data_files), "deviceOf")) {
+            if (el.data_files.deviceOf(fd)) |device| return device;
+        }
+    }
+    if (index < tc.shared_file_devices.len) return tc.shared_file_devices[index];
+    return null;
+}
+
+/// First local file index of `tc` on `device`, or null when none is.
+fn firstFileOnDevice(el: anytype, tc: *const types.TorrentContext, device: u64) ?u32 {
+    for (tc.shared_fds, 0..) |_, index| {
+        if (deviceAtIndex(el, tc, index)) |d| {
+            if (d == device) return std.math.cast(u32, index) orelse return null;
+        }
+    }
+    return null;
+}
+
+/// Stop every other torrent and recheck whose files lie on `device`. Used
+/// for device-wide errors, and directly by callers that know the device
+/// without an attached torrent context. Never propagates transitively through
+/// another device of a multi-device sibling.
+pub fn failDevice(el: anytype, device: u64, failure: Failure, origin_tid: ?TorrentId) void {
+    if (!disk_failure.isDeviceWide(failure.err)) return;
+
+    if (@hasField(@TypeOf(el.*), "active_torrent_ids")) {
+        for (el.active_torrent_ids.items) |tid| {
+            if (origin_tid) |origin| if (tid == origin) continue;
+            const tc = el.getTorrentContext(tid) orelse continue;
+            if (tc.disk.failure != null) continue;
+            const matching = firstFileOnDevice(el, tc, device) orelse continue;
+            var sibling = failure;
+            // `enterDiskError` indexes the sibling's own manifest, and its
+            // piece, if any, is not the origin's.
+            sibling.piece_index = null;
+            sibling.file_index = matching;
+            markFailed(el, tid, sibling);
+        }
+    }
+
+    if (@hasField(@TypeOf(el.*), "rechecks")) {
+        // Mark every match first: completing one invokes `on_complete`, which
+        // may cancel or destroy rechecks and mutate this list.
+        for (el.rechecks.items) |rc| {
+            _ = rc.failDevice(device, failure);
+        }
+        var previous_len = el.rechecks.items.len;
+        var i: usize = 0;
+        while (i < el.rechecks.items.len) {
+            const rc = el.rechecks.items[i];
+            if (rc.failure == null or rc.done) {
+                i += 1;
+                continue;
+            }
+            rc.completeFailed();
+            if (el.rechecks.items.len != previous_len) {
+                previous_len = el.rechecks.items.len;
+                i = 0;
+            } else if (i < el.rechecks.items.len and el.rechecks.items[i] == rc) {
+                i += 1;
+            }
+        }
     }
 }
 

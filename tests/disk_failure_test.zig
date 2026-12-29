@@ -22,6 +22,9 @@ const ResumeDb = varuna.storage.resume_state.ResumeDb;
 const TorrentStore = varuna.storage.torrent_store.TorrentStore;
 const TorrentStoreWriter = varuna.storage.torrent_store_writer.TorrentStoreWriter;
 const Sha1 = varuna.crypto.Sha1;
+const disk_io = varuna.io.disk_io;
+const disk_failure = varuna.io.disk_failure;
+const TorrentId = varuna.io.types.TorrentId;
 
 const piece_count = 8;
 const piece_size = 32;
@@ -94,7 +97,7 @@ const World = struct {
         return t;
     }
 
-    fn create(self: *World, name: []const u8, layout: enum { file, folder }) !*Torrent {
+    fn create(self: *World, name: []const u8, layout: enum { file, folder, two_files }) !*Torrent {
         const arena = self.arena.allocator();
         const t = try arena.create(Torrent);
         t.* = .{ .session = undefined, .data = undefined };
@@ -105,6 +108,7 @@ const World = struct {
         switch (layout) {
             .file => try bytes.print(arena, "6:lengthi{d}e", .{t.data.len}),
             .folder => try bytes.print(arena, "5:filesld6:lengthi{d}e4:pathl5:a.bineee", .{t.data.len}),
+            .two_files => try bytes.print(arena, "5:filesld6:lengthi{d}e4:pathl5:a.bineed6:lengthi{d}e4:pathl5:b.bineee", .{ t.data.len / 2, t.data.len / 2 }),
         }
         try bytes.print(arena, "4:name{d}:{s}12:piece lengthi{d}e6:pieces{d}:", .{ name.len, name, piece_size, piece_count * 20 });
         for (0..piece_count) |i| {
@@ -134,6 +138,17 @@ const World = struct {
         }
         printReport("{t}: {s}\n", .{ t.session.state, t.session.error_message orelse "" });
         return error.TorrentDidNotAttach;
+    }
+
+    /// Point every file of an attached torrent at a virtual device.
+    fn setDevice(self: *World, t: *Torrent, device: ?u64) !void {
+        const devices = t.session.shared_file_devices orelse return error.NoDeviceSnapshot;
+        const tid = t.session.torrent_id_in_shared orelse return error.NotAttached;
+        const tc = self.el.getTorrentContext(tid) orelse return error.NotAttached;
+        if (tc.shared_file_devices.ptr != devices.ptr or tc.shared_file_devices.len != devices.len) {
+            return error.DeviceSliceNotBorrowed;
+        }
+        @memset(devices, device);
     }
 
     /// Connect a peer that has every piece. Returns its slot.
@@ -204,7 +219,7 @@ const World = struct {
         const started = t.session.started.? catch return; // The files did not open.
         const fd = started.shared_fds.?[0];
         // SimIO did not make the real file longer, but the next start looks at it.
-        try started.store.?.files[0].setEndPos(t.data.len);
+        try started.store.?.files[0].setEndPos(started.session.manifest.files[0].length);
         defer if (posix.takePageDrop(fd)) self.el.io.dropPageCache(fd);
         defer t.fd = fd;
         if (t.fd == -1 or t.fd == fd) return;
@@ -597,6 +612,261 @@ test "a file that an older version put outside its folder is left alone and not 
     t.session.unpause();
     try w.waitAttached(t);
     try testing.expectEqual(piece_count, t.stats().pieces_have);
+}
+
+fn addDeviceContext(el: *EventLoop, fds: []const posix.fd_t, devices: []const ?u64, seed: u8) !TorrentId {
+    return el.addTorrentContext(.{
+        .shared_fds = fds,
+        .shared_file_devices = devices,
+        .info_hash = @splat(seed),
+        .peer_id = @splat(seed +% 1),
+    });
+}
+
+test "device-wide errors stop every torrent on the same device and not another" {
+    var el = try EventLoop.initBareWithIO(testing.allocator, try SimIO.init(testing.allocator, .{}), 0);
+    defer el.deinit();
+    const one = [_]posix.fd_t{0};
+    const dev_one = [_]?u64{1};
+    const dev_two = [_]?u64{2};
+    const a = try addDeviceContext(&el, &one, &dev_one, 1);
+    const b = try addDeviceContext(&el, &one, &dev_one, 3);
+    const c = try addDeviceContext(&el, &one, &dev_two, 5);
+
+    for ([_]anyerror{
+        error.NoSpaceLeft,
+        error.DiskQuota,
+        error.NoDevice,
+        error.ReadOnlyFileSystem,
+        error.SocketNotConnected,
+        error.DiskIoTimeout,
+    }) |err| {
+        for ([_]TorrentId{ a, b, c }) |tid| el.getTorrentContext(tid).?.disk.failure = null;
+        disk_io.failTorrent(&el, a, .{ .operation = .write, .err = err, .file_index = 0, .piece_index = 7 });
+        try testing.expectEqual(err, el.getTorrentContext(a).?.disk.failure.?.err);
+        try testing.expectEqual(@as(?u32, 0), el.getTorrentContext(a).?.disk.failure.?.file_index);
+        try testing.expectEqual(@as(?u32, 7), el.getTorrentContext(a).?.disk.failure.?.piece_index);
+        try testing.expectEqual(err, el.getTorrentContext(b).?.disk.failure.?.err);
+        try testing.expectEqual(@as(?u32, 0), el.getTorrentContext(b).?.disk.failure.?.file_index);
+        try testing.expectEqual(@as(?u32, null), el.getTorrentContext(b).?.disk.failure.?.piece_index);
+        try testing.expectEqual(@as(?disk_failure.Failure, null), el.getTorrentContext(c).?.disk.failure);
+    }
+}
+
+test "file-local disk errors fail only the torrent where they happened" {
+    var el = try EventLoop.initBareWithIO(testing.allocator, try SimIO.init(testing.allocator, .{}), 0);
+    defer el.deinit();
+    const one = [_]posix.fd_t{0};
+    const dev_one = [_]?u64{1};
+    const a = try addDeviceContext(&el, &one, &dev_one, 1);
+    const b = try addDeviceContext(&el, &one, &dev_one, 3);
+
+    for ([_]anyerror{
+        error.FileNotFound,
+        error.StaleFileHandle,
+        error.InputOutput,
+        error.AccessDenied,
+        error.PermissionDenied,
+        error.BadFileDescriptor,
+        error.UnexpectedEndOfFile,
+        error.FileTooBig,
+        error.ContradictoryHashes,
+    }) |err| {
+        for ([_]TorrentId{ a, b }) |tid| el.getTorrentContext(tid).?.disk.failure = null;
+        disk_io.failTorrent(&el, a, .{ .operation = .write, .err = err, .file_index = 0 });
+        try testing.expectEqual(err, el.getTorrentContext(a).?.disk.failure.?.err);
+        try testing.expectEqual(@as(?disk_failure.Failure, null), el.getTorrentContext(b).?.disk.failure);
+    }
+}
+
+test "device zero is a real identity while an unknown device never matches" {
+    var el = try EventLoop.initBareWithIO(testing.allocator, try SimIO.init(testing.allocator, .{}), 0);
+    defer el.deinit();
+    const one = [_]posix.fd_t{0};
+    const dev_zero = [_]?u64{0};
+    const dev_unknown = [_]?u64{null};
+    const a = try addDeviceContext(&el, &one, &dev_zero, 1);
+    const b = try addDeviceContext(&el, &one, &dev_zero, 3);
+    const c = try addDeviceContext(&el, &one, &dev_unknown, 5);
+    const d = try addDeviceContext(&el, &one, &dev_unknown, 7);
+
+    disk_io.failTorrent(&el, a, .{ .operation = .write, .err = error.NoSpaceLeft, .file_index = 0 });
+    try testing.expect(el.getTorrentContext(a).?.disk.failure != null);
+    try testing.expect(el.getTorrentContext(b).?.disk.failure != null);
+    try testing.expectEqual(@as(?disk_failure.Failure, null), el.getTorrentContext(c).?.disk.failure);
+    try testing.expectEqual(@as(?disk_failure.Failure, null), el.getTorrentContext(d).?.disk.failure);
+
+    for ([_]TorrentId{ a, b, c, d }) |tid| el.getTorrentContext(tid).?.disk.failure = null;
+    disk_io.failTorrent(&el, c, .{ .operation = .write, .err = error.NoSpaceLeft, .file_index = 0 });
+    try testing.expect(el.getTorrentContext(c).?.disk.failure != null);
+    try testing.expectEqual(@as(?disk_failure.Failure, null), el.getTorrentContext(d).?.disk.failure);
+    try testing.expectEqual(@as(?disk_failure.Failure, null), el.getTorrentContext(a).?.disk.failure);
+    try testing.expectEqual(@as(?disk_failure.Failure, null), el.getTorrentContext(b).?.disk.failure);
+}
+
+test "device faults do not propagate through another device of a multi-device torrent" {
+    var el = try EventLoop.initBareWithIO(testing.allocator, try SimIO.init(testing.allocator, .{}), 0);
+    defer el.deinit();
+    const fds_one = [_]posix.fd_t{0};
+    const dev_one = [_]?u64{1};
+    const fds_two = [_]posix.fd_t{ 0, 0 };
+    const dev_both = [_]?u64{ 1, 2 };
+    const dev_two = [_]?u64{2};
+    const a = try addDeviceContext(&el, &fds_one, &dev_one, 1);
+    const b = try addDeviceContext(&el, &fds_two, &dev_both, 3);
+    const d = try addDeviceContext(&el, &fds_one, &dev_two, 5);
+
+    disk_io.failTorrent(&el, a, .{ .operation = .write, .err = error.NoSpaceLeft, .file_index = 0 });
+    try testing.expectEqual(@as(?u32, 0), el.getTorrentContext(b).?.disk.failure.?.file_index);
+    try testing.expectEqual(@as(?disk_failure.Failure, null), el.getTorrentContext(d).?.disk.failure);
+
+    for ([_]TorrentId{ a, b, d }) |tid| el.getTorrentContext(tid).?.disk.failure = null;
+    disk_io.failTorrent(&el, b, .{ .operation = .write, .err = error.NoSpaceLeft, .file_index = 1 });
+    try testing.expectEqual(@as(?u32, 1), el.getTorrentContext(b).?.disk.failure.?.file_index);
+    try testing.expectEqual(@as(?u32, 0), el.getTorrentContext(d).?.disk.failure.?.file_index);
+    try testing.expectEqual(@as(?disk_failure.Failure, null), el.getTorrentContext(a).?.disk.failure);
+}
+
+test "a sibling failure uses its own matching file index, not the origin's" {
+    var el = try EventLoop.initBareWithIO(testing.allocator, try SimIO.init(testing.allocator, .{}), 0);
+    defer el.deinit();
+    const origin_fds = [_]posix.fd_t{ 0, 0 };
+    const origin_devices = [_]?u64{ 1, 2 };
+    const sibling_fds = [_]posix.fd_t{0};
+    const sibling_devices = [_]?u64{2};
+    const origin = try addDeviceContext(&el, &origin_fds, &origin_devices, 1);
+    const sibling = try addDeviceContext(&el, &sibling_fds, &sibling_devices, 3);
+
+    disk_io.failTorrent(&el, origin, .{
+        .operation = .write,
+        .err = error.NoSpaceLeft,
+        .file_index = 1,
+        .piece_index = 9,
+    });
+    try testing.expectEqual(@as(?u32, 1), el.getTorrentContext(origin).?.disk.failure.?.file_index);
+    try testing.expectEqual(@as(?u32, 9), el.getTorrentContext(origin).?.disk.failure.?.piece_index);
+    try testing.expectEqual(@as(?u32, 0), el.getTorrentContext(sibling).?.disk.failure.?.file_index);
+    try testing.expectEqual(@as(?u32, null), el.getTorrentContext(sibling).?.disk.failure.?.piece_index);
+}
+
+test "a device-wide error stops every torrent on that device and leaves another device running" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const a = try w.add("a.bin");
+    const b = try w.add("b.bin");
+    const c = try w.add("c.bin");
+    try w.setDevice(a, 1);
+    try w.setDevice(b, 1);
+    try w.setDevice(c, 2);
+    try w.el.io.setFdFault(a.fd, .{ .write = error.NoSpaceLeft });
+    _ = try w.connectSeeder(a);
+    _ = try w.connectSeeder(b);
+    _ = try w.connectSeeder(c);
+
+    try w.pump(80);
+    try w.expectStopped(a, "disk full", "NoSpaceLeft");
+    try w.expectStopped(b, "disk full", "NoSpaceLeft");
+    try testing.expectEqual(.seeding, c.stats().state);
+    try testing.expectEqual(@as(?[]const u8, null), c.stats().error_msg);
+    try testing.expectEqual(piece_count, c.stats().pieces_have);
+}
+
+test "a sibling with fewer files gets its own valid file index" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const origin = try w.create("origin", .two_files);
+    origin.session.start();
+    try w.waitAttached(origin);
+    const sibling = try w.add("sibling.bin");
+    try w.setDevice(origin, 1);
+    try w.setDevice(sibling, 1);
+
+    // The origin fails on its second file; the sibling has only one.
+    disk_io.failTorrent(&w.el, origin.session.torrent_id_in_shared.?, .{
+        .operation = .write,
+        .err = error.NoSpaceLeft,
+        .file_index = 1,
+    });
+    const sibling_tc = w.el.getTorrentContext(sibling.session.torrent_id_in_shared.?).?;
+    try testing.expectEqual(@as(?u32, 0), sibling_tc.disk.failure.?.file_index);
+    try testing.expectEqual(@as(?u32, null), sibling_tc.disk.failure.?.piece_index);
+
+    try w.pump(1);
+    try testing.expectEqual(.@"error", origin.stats().state);
+    try testing.expectEqual(.@"error", sibling.stats().state);
+    const msg = sibling.stats().error_msg orelse return error.NoReason;
+    try testing.expect(std.mem.indexOf(u8, msg, "sibling.bin") != null);
+    try testing.expect(std.mem.indexOf(u8, msg, "NoSpaceLeft") != null);
+}
+
+test "a device-wide failure also stops active rechecks on the same device" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const a = try w.add("ra.bin");
+    const b = try w.add("rb.bin");
+    const c = try w.add("rc.bin");
+    _ = try w.connectSeeder(a);
+    _ = try w.connectSeeder(b);
+    _ = try w.connectSeeder(c);
+    try w.pump(20);
+    try testing.expectEqual(.seeding, a.stats().state);
+    try w.setDevice(a, 1);
+    try w.setDevice(b, 1);
+    try w.setDevice(c, 2);
+
+    w.el.io.config.faults.read_latency_ns = 5 * std.time.ns_per_s;
+    try testing.expect(try a.session.forceRecheckLive());
+    try testing.expect(try b.session.forceRecheckLive());
+    try testing.expect(try c.session.forceRecheckLive());
+    try w.pump(1);
+    try testing.expectEqual(@as(usize, 3), w.el.rechecks.items.len);
+
+    disk_io.failDevice(&w.el, 1, .{ .operation = .read, .err = error.NoDevice, .file_index = 0 }, null);
+    var recheck_failures: usize = 0;
+    for (w.el.rechecks.items) |rc| {
+        if (rc.failure) |failure| {
+            recheck_failures += 1;
+            try testing.expectEqual(@as(?u32, 0), failure.file_index);
+            try testing.expectEqual(@as(?u32, null), failure.piece_index);
+        }
+    }
+    try testing.expectEqual(@as(usize, 2), recheck_failures);
+
+    try w.pump(120);
+    try testing.expectEqual(.@"error", a.stats().state);
+    try testing.expectEqual(.@"error", b.stats().state);
+    try testing.expectEqual(.seeding, c.stats().state);
+}
+
+test "a startup recheck is matched by its file device, not its placeholder torrent id" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const t = try w.add("startup.bin");
+    try w.setDevice(t, 1);
+    w.el.io.config.faults.read_latency_ns = 5 * std.time.ns_per_s;
+    try w.el.startRecheckOf(
+        &t.session.session.?,
+        t.session.shared_fds.?,
+        t.session.shared_file_devices.?,
+        0,
+        null,
+        null,
+        null,
+        null,
+    );
+    try testing.expectEqual(@as(usize, 1), w.el.rechecks.items.len);
+    const rc = w.el.rechecks.items[0];
+    try testing.expectEqual(@as(u32, 0), rc.torrent_id);
+
+    disk_io.failDevice(&w.el, 1, .{ .operation = .read, .err = error.NoSpaceLeft, .file_index = 0 }, null);
+    try testing.expectEqual(error.NoSpaceLeft, rc.failure.?.err);
+    try testing.expectEqual(@as(?u32, 0), rc.failure.?.file_index);
+    try testing.expectEqual(@as(?u32, null), rc.failure.?.piece_index);
+    w.el.cancelAllRechecks();
 }
 
 test "a torrent can be removed while it is rechecked" {

@@ -431,6 +431,8 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         piece_tracker: ?PieceTracker = null,
         store: ?PieceStore = null,
         shared_fds: ?[]posix.fd_t = null,
+        /// Device identity per file, borrowed by the event loop context.
+        shared_file_devices: ?[]?u64 = null,
         /// By file index. Empty if no file was skipped at the start.
         file_space: []FileSpace = &.{},
         shared_event_loop: ?*EventLoop = null,
@@ -1561,6 +1563,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                     sel.startRecheckOf(
                         &self.session.?,
                         self.shared_fds.?,
+                        self.shared_file_devices orelse &.{},
                         0,
                         known,
                         candidates,
@@ -1701,6 +1704,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 &self.session.?,
                 &self.piece_tracker.?,
                 self.shared_fds.?,
+                self.shared_file_devices orelse &.{},
                 self.peer_id,
                 self.tracker_key,
                 self.is_private,
@@ -1779,22 +1783,15 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             else
                 return;
 
+            if (recheck.failure) |failure| {
+                self.recheckFailed(recheck, failure);
+                return;
+            }
+
             self.mutex.lock();
             defer self.mutex.unlock();
 
             const session = &(self.session orelse return);
-
-            if (recheck.failure) |failure| {
-                // Leave the resume DB alone: pieces we could not read are
-                // not missing. Resuming runs the same recheck again.
-                if (recheck.candidates == null) {
-                    self.startup_recheck_requested = true;
-                    self.doubt_dirty = true;
-                }
-                self.enterDiskError(failure);
-                if (self.shared_event_loop) |sel| _ = sel.cancelRechecksOf(self);
-                return;
-            }
 
             self.saveCheckedPieces(&recheck.complete_pieces, &.{});
 
@@ -1869,6 +1866,34 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             }
         }
 
+        /// A startup recheck stopped with a disk error. Propagate device-wide
+        /// faults first, without our lock held, because waking sibling
+        /// rechecks may run their completion callbacks.
+        fn recheckFailed(self: *Self, recheck: *AsyncRecheck, failure: disk_failure.Failure) void {
+            {
+                self.mutex.lock();
+                defer self.mutex.unlock();
+                if (self.session == null) return;
+            }
+            if (self.shared_event_loop) |sel| {
+                if (disk_failure.isDeviceWide(failure.err) and !recheck.failure_propagated) {
+                    if (recheck.deviceOfFile(failure.file_index)) |device| {
+                        disk_io.failDevice(sel, device, failure, null);
+                    }
+                }
+            }
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            // Leave the resume DB alone: pieces we could not read are not
+            // missing. Resuming runs the same recheck again.
+            if (recheck.candidates == null) {
+                self.startup_recheck_requested = true;
+                self.doubt_dirty = true;
+            }
+            self.enterDiskError(failure);
+            if (self.shared_event_loop) |sel| _ = sel.cancelRechecksOf(self);
+        }
+
         /// Live force-recheck: re-verify pieces against disk WITHOUT detaching
         /// from the shared event loop or restarting the session. Peers stay
         /// connected, the torrent keeps its EL slot, and the resume DB / tracker
@@ -1905,11 +1930,13 @@ pub fn TorrentSessionOf(comptime IO: type) type {
 
             self.endSeeding();
             self.state = .checking;
-            sel.startRecheck(
+            sel.startRecheckOf(
                 session,
                 self.shared_fds.?,
+                self.shared_file_devices orelse &.{},
                 tid,
                 null, // recheck every piece
+                null,
                 onLiveRecheckComplete,
                 @ptrCast(self),
             ) catch |err| {
@@ -1936,19 +1963,15 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             else
                 return;
 
+            if (recheck.failure) |failure| {
+                self.liveRecheckFailed(recheck, failure);
+                return;
+            }
+
             self.mutex.lock();
             defer self.mutex.unlock();
 
             const session = &(self.session orelse return);
-
-            if (recheck.failure) |failure| {
-                // `checkDiskFailure` stops the torrent on the next pass. The
-                // resume DB and the piece tracker keep what they had.
-                const sel = self.shared_event_loop orelse return;
-                if (self.torrent_id_in_shared) |tid| disk_io.failTorrent(sel, tid, failure);
-                _ = sel.cancelRechecksOf(self);
-                return;
-            }
 
             // The recheck may have read pieces from the page cache that no
             // fsync has covered yet. They are recorded once theirs succeeds.
@@ -1999,6 +2022,22 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                     .info_hash = self.info_hash_hex,
                 });
             }
+        }
+
+        /// A live recheck stopped with a disk error. `checkDiskFailure` stops
+        /// the torrent on the next pass. Propagate without our lock held,
+        /// because waking sibling rechecks may run their callbacks.
+        fn liveRecheckFailed(self: *Self, recheck: *AsyncRecheck, failure: disk_failure.Failure) void {
+            _ = recheck;
+            const sel = self.shared_event_loop orelse return;
+            var tid: ?TorrentId = null;
+            {
+                self.mutex.lock();
+                defer self.mutex.unlock();
+                tid = self.torrent_id_in_shared;
+            }
+            if (tid) |id| disk_io.failTorrent(sel, id, failure);
+            _ = sel.cancelRechecksOf(self);
         }
 
         /// The second swarm of a hybrid torrent: trackers and the DHT know it
@@ -2609,6 +2648,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             session: session_mod.Session,
             store: ?PieceStore = null,
             shared_fds: ?[]posix.fd_t = null,
+            shared_file_devices: ?[]?u64 = null,
             file_space: []FileSpace = &.{},
             /// Files were there before this torrent created any.
             found_files: bool = false,
@@ -2627,6 +2667,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
 
             fn deinit(self: *Started, allocator: std.mem.Allocator) void {
                 if (self.shared_fds) |fds| allocator.free(fds);
+                if (self.shared_file_devices) |devices| allocator.free(devices);
                 allocator.free(self.file_space);
                 if (self.store) |*store| store.deinit();
                 self.session.deinit(allocator);
@@ -2710,6 +2751,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             self.store = started.store;
             self.store.?.session = &self.session.?;
             self.shared_fds = started.shared_fds;
+            self.shared_file_devices = started.shared_file_devices;
             self.file_space = started.file_space;
             self.recreate_files = false;
             if (!self.files_created) {
@@ -2890,6 +2932,8 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 };
                 const ids = started.store.?.identities;
                 started.shared_fds = try self.allocator.alloc(posix.fd_t, ids.len);
+                started.shared_file_devices = try self.allocator.alloc(?u64, ids.len);
+                for (started.shared_file_devices.?, ids) |*device, id| device.* = id.device;
                 if (priorities) |fp| {
                     started.file_space = try self.allocator.alloc(FileSpace, ids.len);
                     for (started.file_space, ids, session.manifest.files, fp) |*state, id, file, priority| {
@@ -2907,6 +2951,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             };
             // Needed for both recheck and serving pieces.
             started.shared_fds = try started.store.?.fileHandles(self.allocator);
+            started.shared_file_devices = try self.allocator.dupe(?u64, started.store.?.file_devices);
             if (priorities) |fp| started.file_space = try fileSpaceOf(self.allocator, session, started.shared_fds.?, fp);
             if (self.bypass_page_cache) started.dropPageCache(init_io) catch |err| {
                 failure.* = .{ .operation = .sync, .err = err };
@@ -3044,6 +3089,10 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 self.allocator.free(fds);
                 self.shared_fds = null;
             }
+            if (self.shared_file_devices) |devices| {
+                self.allocator.free(devices);
+                self.shared_file_devices = null;
+            }
             self.allocator.free(self.file_space);
             self.file_space = &.{};
             if (self.store) |*s| {
@@ -3074,6 +3123,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                     &self.session.?,
                     &self.piece_tracker.?,
                     self.shared_fds.?,
+                    self.shared_file_devices orelse &.{},
                     self.peer_id,
                     self.tracker_key,
                     self.is_private,

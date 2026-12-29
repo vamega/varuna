@@ -71,6 +71,9 @@ pub fn PieceStoreOf(comptime IO: type) type {
         /// In pooled mode the store records the identity of each data file.
         /// The event loop uses the keys to look up its open handles.
         identities: []Identity = &.{},
+        /// Device identity of each file, captured once at startup while the
+        /// files are open. Null where the backend cannot tell.
+        file_devices: []?u64 = &.{},
         pool_keys: []posix.fd_t = &.{},
         /// Shared descriptor owner created lazily when an async `sync` is
         /// abandoned on a failing backend, so descriptors close once both the
@@ -100,6 +103,8 @@ pub fn PieceStoreOf(comptime IO: type) type {
             if (file_priorities) |fp| std.debug.assert(fp.len == entries.len);
             const files = try allocator.alloc(fs.File, entries.len);
             errdefer allocator.free(files);
+            const file_devices = try allocator.alloc(?u64, entries.len);
+            errdefer allocator.free(file_devices);
             const created = try allocator.alloc(bool, files.len);
             defer allocator.free(created);
 
@@ -110,9 +115,10 @@ pub fn PieceStoreOf(comptime IO: type) type {
                 if (!in_flight) file.close();
                 if (ours) rollbackFile(session.roots, io, entry.full_path);
             };
-            for (files, created, entries) |*file, *ours, entry| {
+            for (files, file_devices, created, entries) |*file, *device, *ours, entry| {
                 ours.* = false;
                 file.* = try openOrCreate(session.roots, io, entry.full_path, ours);
+                device.* = disk_space.deviceOf(file.handle);
                 opened += 1;
             }
 
@@ -125,6 +131,7 @@ pub fn PieceStoreOf(comptime IO: type) type {
                 .allocator = allocator,
                 .session = session,
                 .files = files,
+                .file_devices = file_devices,
             };
         }
 
@@ -145,6 +152,8 @@ pub fn PieceStoreOf(comptime IO: type) type {
             if (file_priorities) |fp| std.debug.assert(fp.len == entries.len);
             const identities = try allocator.alloc(Identity, entries.len);
             errdefer allocator.free(identities);
+            const file_devices = try allocator.alloc(?u64, entries.len);
+            errdefer allocator.free(file_devices);
             const files = try allocator.alloc(fs.File, @min(entries.len, batch_size));
             defer allocator.free(files);
             const created = try allocator.alloc(bool, entries.len);
@@ -188,7 +197,14 @@ pub fn PieceStoreOf(comptime IO: type) type {
                 }
                 start += len;
             }
-            return .{ .allocator = allocator, .session = session, .files = &.{}, .identities = identities };
+            for (file_devices, identities) |*device, identity| device.* = identity.device;
+            return .{
+                .allocator = allocator,
+                .session = session,
+                .files = &.{},
+                .identities = identities,
+                .file_devices = file_devices,
+            };
         }
 
         pub fn deinit(self: *Self) void {
@@ -199,6 +215,7 @@ pub fn PieceStoreOf(comptime IO: type) type {
             }
             self.allocator.free(self.files);
             self.allocator.free(self.identities);
+            self.allocator.free(self.file_devices);
             self.allocator.free(self.pool_keys);
             self.* = undefined;
         }

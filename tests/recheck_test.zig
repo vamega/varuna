@@ -1370,7 +1370,7 @@ test "pieces in doubt of a v2 file without its hashes do not cost the others" {
 
         const Result = struct { pieces: ?u8 = null, bytes: u64 = 0 };
         var result: Result = .{};
-        try el.startRecheckOf(&session, &.{50}, 0, &sets[0], &sets[1], struct {
+        try el.startRecheckOf(&session, &.{50}, &.{}, 0, &sets[0], &sets[1], struct {
             fn done(recheck: *EL.AsyncRecheck) void {
                 const r: *Result = @ptrCast(@alignCast(recheck.caller_ctx.?));
                 r.* = .{ .pieces = recheck.complete_pieces.bits[0], .bytes = recheck.bytes_complete };

@@ -43,9 +43,31 @@ pub fn classify(err: anyerror) Class {
         error.FileTooBig,
         // ENOTCONN: the process behind a FUSE mount died.
         error.SocketNotConnected,
+        // A hung disk is a fault of the device; the watchdog reports it.
+        error.DiskIoTimeout,
         => .unavailable,
 
         else => .transient,
+    };
+}
+
+/// Whether `err` describes a fault of the whole storage device rather than of
+/// one file on it. Only these errors stop sibling torrents whose files sit on
+/// the same `st_dev`. File-local errors such as `FileNotFound`, `AccessDenied`
+/// and `StaleFileHandle` are also `.unavailable`, but must not cross files.
+pub fn isDeviceWide(err: anyerror) bool {
+    return switch (err) {
+        error.NoSpaceLeft,
+        error.DiskQuota,
+        error.NoDevice,
+        error.ReadOnlyFileSystem,
+        // ENOTCONN: the process behind a FUSE mount died.
+        error.SocketNotConnected,
+        // A hung disk is a property of the device.
+        error.DiskIoTimeout,
+        => true,
+
+        else => false,
     };
 }
 
@@ -142,4 +164,35 @@ test "a torrent that contradicts itself is not a disk error" {
         try std.fmt.bufPrint(&buf, "{f}", .{failure.report("/data")}),
     );
     try std.testing.expect(!failure.storageMayHaveChanged());
+}
+
+test "only whole-device errors propagate across files of one device" {
+    for ([_]anyerror{
+        error.NoSpaceLeft,
+        error.DiskQuota,
+        error.NoDevice,
+        error.ReadOnlyFileSystem,
+        error.SocketNotConnected,
+        error.DiskIoTimeout,
+    }) |err| {
+        try std.testing.expect(isDeviceWide(err));
+    }
+    for ([_]anyerror{
+        error.FileNotFound,
+        error.NotDir,
+        error.IsDir,
+        error.AccessDenied,
+        error.PermissionDenied,
+        error.BadFileDescriptor,
+        error.UnexpectedEndOfFile,
+        error.FileTooBig,
+        error.StaleFileHandle,
+        error.InputOutput,
+        error.ContradictoryHashes,
+        error.SubmissionQueueFull,
+        error.OperationCanceled,
+    }) |err| {
+        try std.testing.expect(!isDeviceWide(err));
+    }
+    try std.testing.expectEqual(Class.unavailable, classify(error.DiskIoTimeout));
 }

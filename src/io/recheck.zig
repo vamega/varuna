@@ -79,6 +79,8 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
         allocator: std.mem.Allocator,
         session: *const session_mod.Session,
         fds: []const posix.fd_t,
+        /// Device identity per file, borrowed from the owning session.
+        file_devices: []const ?u64 = &.{},
         io: *IO,
         hasher: *Hasher,
         torrent_id: u32,
@@ -89,6 +91,9 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
         /// The read error that ended the recheck. `complete_pieces` is then
         /// incomplete and must not be used.
         failure: ?disk_failure.Failure = null,
+        /// Set when a device-wide failure from another torrent already
+        /// propagated to this recheck, so its completion does not repeat it.
+        failure_propagated: bool = false,
         complete_pieces: Bitfield,
         bytes_complete: u64 = 0,
         /// Pieces that were downloaded, verified and written during the
@@ -291,6 +296,55 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
         fn stopWith(self: *Self, failure: disk_failure.Failure) void {
             self.next_piece = self.piece_count;
             if (self.failure == null) self.failure = failure;
+        }
+
+        /// Device identity of file `file_index`, from the file pool for pooled
+        /// keys or from the startup snapshot otherwise.
+        pub fn deviceOfFile(self: *const Self, file_index: ?u32) ?u64 {
+            const index = file_index orelse return null;
+            if (index >= self.fds.len) return null;
+            return self.deviceOfIndex(index);
+        }
+
+        fn deviceOfIndex(self: *const Self, index: usize) ?u64 {
+            const fd = self.fds[index];
+            if (fd < -1) {
+                if (self.data_files) |pool| {
+                    if (pool.deviceOf(fd)) |device| return device;
+                }
+            }
+            if (index < self.file_devices.len) return self.file_devices[index];
+            return null;
+        }
+
+        fn fileIndexOnDevice(self: *const Self, device: u64) ?u32 {
+            for (0..self.fds.len) |index| {
+                if (self.deviceOfIndex(index)) |d| {
+                    if (d == device) return std.math.cast(u32, index) orelse return null;
+                }
+            }
+            return null;
+        }
+
+        /// Record a device-wide failure from another torrent or recheck whose
+        /// storage is on `device`. Returns whether this recheck was newly
+        /// failed. The caller wakes idle rechecks afterwards, because
+        /// `on_complete` may remove entries from the event loop's list.
+        pub fn failDevice(self: *Self, device: u64, failure: disk_failure.Failure) bool {
+            if (self.failure != null or self.done) return false;
+            const matching = self.fileIndexOnDevice(device) orelse return false;
+            var sibling = failure;
+            sibling.piece_index = null;
+            sibling.file_index = matching;
+            self.stopWith(sibling);
+            self.failure_propagated = true;
+            return true;
+        }
+
+        /// Complete now if the failure left no work in flight.
+        pub fn completeFailed(self: *Self) void {
+            if (self.failure == null or self.done) return;
+            self.checkComplete();
         }
 
         fn fail(self: *Self, op: *const ReadOp, err: anyerror) void {

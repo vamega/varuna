@@ -1244,7 +1244,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             shared_fds: []const posix.fd_t,
             peer_id: [20]u8,
         ) !TorrentId {
-            return self.addTorrentWithKey(session, piece_tracker, shared_fds, peer_id, null, false);
+            return self.addTorrentWithKey(session, piece_tracker, shared_fds, &.{}, peer_id, null, false);
         }
 
         /// Add a new torrent context with a tracker key. Returns torrent_id.
@@ -1253,6 +1253,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             session: *const session_mod.Session,
             piece_tracker: *PieceTracker,
             shared_fds: []const posix.fd_t,
+            shared_file_devices: []const ?u64,
             peer_id: [20]u8,
             tracker_key: ?[8]u8,
             is_private: bool,
@@ -1268,6 +1269,7 @@ pub fn EventLoopOf(comptime IO: type) type {
                 .session = session,
                 .piece_tracker = piece_tracker,
                 .shared_fds = shared_fds,
+                .shared_file_devices = shared_file_devices,
                 .info_hash = session.metainfo.info_hash,
                 .peer_id = peer_id,
                 .tracker_key = tracker_key,
@@ -3553,7 +3555,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             on_complete: ?*const fn (*AsyncRecheck) void,
             caller_ctx: ?*anyopaque,
         ) !void {
-            return self.startRecheckOf(session, fds, torrent_id, known_complete, null, on_complete, caller_ctx);
+            return self.startRecheckOf(session, fds, &.{}, torrent_id, known_complete, null, on_complete, caller_ctx);
         }
 
         /// Like `startRecheck`, but read exactly the pieces in `candidates`,
@@ -3562,6 +3564,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             self: *Self,
             session: *const @import("../torrent/session.zig").Session,
             fds: []const posix.fd_t,
+            file_devices: []const ?u64,
             torrent_id: TorrentId,
             known_complete: ?*const Bitfield,
             candidates: ?*const Bitfield,
@@ -3582,6 +3585,7 @@ pub fn EventLoopOf(comptime IO: type) type {
                 on_complete,
                 caller_ctx,
             );
+            rc.file_devices = file_devices;
             // Rechecks at startup run before the torrent has an id, so hash
             // results are routed by this one.
             rc.id = self.next_recheck_id;
