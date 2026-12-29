@@ -234,6 +234,8 @@ pub fn EventLoopOf(comptime IO: type) type {
             slot_generation: u16,
             /// `TorrentContext.seed_cache_generation` when this read started.
             cache_generation: u32 = 0,
+            /// Piece-scoped invalidation (e.g. an on-disk write replaced this piece).
+            stale: bool = false,
         };
 
         const ReadFollower = struct {
@@ -1438,6 +1440,17 @@ pub fn EventLoopOf(comptime IO: type) type {
                 tc.seed_cache_generation +%= 1;
             }
             self.seed_cache.dropForTorrent(self, torrent_id);
+        }
+
+        /// Invalidate only `piece_index` of `torrent_id` without disturbing
+        /// cached or in-flight reads of other pieces of the same torrent.
+        pub fn invalidateSeedCacheForPiece(self: *Self, torrent_id: TorrentId, piece_index: u32) void {
+            self.seed_cache.dropPiece(self, .{ .torrent_id = torrent_id, .piece_index = piece_index });
+            for (self.pending_reads.items) |*pending| {
+                if (pending.torrent_id == torrent_id and pending.piece_index == piece_index) {
+                    pending.stale = true;
+                }
+            }
         }
 
         /// Remove a torrent context, disconnect all its peers, and drop what they

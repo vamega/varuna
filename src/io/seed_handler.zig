@@ -371,7 +371,7 @@ fn hasUploadRoom(self: anytype, slot: u16, request: BlockRequest) bool {
     if (self.getTorrentContext(peer.torrent_id)) |tc| {
         for (self.pending_reads.items) |pending| {
             if (pending.torrent_id != peer.torrent_id or pending.piece_index != request.piece_index) continue;
-            if (pending.cache_generation == tc.seed_cache_generation) return true;
+            if (!pending.stale and pending.cache_generation == tc.seed_cache_generation) return true;
         }
     }
     const pool = &self.piece_buffer_pool;
@@ -420,6 +420,10 @@ pub fn serveWaitingRequests(self: anytype) void {
 }
 
 fn serveBlock(self: anytype, slot: u16, request: BlockRequest) void {
+    serveBlockWithCharge(self, slot, request, true);
+}
+
+fn serveBlockWithCharge(self: anytype, slot: u16, request: BlockRequest, charge_upload: bool) void {
     const piece_index = request.piece_index;
     const block_offset = request.block_offset;
     const block_length = request.block_length;
@@ -444,7 +448,7 @@ fn serveBlock(self: anytype, slot: u16, request: BlockRequest) void {
         piece_size;
     // Use u64 arithmetic to prevent u32 overflow in offset+length check
     if (@as(u64, block_offset) + @as(u64, block_length) > served_size) return;
-    self.spend(peer.torrent_id, .upload, block_length);
+    if (charge_upload) self.spend(peer.torrent_id, .upload, block_length);
 
     // If piece is cached, queue for batched send (flushed after CQE dispatch)
     if (self.seed_cache.get(.{ .torrent_id = peer.torrent_id, .piece_index = piece_index })) |cached_piece| {
@@ -457,7 +461,7 @@ fn serveBlock(self: anytype, slot: u16, request: BlockRequest) void {
     // A peer asks for all blocks of a piece at once, and one read has them all.
     for (self.pending_reads.items) |pending| {
         if (pending.torrent_id != peer.torrent_id or pending.piece_index != piece_index) continue;
-        if (pending.cache_generation != tc.seed_cache_generation) continue;
+        if (pending.stale or pending.cache_generation != tc.seed_cache_generation) continue;
         self.read_followers.append(self.allocator, .{
             .read_id = pending.read_id,
             .slot = slot,
@@ -640,7 +644,15 @@ fn retryStaleReadRequest(self: anytype, slot: u16, slot_generation: u16, torrent
     const peer = &self.peers[slot];
     if (peer.state == .free or peer.state == .disconnecting) return;
     if (peer.torrent_id != torrent_id) return;
-    serveParsedRequest(self, slot, request);
+    // Upload rate-limit tokens were already charged when the original request
+    // entered `serveBlock`; avoid double-charging when retrying immediately.
+    if (peer.waiting_requests.items.len == 0 and hasUploadRoom(self, slot, request)) {
+        serveBlockWithCharge(self, slot, request, false);
+        return;
+    }
+    if (peer.waiting_requests.items.len >= max_waiting_requests) return;
+    peer.waiting_requests.append(self.allocator, request) catch return;
+    self.requests_wait = true;
 }
 
 fn answerRead(self: anytype, read_id: u32) void {
@@ -655,7 +667,7 @@ fn answerRead(self: anytype, read_id: u32) void {
         removeReadFollowers(self, read_id);
         return;
     }
-    if (tc.?.seed_cache_generation != pending.cache_generation) {
+    if (pending.stale or tc.?.seed_cache_generation != pending.cache_generation) {
         // The cache was invalidated while this read was in flight. Never cache
         // or send its stale bytes; drain its followers and retry every waiter
         // against current storage instead.
