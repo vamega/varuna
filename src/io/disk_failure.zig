@@ -6,6 +6,21 @@ const std = @import("std");
 
 pub const Operation = enum { open, allocate, read, write, sync, check };
 
+/// Storage topology of one open data file, captured once at startup.
+/// `backing` is the physical backing device (`st_dev`), or the resolved
+/// mergerfs branch `st_dev`; `mount` is the mounted filesystem `st_dev`
+/// (different from `backing` under mergerfs). `multi_device_pool` marks
+/// logical pools where one hung backing drive may not affect every file.
+pub const StorageDevice = struct {
+    backing: u64,
+    mount: u64,
+    multi_device_pool: bool = false,
+
+    pub fn single(dev: u64) StorageDevice {
+        return .{ .backing = dev, .mount = dev, .multi_device_pool = false };
+    }
+};
+
 pub const Class = enum {
     /// Our own queue was full or the op was cancelled. Says nothing about
     /// the disk, so the caller drops the op and the torrent keeps running.
@@ -69,6 +84,81 @@ pub fn isDeviceWide(err: anyerror) bool {
 
         else => false,
     };
+}
+
+/// Whether a device-wide fault `err` also affects operations that only read.
+/// Read-only seeds and rechecks survive a full disk or quota error.
+pub fn affectsReaders(err: anyerror) bool {
+    return switch (err) {
+        error.NoSpaceLeft, error.DiskQuota => false,
+        else => true,
+    };
+}
+
+/// Whether a device-wide fault on `origin` applies to a file on `candidate`.
+/// A dead FUSE daemon kills every file under its mount; all other
+/// device-wide faults follow the backing device (a mergerfs branch, or one
+/// single-device filesystem).
+pub fn matchesDevice(err: anyerror, origin: StorageDevice, candidate: StorageDevice) bool {
+    return switch (err) {
+        error.SocketNotConnected => candidate.mount == origin.mount,
+        else => candidate.backing == origin.backing,
+    };
+}
+
+/// A rejected timeout from one source on a multi-device pool. A second
+/// distinct source within `timeout_confirm_window_ms` confirms that the
+/// whole pool is wedged.
+pub const timeout_confirm_window_ms: i64 = 120 * std.time.ms_per_s;
+pub const timeout_confirm_slots: usize = 16;
+
+pub const TimeoutConfirmation = struct {
+    used: bool = false,
+    backing: u64 = 0,
+    origin_key: u64 = 0,
+    timestamp_ms: i64 = 0,
+};
+
+/// Record a `DiskIoTimeout` on `backing` for `origin_key`. Returns true only
+/// when another distinct source already timed out on the same backing within
+/// the confirmation window. Duplicate timouts from the same source and
+/// expired entries never confirm the pool. Bounded, allocation-free.
+pub fn confirmMultiDeviceTimeout(
+    table: *[timeout_confirm_slots]TimeoutConfirmation,
+    next_slot: *usize,
+    backing: u64,
+    origin_key: u64,
+    now_ms: i64,
+) bool {
+    var free: ?usize = null;
+    for (table, 0..) |*entry, i| {
+        if (!entry.used) {
+            if (free == null) free = i;
+            continue;
+        }
+        if (now_ms -| entry.timestamp_ms > timeout_confirm_window_ms) {
+            entry.used = false;
+            if (free == null) free = i;
+            continue;
+        }
+        if (entry.backing != backing) continue;
+        if (entry.origin_key == origin_key) return false;
+        entry.origin_key = origin_key;
+        entry.timestamp_ms = now_ms;
+        return true;
+    }
+    const slot = free orelse blk: {
+        const i = next_slot.* % timeout_confirm_slots;
+        next_slot.* = (i + 1) % timeout_confirm_slots;
+        break :blk i;
+    };
+    table[slot] = .{
+        .used = true,
+        .backing = backing,
+        .origin_key = origin_key,
+        .timestamp_ms = now_ms,
+    };
+    return false;
 }
 
 const retry_delays_ns = [_]u64{
@@ -195,4 +285,56 @@ test "only whole-device errors propagate across files of one device" {
         try std.testing.expect(!isDeviceWide(err));
     }
     try std.testing.expectEqual(Class.unavailable, classify(error.DiskIoTimeout));
+}
+
+test "only space errors let read-only users survive" {
+    try std.testing.expect(!affectsReaders(error.NoSpaceLeft));
+    try std.testing.expect(!affectsReaders(error.DiskQuota));
+    for ([_]anyerror{
+        error.NoDevice,
+        error.ReadOnlyFileSystem,
+        error.SocketNotConnected,
+        error.DiskIoTimeout,
+    }) |err| {
+        try std.testing.expect(affectsReaders(err));
+    }
+}
+
+test "mergerfs faults route by mount only for a dead FUSE daemon" {
+    const branch_one = StorageDevice{ .backing = 1, .mount = 100 };
+    const branch_two = StorageDevice{ .backing = 2, .mount = 100 };
+    const other_mount = StorageDevice{ .backing = 1, .mount = 200 };
+    try std.testing.expect(matchesDevice(error.SocketNotConnected, branch_one, branch_two));
+    try std.testing.expect(!matchesDevice(error.SocketNotConnected, branch_one, other_mount));
+    try std.testing.expect(matchesDevice(error.NoSpaceLeft, branch_one, branch_one));
+    try std.testing.expect(!matchesDevice(error.NoSpaceLeft, branch_one, branch_two));
+    try std.testing.expect(matchesDevice(error.DiskIoTimeout, branch_one, branch_one));
+    try std.testing.expect(!matchesDevice(error.DiskIoTimeout, branch_one, branch_two));
+}
+
+test "a multi-device pool needs a second distinct timeout within the window" {
+    var table: [timeout_confirm_slots]TimeoutConfirmation = @splat(.{});
+    var next: usize = 0;
+    const t0: i64 = 1_000;
+    try std.testing.expect(!confirmMultiDeviceTimeout(&table, &next, 50, 1, t0));
+    // Same source, even much later inside the window, is not a confirmation.
+    try std.testing.expect(!confirmMultiDeviceTimeout(&table, &next, 50, 1, t0 + 60_000));
+    // A distinct source inside the window confirms the pool.
+    try std.testing.expect(confirmMultiDeviceTimeout(&table, &next, 50, 2, t0 + 90_000));
+    // Another backing device is independent.
+    try std.testing.expect(!confirmMultiDeviceTimeout(&table, &next, 51, 3, t0 + 90_000));
+    try std.testing.expect(confirmMultiDeviceTimeout(&table, &next, 51, 4, t0 + 90_001));
+
+    // Expired entries never confirm.
+    var expired_table: [timeout_confirm_slots]TimeoutConfirmation = @splat(.{});
+    var expired_next: usize = 0;
+    try std.testing.expect(!confirmMultiDeviceTimeout(&expired_table, &expired_next, 50, 1, t0));
+    try std.testing.expect(!confirmMultiDeviceTimeout(&expired_table, &expired_next, 50, 2, t0 + timeout_confirm_window_ms + 1));
+
+    // The bounded table never grows and wraps cleanly.
+    var full_table: [timeout_confirm_slots]TimeoutConfirmation = @splat(.{});
+    var full_next: usize = 0;
+    for (0..timeout_confirm_slots * 2) |i| {
+        try std.testing.expect(!confirmMultiDeviceTimeout(&full_table, &full_next, 100 + i, i, t0));
+    }
 }

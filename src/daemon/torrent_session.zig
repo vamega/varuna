@@ -432,7 +432,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         store: ?PieceStore = null,
         shared_fds: ?[]posix.fd_t = null,
         /// Device identity per file, borrowed by the event loop context.
-        shared_file_devices: ?[]?u64 = null,
+        shared_file_devices: ?[]?disk_failure.StorageDevice = null,
         /// By file index. Empty if no file was skipped at the start.
         file_space: []FileSpace = &.{},
         shared_event_loop: ?*EventLoop = null,
@@ -1879,7 +1879,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             if (self.shared_event_loop) |sel| {
                 if (disk_failure.isDeviceWide(failure.err) and !recheck.failure_propagated) {
                     if (recheck.deviceOfFile(failure.file_index)) |device| {
-                        disk_io.failDevice(sel, device, failure, null);
+                        disk_io.failDeviceFrom(sel, device, failure, null, disk_io.recheckTimeoutSourceKey(recheck.id));
                     }
                 }
             }
@@ -2649,7 +2649,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             session: session_mod.Session,
             store: ?PieceStore = null,
             shared_fds: ?[]posix.fd_t = null,
-            shared_file_devices: ?[]?u64 = null,
+            shared_file_devices: ?[]?disk_failure.StorageDevice = null,
             file_space: []FileSpace = &.{},
             /// Files were there before this torrent created any.
             found_files: bool = false,
@@ -2723,8 +2723,8 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             store.pool_keys = keys;
             var n: usize = 0;
             errdefer pool.retire(keys[0..n]);
-            for (keys, store.identities, started.session.manifest.files) |*key, identity, entry| {
-                key.* = try pool.add(entry.full_path, identity);
+            for (keys, store.identities, store.file_devices, started.session.manifest.files) |*key, identity, device, entry| {
+                key.* = try pool.addWithStorageDevice(entry.full_path, identity, device);
                 n += 1;
             }
             @memcpy(started.shared_fds.?, keys);
@@ -2933,7 +2933,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 };
                 const ids = started.store.?.identities;
                 started.shared_fds = try self.allocator.alloc(posix.fd_t, ids.len);
-                started.shared_file_devices = try self.allocator.dupe(?u64, started.store.?.file_devices);
+                started.shared_file_devices = try self.allocator.dupe(?disk_failure.StorageDevice, started.store.?.file_devices);
                 if (priorities) |fp| {
                     started.file_space = try self.allocator.alloc(FileSpace, ids.len);
                     for (started.file_space, ids, session.manifest.files, fp) |*state, id, file, priority| {
@@ -2951,7 +2951,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             };
             // Needed for both recheck and serving pieces.
             started.shared_fds = try started.store.?.fileHandles(self.allocator);
-            started.shared_file_devices = try self.allocator.dupe(?u64, started.store.?.file_devices);
+            started.shared_file_devices = try self.allocator.dupe(?disk_failure.StorageDevice, started.store.?.file_devices);
             if (priorities) |fp| started.file_space = try fileSpaceOf(self.allocator, session, started.shared_fds.?, fp);
             if (self.bypass_page_cache) started.dropPageCache(init_io) catch |err| {
                 failure.* = .{ .operation = .sync, .err = err };

@@ -19,7 +19,7 @@ const fs = @import("fs_compat");
 const traced = "execve,?open,openat,openat2,?creat,read,write,readv,writev,pread64,pwrite64,preadv,pwritev,preadv2,pwritev2," ++
     "socket,connect,bind,listen,accept,accept4,shutdown,sendto,sendmsg,sendmmsg,recvfrom,recvmsg,recvmmsg,sendfile,splice,copy_file_range," ++
     "fsync,fdatasync,sync,syncfs,sync_file_range,msync,fallocate,ftruncate,truncate,?rename,renameat,renameat2,?unlink,unlinkat," ++
-    "?mkdir,mkdirat,?rmdir,?link,linkat,?symlink,symlinkat,getdents64,?stat,?lstat,fstat,newfstatat,statx,?access,faccessat,faccessat2," ++
+    "?mkdir,mkdirat,?rmdir,?link,linkat,?symlink,symlinkat,getdents64,?stat,?lstat,fstat,newfstatat,statx,fstatfs,fgetxattr,?access,faccessat,faccessat2," ++
     "?poll,ppoll,?select,pselect6,?epoll_wait,epoll_pwait,epoll_pwait2,nanosleep,clock_nanosleep";
 
 pub fn straceArgv(shell: *Shell, dir: []const u8, label: []const u8) ![]const []const u8 {
@@ -81,7 +81,7 @@ const rules = [_]Rule{
     .{ .reason = "c-ares reads system configuration at startup", .thread = .event_loop, .in = &.{"main.initLinuxDns"}, .calls = &.{ "openat", "fstat", "newfstatat", "statx", "read", "close" } },
     .{ .reason = "after the event loop ends", .thread = .event_loop, .in = &.{ "SessionManagerOf(io.real_io.RealIO).deinit", "main.DhtState.deinit" } },
     .{ .reason = "SQLite on a background thread", .thread = .other, .in = &.{ "storage.sqlite_backend.", "storage.torrent_store.", "storage.schema." } },
-    .{ .reason = "creates the files of a torrent once", .thread = .other, .in = &.{"storage.writer.PieceStoreOf(io.real_io.RealIO).init"}, .calls = &.{ "openat", "mkdirat", "statx", "newfstatat", "ftruncate" } },
+    .{ .reason = "creates the files of a torrent once", .thread = .other, .in = &.{"storage.writer.PieceStoreOf(io.real_io.RealIO).init"}, .calls = &.{ "openat", "mkdirat", "statx", "newfstatat", "fstatfs", "fgetxattr", "ftruncate" } },
     .{ .reason = "looks for the files of a torrent once, before they are created", .thread = .other, .in = &.{"TorrentSessionOf(io.real_io.RealIO).checkFiles"}, .calls = &.{ "statx", "newfstatat" } },
     .{ .reason = "io_uring cannot list a directory", .thread = .other, .in = &.{"io.posix_file_pool."}, .calls = &.{"getdents64"} },
 };

@@ -7,6 +7,8 @@ const posix = @import("posix_compat");
 const linux = std.os.linux;
 const ifc = @import("io_interface.zig");
 const disk_deadline = @import("disk_deadline.zig");
+const disk_failure = @import("disk_failure.zig");
+const StorageDevice = disk_failure.StorageDevice;
 const Clock = @import("clock.zig").Clock;
 const log = @import("logging").scoped(.data_files);
 const Key = posix.fd_t;
@@ -57,6 +59,7 @@ pub fn Pool(comptime IO: type) type {
         const Entry = struct {
             path: [:0]const u8,
             identity: Identity,
+            storage_device: ?StorageDevice = null,
             resident: ?*Handle = null,
             failed: ?anyerror = null,
             waiters: ?*Waiter = null,
@@ -106,7 +109,7 @@ pub fn Pool(comptime IO: type) type {
         watchdog: ?*Watchdog = null,
         clock: ?*const Clock = null,
         device_timeout_context: ?*anyopaque = null,
-        on_device_timeout: ?*const fn (?*anyopaque, u64) void = null,
+        on_device_timeout: ?*const fn (?*anyopaque, StorageDevice, Key) void = null,
 
         pub fn init(allocator: Allocator, io: *IO, limit: usize) Self {
             return .{ .allocator = allocator, .io = io, .limit = limit };
@@ -132,7 +135,22 @@ pub fn Pool(comptime IO: type) type {
             return self.slots.items[index].identity.device;
         }
 
+        /// Rich storage topology stored for a pooled descriptor. Null for a
+        /// borrowed descriptor (`key >= -1`) or an unknown key.
+        pub fn storageDeviceOf(self: *const Self, key: Key) ?StorageDevice {
+            if (key >= -1) return null;
+            const raw: i64 = -2 - @as(i64, key);
+            if (raw < 0) return null;
+            const index: usize = @intCast(raw);
+            if (index >= self.slots.items.len) return null;
+            return self.slots.items[index].storage_device;
+        }
+
         pub fn add(self: *Self, path: []const u8, identity: Identity) !Key {
+            return self.addWithStorageDevice(path, identity, StorageDevice.single(identity.device));
+        }
+
+        pub fn addWithStorageDevice(self: *Self, path: []const u8, identity: Identity, storage_device: ?StorageDevice) !Key {
             std.debug.assert(self.limit != 0);
             const owned = try self.allocator.dupeSentinel(u8, path, 0);
             errdefer self.allocator.free(owned);
@@ -144,7 +162,7 @@ pub fn Pool(comptime IO: type) type {
                 try self.slots.append(self.allocator, undefined);
                 break :blk -1 - @as(Key, @intCast(self.slots.items.len));
             };
-            self.entry(key).* = .{ .path = owned, .identity = identity };
+            self.entry(key).* = .{ .path = owned, .identity = identity, .storage_device = storage_device };
             return key;
         }
 
@@ -305,7 +323,8 @@ pub fn Pool(comptime IO: type) type {
                 self.timed_out_changes += 1;
             }
             log.warn("data file eviction sync timed out", .{ .path = slot_entry.path });
-            if (self.on_device_timeout) |cb| cb(self.device_timeout_context, slot_entry.identity.device);
+            const device = slot_entry.storage_device orelse StorageDevice.single(slot_entry.identity.device);
+            if (self.on_device_timeout) |cb| cb(self.device_timeout_context, device, h.key);
         }
 
         /// Whether any descriptor of `keys` is pinned, waiting, or has a
@@ -851,8 +870,8 @@ test "SimIO statx reports the configured device for path and raw descriptors" {
 
 test "data file pool eviction fsync timeout fails the device and keeps dirty state" {
     const DeviceSeen = struct {
-        value: ?u64 = null,
-        fn note(ctx: ?*anyopaque, device: u64) void {
+        value: ?StorageDevice = null,
+        fn note(ctx: ?*anyopaque, device: StorageDevice, _: Key) void {
             const self: *@This() = @ptrCast(@alignCast(ctx.?));
             self.value = device;
         }
@@ -888,7 +907,7 @@ test "data file pool eviction fsync timeout fails the device and keeps dirty sta
     try testing.expectEqual(@as(usize, 1), watchdog.active_count);
 
     watchdog.expire(&io, 2_000);
-    try testing.expectEqual(@as(?u64, 0), seen.value);
+    try testing.expectEqual(@as(?StorageDevice, StorageDevice.single(0)), seen.value);
     try testing.expectEqual(@as(?anyerror, error.DiskIoTimeout), pool.entry(a).failed);
     try testing.expect(pool.entry(a).resident.?.dirty);
     try testing.expect(pool.needsSync(a));
@@ -1002,7 +1021,7 @@ test "data file pool arms watchdog before inline completion during submission" {
 
 test "a hung eviction on one file does not starve healthy files in the pool" {
     const IgnoreDevice = struct {
-        fn call(_: ?*anyopaque, _: u64) void {}
+        fn call(_: ?*anyopaque, _: StorageDevice, _: Key) void {}
     };
     var io = try SimIO.init(testing.allocator, .{
         .hostility = .none,

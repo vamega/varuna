@@ -9,6 +9,8 @@ const backend = @import("../io/backend.zig");
 const RealIO = backend.RealIO;
 const io_interface = @import("../io/io_interface.zig");
 const Identity = @import("../io/data_files.zig").Identity;
+const disk_failure = @import("../io/disk_failure.zig");
+const StorageDevice = disk_failure.StorageDevice;
 const disk_space = @import("disk_space.zig");
 const Manifest = @import("manifest.zig").Manifest;
 
@@ -71,9 +73,9 @@ pub fn PieceStoreOf(comptime IO: type) type {
         /// In pooled mode the store records the identity of each data file.
         /// The event loop uses the keys to look up its open handles.
         identities: []Identity = &.{},
-        /// Device identity of each file, captured once at startup while the
+        /// Storage topology of each file, captured once at startup while the
         /// files are open. Null where the backend cannot tell.
-        file_devices: []?u64 = &.{},
+        file_devices: []?StorageDevice = &.{},
         pool_keys: []posix.fd_t = &.{},
         /// Torrent id that last owned this store, used to retire it only
         /// after that torrent's own disk work has drained.
@@ -106,7 +108,7 @@ pub fn PieceStoreOf(comptime IO: type) type {
             if (file_priorities) |fp| std.debug.assert(fp.len == entries.len);
             const files = try allocator.alloc(fs.File, entries.len);
             errdefer allocator.free(files);
-            const file_devices = try allocator.alloc(?u64, entries.len);
+            const file_devices = try allocator.alloc(?StorageDevice, entries.len);
             errdefer allocator.free(file_devices);
             const created = try allocator.alloc(bool, files.len);
             defer allocator.free(created);
@@ -155,7 +157,7 @@ pub fn PieceStoreOf(comptime IO: type) type {
             if (file_priorities) |fp| std.debug.assert(fp.len == entries.len);
             const identities = try allocator.alloc(Identity, entries.len);
             errdefer allocator.free(identities);
-            const file_devices = try allocator.alloc(?u64, entries.len);
+            const file_devices = try allocator.alloc(?StorageDevice, entries.len);
             errdefer allocator.free(file_devices);
             const files = try allocator.alloc(fs.File, @min(entries.len, batch_size));
             defer allocator.free(files);
@@ -540,11 +542,15 @@ fn fileIdentity(fd: posix.fd_t) !Identity {
     return identityFromStat(info);
 }
 
-/// Device identity from the backend's own view where it has one (SimIO),
+/// Storage topology from the backend's own view where it has one (SimIO),
 /// so a synthetic descriptor never reaches a host stat call.
-fn deviceOfIo(io: anytype, fd: posix.fd_t) ?u64 {
-    if (comptime @hasDecl(@TypeOf(io.*), "fileDevice")) return io.fileDevice(fd);
-    return disk_space.deviceOf(fd);
+fn deviceOfIo(io: anytype, fd: posix.fd_t) ?StorageDevice {
+    if (comptime @hasDecl(@TypeOf(io.*), "fileStorageDevice")) return io.fileStorageDevice(fd);
+    if (comptime @hasDecl(@TypeOf(io.*), "fileDevice")) {
+        if (io.fileDevice(fd)) |device| return StorageDevice.single(device);
+        return null;
+    }
+    return disk_space.storageDeviceOf(fd);
 }
 
 /// Disk space still missing for `fd`, using the backend's own metadata when it

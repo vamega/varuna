@@ -81,19 +81,57 @@ test "PieceStoreOf(SimIO): confined files use SimIO device identity without host
     session.roots = roots;
     const path = session.manifest.files[0].full_path;
 
+    const StorageDevice = varuna.io.disk_failure.StorageDevice;
     for ([_]?u64{ 42, 0, null }) |expected| {
         var created = false;
         const fd = try confinement.createFile(roots, &io, path, &created);
         try io.setFileDevice(fd, expected);
         confinement.close(&io, fd);
 
+        const expected_device: ?StorageDevice = if (expected) |dev| StorageDevice.single(dev) else null;
         var store = try PieceStoreOfSim.init(allocator, &session, &io);
         defer store.deinit();
-        try std.testing.expectEqual(@as(?u64, expected), store.file_devices[0]);
+        try std.testing.expectEqual(expected_device, store.file_devices[0]);
 
         var pooled = try PieceStoreOfSim.initPooled(allocator, &session, &io, null, false, 1);
         defer pooled.deinit();
-        try std.testing.expectEqual(@as(?u64, expected), pooled.file_devices[0]);
+        try std.testing.expectEqual(expected_device, pooled.file_devices[0]);
+    }
+}
+
+test "PieceStoreOf(SimIO): storage devices preserve mergerfs backing and pool metadata" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const StorageDevice = varuna.io.disk_failure.StorageDevice;
+    var io = try SimIO.init(allocator, .{});
+    defer io.deinit();
+    try confinement.run(.{}, &io, .{ .mkdirat = .{ .dir_fd = posix.AT.FDCWD, .path = "/data", .mode = 0o755 } });
+    const roots = try confinement.Roots.init(allocator, &io, &.{"/data"});
+    defer roots.deinit(allocator, &io);
+    var session = try Session.load(allocator, torrent_3byte_single, "/data");
+    defer session.deinit(allocator);
+    session.roots = roots;
+    const path = session.manifest.files[0].full_path;
+
+    const cases = [_]struct { device: StorageDevice, mount_identity: u64 }{
+        .{ .device = .{ .backing = 1, .mount = 100, .multi_device_pool = false }, .mount_identity = 100 },
+        .{ .device = .{ .backing = 50, .mount = 50, .multi_device_pool = true }, .mount_identity = 50 },
+    };
+    for (cases) |case| {
+        var created = false;
+        const fd = try confinement.createFile(roots, &io, path, &created);
+        try io.setFileStorageDevice(fd, case.device);
+        confinement.close(&io, fd);
+
+        var store = try PieceStoreOfSim.init(allocator, &session, &io);
+        defer store.deinit();
+        try std.testing.expectEqual(@as(?StorageDevice, case.device), store.file_devices[0]);
+
+        var pooled = try PieceStoreOfSim.initPooled(allocator, &session, &io, null, false, 1);
+        defer pooled.deinit();
+        try std.testing.expectEqual(@as(?StorageDevice, case.device), pooled.file_devices[0]);
+        // The inode-revalidation identity keeps the mount `st_dev`.
+        try std.testing.expectEqual(case.mount_identity, pooled.identities[0].device);
     }
 }
 

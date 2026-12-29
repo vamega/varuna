@@ -11,6 +11,7 @@ const io_interface = @import("io_interface.zig");
 const disk_deadline = @import("disk_deadline.zig");
 const disk_failure = @import("disk_failure.zig");
 const Failure = disk_failure.Failure;
+const StorageDevice = disk_failure.StorageDevice;
 const file_space = @import("file_space.zig");
 const types = @import("types.zig");
 const TorrentId = types.TorrentId;
@@ -30,8 +31,8 @@ pub fn DiskOpOf(comptime EL: type) type {
         torrent_id: TorrentId,
         piece_index: u32,
         file_index: u32,
-        /// Device identity snapshotted at creation while the session was alive.
-        device: ?u64 = null,
+        /// Storage topology snapshotted at creation while the session was alive.
+        device: ?StorageDevice = null,
         fd: posix.fd_t,
         /// See `WriteOp`.
         may_lack_space: bool = false,
@@ -118,7 +119,7 @@ pub fn DiskOpOf(comptime EL: type) type {
             if (self.el.getTorrentContext(self.torrent_id) != null) {
                 failTorrent(self.el, self.torrent_id, failure);
             } else if (self.device) |device| {
-                failDevice(self.el, device, failure, null);
+                failDeviceFrom(self.el, device, failure, null, @as(u64, self.torrent_id));
             }
         }
 
@@ -244,6 +245,22 @@ pub fn DiskOpOf(comptime EL: type) type {
     };
 }
 
+/// Origin keys for timeout confirmation on multi-device pools. Torrent ids
+/// occupy the low 32 bits, so these high tags never collide with a torrent.
+const anonymous_timeout_source: u64 = 1 << 61;
+const eviction_timeout_source: u64 = 1 << 62;
+const recheck_timeout_source: u64 = 1 << 63;
+
+/// A timeout from a recheck (its `AsyncRecheck.id` is unique on the loop).
+pub fn recheckTimeoutSourceKey(id: u32) u64 {
+    return recheck_timeout_source | @as(u64, id);
+}
+
+/// A timeout from a data-file eviction that no live torrent owns any more.
+pub fn evictionTimeoutSourceKey(key: posix.fd_t) u64 {
+    return eviction_timeout_source | (@as(u64, @bitCast(@as(i64, key))) & (eviction_timeout_source - 1));
+}
+
 /// Record the error that stops `torrent_id`. Safe from any event-loop
 /// callback: it only sets a flag. The torrent takes on no more disk work,
 /// and the owning session disconnects its peers on the next main-loop pass
@@ -254,7 +271,7 @@ pub fn failTorrent(el: anytype, torrent_id: TorrentId, failure: Failure) void {
     const device = deviceForFile(el, tc, failure.file_index);
     markFailed(el, torrent_id, failure);
     if (disk_failure.isDeviceWide(failure.err)) {
-        if (device) |d| failDevice(el, d, failure, torrent_id);
+        if (device) |d| failDeviceFrom(el, d, failure, torrent_id, @as(u64, torrent_id));
     }
 }
 
@@ -269,49 +286,100 @@ pub fn markFailed(el: anytype, torrent_id: TorrentId, failure: Failure) void {
     if (@hasDecl(@TypeOf(el.*), "noteSessionAttention")) el.noteSessionAttention(torrent_id);
 }
 
-/// Device identity of file `file_index` of `tc`, from the pool for pooled
+/// Storage topology of file `file_index` of `tc`, from the pool for pooled
 /// descriptors or from the startup snapshot otherwise. Null if unknown or
 /// out of bounds; never guessed from another file.
-pub fn deviceForFile(el: anytype, tc: *const types.TorrentContext, file_index: ?u32) ?u64 {
+pub fn deviceForFile(el: anytype, tc: *const types.TorrentContext, file_index: ?u32) ?StorageDevice {
     const index = file_index orelse return null;
     if (index >= tc.shared_fds.len) return null;
     return deviceAtIndex(el, tc, index);
 }
 
-fn deviceAtIndex(el: anytype, tc: *const types.TorrentContext, index: usize) ?u64 {
+fn deviceAtIndex(el: anytype, tc: *const types.TorrentContext, index: usize) ?StorageDevice {
     if (index < tc.shared_file_devices.len) return tc.shared_file_devices[index];
     const fd = tc.shared_fds[index];
     if (fd < -1) {
-        if (@hasField(@TypeOf(el.*), "data_files") and @hasDecl(@TypeOf(el.data_files), "deviceOf")) {
-            if (el.data_files.deviceOf(fd)) |device| return device;
+        if (@hasField(@TypeOf(el.*), "data_files")) {
+            if (@hasDecl(@TypeOf(el.data_files), "storageDeviceOf")) {
+                if (el.data_files.storageDeviceOf(fd)) |device| return device;
+            }
+            if (@hasDecl(@TypeOf(el.data_files), "deviceOf")) {
+                if (el.data_files.deviceOf(fd)) |device| return StorageDevice.single(device);
+            }
         }
     }
     return null;
 }
 
-/// First local file index of `tc` on `device`, or null when none is.
-fn firstFileOnDevice(el: anytype, tc: *const types.TorrentContext, device: u64) ?u32 {
+/// First local file index of `tc` affected by `err` on `device`, or null when
+/// none is.
+fn firstFileOnDevice(el: anytype, tc: *const types.TorrentContext, device: StorageDevice, err: anyerror) ?u32 {
     for (tc.shared_fds, 0..) |_, index| {
         if (deviceAtIndex(el, tc, index)) |d| {
-            if (d == device) return std.math.cast(u32, index) orelse return null;
+            if (disk_failure.matchesDevice(err, device, d)) return std.math.cast(u32, index) orelse return null;
         }
     }
     return null;
+}
+
+/// A torrent that only reads its files right now: a completed pure seed or
+/// an upload-only partial seed with no writes or durability records pending.
+fn isPureReadOnlySeed(el: anytype, tc: *const types.TorrentContext) bool {
+    const complete = tc.upload_only or (if (tc.piece_tracker) |pt| pt.isComplete() else false);
+    if (!complete) return false;
+    if (tc.dirty_writes_since_sync > 0) return false;
+    if (tc.pending_resume_durability.items.len > 0) return false;
+    if (@hasDecl(@TypeOf(el.*), "isWriting")) return !el.isWriting(tc.id);
+    if (@hasField(@TypeOf(el.*), "pending_writes")) {
+        var it = el.pending_writes.valueIterator();
+        while (it.next()) |write| if (write.torrent_id == tc.id) return false;
+    }
+    return true;
 }
 
 /// Stop every other torrent and recheck whose files lie on `device`. Used
 /// for device-wide errors, and directly by callers that know the device
 /// without an attached torrent context. Never propagates transitively through
 /// another device of a multi-device sibling.
-pub fn failDevice(el: anytype, device: u64, failure: Failure, origin_tid: ?TorrentId) void {
+pub fn failDevice(el: anytype, device: StorageDevice, failure: Failure, origin_tid: ?TorrentId) void {
+    const key: u64 = if (origin_tid) |tid| @as(u64, tid) else anonymous_timeout_source;
+    failDeviceFrom(el, device, failure, origin_tid, key);
+}
+
+/// Like `failDevice`, with an explicit origin key for the multi-device-pool
+/// timeout confirmation table.
+pub fn failDeviceFrom(
+    el: anytype,
+    device: StorageDevice,
+    failure: Failure,
+    origin_tid: ?TorrentId,
+    origin_key: u64,
+) void {
     if (!disk_failure.isDeviceWide(failure.err)) return;
 
+    if (failure.err == error.DiskIoTimeout and device.multi_device_pool) {
+        if (comptime @hasField(@TypeOf(el.*), "timeout_confirmations")) {
+            if (comptime @hasField(@TypeOf(el.*), "timeout_confirmation_next")) {
+                const now_ms = if (comptime @hasField(@TypeOf(el.*), "clock")) el.clock.monotonicMs() else 0;
+                if (!disk_failure.confirmMultiDeviceTimeout(
+                    &el.timeout_confirmations,
+                    &el.timeout_confirmation_next,
+                    device.backing,
+                    origin_key,
+                    now_ms,
+                )) return;
+            }
+        }
+    }
+
+    const affects_readers = disk_failure.affectsReaders(failure.err);
     if (@hasField(@TypeOf(el.*), "active_torrent_ids")) {
         for (el.active_torrent_ids.items) |tid| {
             if (origin_tid) |origin| if (tid == origin) continue;
             const tc = el.getTorrentContext(tid) orelse continue;
             if (tc.disk.failure != null) continue;
-            const matching = firstFileOnDevice(el, tc, device) orelse continue;
+            const matching = firstFileOnDevice(el, tc, device, failure.err) orelse continue;
+            if (!affects_readers and isPureReadOnlySeed(el, tc)) continue;
             var sibling = failure;
             // `enterDiskError` indexes the sibling's own manifest, and its
             // piece, if any, is not the origin's.
@@ -322,21 +390,23 @@ pub fn failDevice(el: anytype, device: u64, failure: Failure, origin_tid: ?Torre
     }
 
     if (@hasField(@TypeOf(el.*), "rechecks")) {
-        // Mark every match first: completing one invokes `on_complete`, which
-        // may cancel or destroy rechecks and mutate this list.
-        for (el.rechecks.items) |rc| {
-            _ = rc.failDevice(device, failure);
-        }
-        while (true) {
-            var progressed = false;
+        if (affects_readers) {
+            // Mark every match first: completing one invokes `on_complete`, which
+            // may cancel or destroy rechecks and mutate this list.
             for (el.rechecks.items) |rc| {
-                if (rc.failure == null or rc.done) continue;
-                if (rc.completeFailed()) {
-                    progressed = true;
-                    break; // restart after any synchronous list mutation
-                }
+                _ = rc.failDevice(device, failure);
             }
-            if (!progressed) break;
+            while (true) {
+                var progressed = false;
+                for (el.rechecks.items) |rc| {
+                    if (rc.failure == null or rc.done) continue;
+                    if (rc.completeFailed()) {
+                        progressed = true;
+                        break; // restart after any synchronous list mutation
+                    }
+                }
+                if (!progressed) break;
+            }
         }
     }
 }

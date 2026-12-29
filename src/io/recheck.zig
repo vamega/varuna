@@ -14,6 +14,7 @@ const RealIO = backend.RealIO;
 const io_interface = @import("io_interface.zig");
 const disk_deadline = @import("disk_deadline.zig");
 const disk_failure = @import("disk_failure.zig");
+const StorageDevice = disk_failure.StorageDevice;
 const disk_io = @import("disk_io.zig");
 const EventLoopOf = @import("event_loop.zig").EventLoopOf;
 
@@ -82,8 +83,8 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
         allocator: std.mem.Allocator,
         session: *const session_mod.Session,
         fds: []const posix.fd_t,
-        /// Device identity per file, borrowed from the owning session.
-        file_devices: []const ?u64 = &.{},
+        /// Storage topology per file, borrowed from the owning session.
+        file_devices: []const ?StorageDevice = &.{},
         io: *IO,
         hasher: *Hasher,
         torrent_id: u32,
@@ -240,8 +241,8 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
             watch: disk_deadline.Watch = .{},
             parent: *Self,
             slot_idx: u16,
-            /// Device identity snapshotted at submission while the session is alive.
-            device: ?u64 = null,
+            /// Storage topology snapshotted at submission while the session is alive.
+            device: ?StorageDevice = null,
             file_index: u32,
             fd: posix.fd_t,
             /// `buf` and `offset` advance as the span is read.
@@ -330,7 +331,9 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
             if (op.device) |device| {
                 if (!self.failure_propagated) {
                     self.failure_propagated = true;
-                    if (self.event_loop) |el| disk_io.failDevice(el, device, failure, null);
+                    if (self.event_loop) |el| {
+                        disk_io.failDeviceFrom(el, device, failure, null, disk_io.recheckTimeoutSourceKey(self.id));
+                    }
                 }
             }
             self.notifyFailureNow();
@@ -392,29 +395,30 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
             if (self.failure == null) self.failure = failure;
         }
 
-        /// Device identity of file `file_index`, from the file pool for pooled
+        /// Storage topology of file `file_index`, from the file pool for pooled
         /// keys or from the startup snapshot otherwise.
-        pub fn deviceOfFile(self: *const Self, file_index: ?u32) ?u64 {
+        pub fn deviceOfFile(self: *const Self, file_index: ?u32) ?StorageDevice {
             const index = file_index orelse return null;
             if (index >= self.fds.len) return null;
             return self.deviceOfIndex(index);
         }
 
-        fn deviceOfIndex(self: *const Self, index: usize) ?u64 {
+        fn deviceOfIndex(self: *const Self, index: usize) ?StorageDevice {
             if (index < self.file_devices.len) return self.file_devices[index];
             const fd = self.fds[index];
             if (fd < -1) {
                 if (self.data_files) |pool| {
-                    if (pool.deviceOf(fd)) |device| return device;
+                    if (pool.storageDeviceOf(fd)) |device| return device;
+                    if (pool.deviceOf(fd)) |device| return StorageDevice.single(device);
                 }
             }
             return null;
         }
 
-        fn fileIndexOnDevice(self: *const Self, device: u64) ?u32 {
+        fn fileIndexOnDevice(self: *const Self, device: StorageDevice, err: anyerror) ?u32 {
             for (0..self.fds.len) |index| {
                 if (self.deviceOfIndex(index)) |d| {
-                    if (d == device) return std.math.cast(u32, index) orelse return null;
+                    if (disk_failure.matchesDevice(err, device, d)) return std.math.cast(u32, index) orelse return null;
                 }
             }
             return null;
@@ -424,9 +428,9 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
         /// storage is on `device`. Returns whether this recheck was newly
         /// failed. The caller wakes idle rechecks afterwards, because
         /// `on_complete` may remove entries from the event loop's list.
-        pub fn failDevice(self: *Self, device: u64, failure: disk_failure.Failure) bool {
+        pub fn failDevice(self: *Self, device: StorageDevice, failure: disk_failure.Failure) bool {
             if (self.failure != null or self.done) return false;
-            const matching = self.fileIndexOnDevice(device) orelse return false;
+            const matching = self.fileIndexOnDevice(device, failure.err) orelse return false;
             var sibling = failure;
             sibling.piece_index = null;
             sibling.file_index = matching;

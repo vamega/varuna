@@ -5856,8 +5856,8 @@
     .{
         .name = "disk-device-crosses-unrelated-device",
         .file = "src/io/disk_io.zig",
-        .old = "            if (d == device) return std.math.cast(u32, index) orelse return null;",
-        .new = "            if (d == device or d != device) return std.math.cast(u32, index) orelse return null;",
+        .old = "            if (disk_failure.matchesDevice(err, device, d)) return std.math.cast(u32, index) orelse return null;",
+        .new = "            if (d.backing == device.backing or d.backing != device.backing) return std.math.cast(u32, index) orelse return null;",
     },
     .{
         .name = "disk-device-copies-foreign-file-index",
@@ -5954,5 +5954,23 @@
         .file = "src/io/event_loop.zig",
         .old = "                disk_io.failTorrent(self, ctx.torrent_id, .{\n                    .operation = .sync,\n                    .err = err,\n                    .file_index = ctx.failed_file,\n                });\n                return;",
         .new = "                disk_io.failTorrent(self, ctx.torrent_id, .{\n                    .operation = .sync,\n                    .err = err,\n                    .file_index = ctx.failed_file,\n                });\n                if (err != error.DiskIoTimeout) return;",
+    },
+    .{
+        .name = "disk-enospc-kills-pure-seed",
+        .file = "src/io/disk_failure.zig",
+        .old = "        error.NoSpaceLeft, error.DiskQuota => false,\n        else => true,",
+        .new = "        error.NoSpaceLeft, error.DiskQuota => true,\n        else => true,",
+    },
+    .{
+        .name = "disk-mergerfs-uses-mount-for-enospc",
+        .file = "src/io/disk_failure.zig",
+        .old = "        error.SocketNotConnected => candidate.mount == origin.mount,\n        else => candidate.backing == origin.backing,",
+        .new = "        error.SocketNotConnected, error.NoSpaceLeft => candidate.mount == origin.mount,\n        else => candidate.backing == origin.backing,",
+    },
+    .{
+        .name = "disk-multidevice-cascades-first-timeout",
+        .file = "src/io/disk_io.zig",
+        .old = "                if (!disk_failure.confirmMultiDeviceTimeout(\n                    &el.timeout_confirmations,\n                    &el.timeout_confirmation_next,\n                    device.backing,\n                    origin_key,\n                    now_ms,\n                )) return;",
+        .new = "                if (false and !disk_failure.confirmMultiDeviceTimeout(\n                    &el.timeout_confirmations,\n                    &el.timeout_confirmation_next,\n                    device.backing,\n                    origin_key,\n                    now_ms,\n                )) return;",
     },
 }

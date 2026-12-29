@@ -550,6 +550,11 @@ pub fn EventLoopOf(comptime IO: type) type {
         disk_ops: disk_io.DiskOpOf(Self).Pool = .{},
         /// Existing disk operations whose physical completion deadline passed.
         disk_watchdog: disk_deadline.WatchdogOf(IO) = .{},
+        /// Recent `DiskIoTimeout` origins on multi-device pools. One timeout
+        /// stops only its source; a second distinct source within 120 s
+        /// confirms the whole pool is wedged and stops its siblings.
+        timeout_confirmations: [disk_failure.timeout_confirm_slots]disk_failure.TimeoutConfirmation = @splat(.{}),
+        timeout_confirmation_next: usize = 0,
         /// Active async BEP 52 Merkle file-hash readers.
         merkle_readers: std.ArrayList(*hash_messages.MerkleReadJob(Self)) = .empty,
         next_merkle_job_id: u64 = 1,
@@ -1315,7 +1320,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             session: *const session_mod.Session,
             piece_tracker: *PieceTracker,
             shared_fds: []const posix.fd_t,
-            shared_file_devices: []const ?u64,
+            shared_file_devices: []const ?disk_failure.StorageDevice,
             peer_id: [20]u8,
             tracker_key: ?[8]u8,
             is_private: bool,
@@ -1381,12 +1386,32 @@ pub fn EventLoopOf(comptime IO: type) type {
             self.data_files.on_device_timeout = dataFilesDeviceTimeout;
         }
 
-        fn dataFilesDeviceTimeout(context: ?*anyopaque, device: u64) void {
+        fn dataFilesDeviceTimeout(context: ?*anyopaque, device: disk_failure.StorageDevice, key: posix.fd_t) void {
             const self: *Self = @ptrCast(@alignCast(context.?));
-            disk_io.failDevice(self, device, .{
+            const failure: disk_failure.Failure = .{
                 .operation = .sync,
                 .err = error.DiskIoTimeout,
-            }, null);
+            };
+            var origin_tid: ?TorrentId = null;
+            var origin_file: ?u32 = null;
+            find_owner: for (self.active_torrent_ids.items) |tid| {
+                const tc = self.getTorrentContext(tid) orelse continue;
+                for (tc.shared_fds, 0..) |fd, index| {
+                    if (fd != key) continue;
+                    origin_tid = tid;
+                    origin_file = std.math.cast(u32, index);
+                    break :find_owner;
+                }
+            }
+            if (origin_tid) |tid| {
+                disk_io.failTorrent(self, tid, .{
+                    .operation = .sync,
+                    .err = error.DiskIoTimeout,
+                    .file_index = origin_file,
+                });
+            } else {
+                disk_io.failDeviceFrom(self, device, failure, null, disk_io.evictionTimeoutSourceKey(key));
+            }
         }
 
         /// Close the files of a torrent that was removed from the event loop. An
@@ -3262,7 +3287,7 @@ pub fn EventLoopOf(comptime IO: type) type {
                 completion: io_interface.Completion = .{},
                 watch: disk_deadline.Watch = .{},
                 index: u32 = undefined,
-                device: ?u64 = null,
+                device: ?disk_failure.StorageDevice = null,
                 owner: *TorrentSyncCtx = undefined,
             };
 
@@ -3288,7 +3313,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             if (self.getTorrentContext(ctx.torrent_id) != null) {
                 disk_io.failTorrent(self, ctx.torrent_id, failure);
             } else if (file.device) |device| {
-                disk_io.failDevice(self, device, failure, null);
+                disk_io.failDeviceFrom(self, device, failure, null, @as(u64, ctx.torrent_id));
             }
         }
 
@@ -3489,7 +3514,7 @@ pub fn EventLoopOf(comptime IO: type) type {
                 last: *LastSync = undefined,
                 fd: posix.fd_t = -1,
                 index: u32 = 0,
-                device: ?u64 = null,
+                device: ?disk_failure.StorageDevice = null,
                 completion: io_interface.Completion = .{},
                 watch: disk_deadline.Watch = .{},
             };
@@ -3497,7 +3522,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             const OpenFile = struct {
                 fd: posix.fd_t,
                 index: u32,
-                device: ?u64,
+                device: ?disk_failure.StorageDevice,
             };
 
             fn submit(self: *LastSync) void {
@@ -3541,7 +3566,7 @@ pub fn EventLoopOf(comptime IO: type) type {
                 if (el.getTorrentContext(self.torrent_id) != null) {
                     disk_io.failTorrent(el, self.torrent_id, failure);
                 } else if (file.device) |device| {
-                    disk_io.failDevice(el, device, failure, null);
+                    disk_io.failDeviceFrom(el, device, failure, null, @as(u64, self.torrent_id));
                 }
             }
 
@@ -3786,7 +3811,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             self: *Self,
             session: *const @import("../torrent/session.zig").Session,
             fds: []const posix.fd_t,
-            file_devices: []const ?u64,
+            file_devices: []const ?disk_failure.StorageDevice,
             torrent_id: TorrentId,
             known_complete: ?*const Bitfield,
             candidates: ?*const Bitfield,

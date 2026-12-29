@@ -3,6 +3,31 @@ const std = @import("std");
 const builtin = @import("builtin");
 const linux = std.os.linux;
 const system_c = @import("system_c");
+const disk_failure = @import("../io/disk_failure.zig");
+
+/// Linux filesystem magic numbers used to classify a data file's backing store.
+pub const FUSE_SUPER_MAGIC: u64 = 0x65735546;
+pub const BCACHEFS_SUPER_MAGIC: u64 = 0xca451a4e;
+pub const BTRFS_SUPER_MAGIC: u64 = 0x9123683e;
+pub const ZFS_SUPER_MAGIC: u64 = 0x2fc12fc1;
+pub const EXT4_SUPER_MAGIC: u64 = 0xef53;
+
+/// Multi-device logical pools, where one hung backing device may not affect
+/// every file surfaced by the mounted filesystem.
+pub fn isMultiDeviceFsType(f_type: u64) bool {
+    return f_type == BCACHEFS_SUPER_MAGIC or
+        f_type == BTRFS_SUPER_MAGIC or
+        f_type == ZFS_SUPER_MAGIC;
+}
+
+/// Extract the absolute path from a raw `user.mergerfs.fullpath` xattr value.
+/// Rejects empty, non-absolute, or malformed values.
+pub fn parseFgetxattrPath(raw: []const u8) ?[]const u8 {
+    const end = std.mem.indexOfScalar(u8, raw, 0) orelse raw.len;
+    const path = raw[0..end];
+    if (path.len == 0 or path[0] != '/') return null;
+    return path;
+}
 
 /// Never follow a path that may have been redirected since startup.
 pub fn availableWithin(roots: @import("path_confinement.zig").Roots, path: []const u8) ?u64 {
@@ -79,6 +104,77 @@ pub fn deviceOf(fd: std.posix.fd_t) ?u64 {
     return file.device;
 }
 
+/// Rich storage topology of an open file. Startup-only: probes filesystem
+/// type and mergerfs branch metadata once while the file is open. Null where
+/// the device is not known, or for the simulated kernel whose descriptors
+/// are not real host files.
+pub fn storageDeviceOf(fd: std.posix.fd_t) ?disk_failure.StorageDevice {
+    if (comptime @import("posix_compat").sim != null) return null;
+    const file = fileInfo(fd) orelse return null;
+    if (builtin.os.tag == .linux) {
+        return linuxStorageDevice(fd, file.device);
+    } else {
+        return disk_failure.StorageDevice.single(file.device);
+    }
+}
+
+fn fsTypeValue(raw: anytype) u64 {
+    return switch (@typeInfo(@TypeOf(raw)).int.signedness) {
+        .signed => @bitCast(@as(i64, @intCast(raw))),
+        .unsigned => @intCast(raw),
+    };
+}
+
+const BackingBranch = struct {
+    device: u64,
+    fs_type: ?u64,
+};
+
+fn linuxStorageDevice(fd: std.posix.fd_t, mount_device: u64) disk_failure.StorageDevice {
+    var info: FileSystem = undefined;
+    if (linux.errno(linux.syscall2(.fstatfs, @intCast(fd), @intFromPtr(&info))) != .SUCCESS)
+        return disk_failure.StorageDevice.single(mount_device);
+    const f_type = fsTypeValue(info.f_type);
+    if (f_type == FUSE_SUPER_MAGIC) {
+        if (mergerfsBranch(fd)) |branch| {
+            return .{
+                .backing = branch.device,
+                .mount = mount_device,
+                .multi_device_pool = if (branch.fs_type) |backing_fs| isMultiDeviceFsType(backing_fs) else false,
+            };
+        }
+        // An unresolved FUSE union mount: one hung branch may not affect every file.
+        return .{ .backing = mount_device, .mount = mount_device, .multi_device_pool = true };
+    }
+    if (isMultiDeviceFsType(f_type))
+        return .{ .backing = mount_device, .mount = mount_device, .multi_device_pool = true };
+    return disk_failure.StorageDevice.single(mount_device);
+}
+
+fn mergerfsBranch(fd: std.posix.fd_t) ?BackingBranch {
+    var buf: [4096]u8 = undefined;
+    const rc = linux.fgetxattr(fd, "user.mergerfs.fullpath", &buf, buf.len);
+    if (linux.errno(rc) != .SUCCESS) return null;
+    const len = rc;
+    if (len == 0 or len >= buf.len) return null;
+    const raw = parseFgetxattrPath(buf[0..len]) orelse return null;
+    if (raw.len >= buf.len) return null;
+    buf[raw.len] = 0;
+    const path_z: [*:0]const u8 = @ptrCast(&buf);
+
+    var backing_info: linux.Statx = undefined;
+    const stat_rc = linux.statx(std.posix.AT.FDCWD, path_z, linux.AT.SYMLINK_NOFOLLOW, linux.STATX.BASIC_STATS, &backing_info);
+    if (linux.errno(stat_rc) != .SUCCESS) return null;
+    const device = @as(u64, backing_info.dev_major) << 32 | backing_info.dev_minor;
+
+    var fs_info: FileSystem = undefined;
+    const fs_type: ?u64 = if (linux.errno(linux.syscall2(.statfs, @intFromPtr(path_z), @intFromPtr(&fs_info))) == .SUCCESS)
+        fsTypeValue(fs_info.f_type)
+    else
+        null;
+    return .{ .device = device, .fs_type = fs_type };
+}
+
 fn fileInfo(fd: std.posix.fd_t) ?FileInfo {
     if (builtin.os.tag == .linux) {
         var info: linux.Statx = undefined;
@@ -102,4 +198,21 @@ test "the system writes no more than the struct holds" {
     var buffer: [4096]u8 align(@alignOf(FileSystem)) = @splat(0xa5);
     try std.testing.expectEqual(.SUCCESS, read("/", @ptrCast(&buffer)));
     try std.testing.expect(std.mem.allEqual(u8, buffer[@sizeOf(FileSystem)..], 0xa5));
+}
+
+test "filesystem magic classifies multi-device pools" {
+    try std.testing.expect(isMultiDeviceFsType(BCACHEFS_SUPER_MAGIC));
+    try std.testing.expect(isMultiDeviceFsType(BTRFS_SUPER_MAGIC));
+    try std.testing.expect(isMultiDeviceFsType(ZFS_SUPER_MAGIC));
+    try std.testing.expect(!isMultiDeviceFsType(FUSE_SUPER_MAGIC));
+    try std.testing.expect(!isMultiDeviceFsType(EXT4_SUPER_MAGIC));
+    try std.testing.expect(!isMultiDeviceFsType(0x01021994)); // tmpfs
+}
+
+test "mergerfs fullpath xattr parsing accepts only clean absolute paths" {
+    try std.testing.expectEqualStrings("/branches/disk1/file.bin", parseFgetxattrPath("/branches/disk1/file.bin").?);
+    try std.testing.expectEqualStrings("/branches/disk2/file.bin", parseFgetxattrPath("/branches/disk2/file.bin\x00trailing").?);
+    try std.testing.expectEqual(null, parseFgetxattrPath(""));
+    try std.testing.expectEqual(null, parseFgetxattrPath("\x00/branches/disk1/file.bin"));
+    try std.testing.expectEqual(null, parseFgetxattrPath("relative/path"));
 }

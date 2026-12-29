@@ -55,6 +55,8 @@ const linux = std.os.linux;
 const assert = std.debug.assert;
 
 const ifc = @import("io_interface.zig");
+const disk_failure = @import("disk_failure.zig");
+const StorageDevice = disk_failure.StorageDevice;
 const kernel_loans = @import("kernel_loans.zig");
 const Loan = kernel_loans.Loan;
 const Completion = ifc.Completion;
@@ -499,9 +501,13 @@ pub const SimFile = struct {
     pending_len: ?usize = null,
     pending_dirty: std.DynamicBitSetUnmanaged = .{},
     lost: std.DynamicBitSetUnmanaged = .{},
-    /// Virtual device identity reported by `statx`, encoded as
+    /// Virtual mount device identity reported by `statx`, encoded as
     /// `(major << 32) | minor`. Null leaves the default device 0.
     device: ?u64 = null,
+    /// Rich storage topology reported by `fileStorageDevice`. `setFileDevice`
+    /// installs `StorageDevice.single(d)`; `setFileStorageDevice` installs an
+    /// arbitrary mergerfs or multi-device pool descriptor.
+    storage_device: ?StorageDevice = null,
 
     pub fn deinit(self: *SimFile, allocator: std.mem.Allocator) void {
         self.lost.deinit(allocator);
@@ -1125,10 +1131,20 @@ pub const SimIO = struct {
     }
 
     /// Set the virtual device identity that `statx` reports for `fd`'s file.
-    /// Null leaves the default device 0.
+    /// Null leaves the default device 0. Also installs the matching single
+    /// `StorageDevice`.
     pub fn setFileDevice(self: *SimIO, fd: posix.fd_t, device: ?u64) !void {
         const sf = try self.getOrPutFileStateForFd(fd);
         sf.device = device;
+        sf.storage_device = if (device) |d| StorageDevice.single(d) else null;
+    }
+
+    /// Set the rich storage topology reported by `fileStorageDevice` and the
+    /// mount identity (`storage_device.mount`) that `statx` reports.
+    pub fn setFileStorageDevice(self: *SimIO, fd: posix.fd_t, device: ?StorageDevice) !void {
+        const sf = try self.getOrPutFileStateForFd(fd);
+        sf.storage_device = device;
+        sf.device = if (device) |d| d.mount else null;
     }
 
     /// The configured virtual device identity of `fd`'s file, or null when
@@ -1142,6 +1158,19 @@ pub const SimIO = struct {
         }
         const sf = self.file_state.get(fd) orelse return null;
         return sf.device;
+    }
+
+    /// The configured rich storage topology of `fd`'s file, or null when
+    /// none is configured or the descriptor is not known to the simulator.
+    /// Never touches the host kernel.
+    pub fn fileStorageDevice(self: *const SimIO, fd: posix.fd_t) ?StorageDevice {
+        if (self.closed_fds.contains(fd)) return null;
+        if (self.fd_paths.get(fd)) |path| {
+            const sf = self.path_file_state.get(path) orelse return null;
+            return sf.storage_device;
+        }
+        const sf = self.file_state.get(fd) orelse return null;
+        return sf.storage_device;
     }
 
     /// The simulated `statx` view of a descriptor that SimIO itself opened
