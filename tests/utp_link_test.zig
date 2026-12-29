@@ -401,3 +401,549 @@ test "each of many silent peers loses its connection" {
     }
     try std.testing.expectEqual(0, manager.connectionCount());
 }
+
+const peer_policy = varuna.io.peer_policy;
+const PeerState = varuna.io.types.PeerState;
+
+/// Only sizes the stream inbox of the policy harness; `World.run()` is not used.
+const policy_sends = [_]Send{.{ .at = 0, .from = 0, .len = 4096 }};
+
+fn policySyncClocks(world: *World) void {
+    for (world.ends) |end| end.el.clock = .{ .sim = world.now };
+}
+
+/// Deliver any uTP datagram without the full-stream completeness check of
+/// `World.deliver`, which counts only application bytes written through `write`.
+fn policyDeliver(world: *World, packet: *const Packet) !void {
+    const end = world.ends[packet.to];
+    const sock = try end.socket();
+    const bytes = packet.bytes[0..packet.len];
+    const from = World.addresses[packet.to ^ 1];
+    const is_data = Header.decode(bytes).?.packet_type == .st_data;
+    const payload_len: u32 = if (is_data) @intCast(bytes.len - Header.size) else 0;
+    if (is_data and end.unread + payload_len > end.reader.window) {
+        const ack = sock.makeAckPacket(end.el.clock.nowUs32());
+        return world.post(packet.to ^ 1, ack.bytes[0..ack.len]);
+    }
+    const before = end.arrived();
+    sock.recv_buf_bytes = end.unread + payload_len; // for the ACK
+    utp_handler.handleDatagram(&end.el, bytes, from);
+    _ = try end.socket();
+    const new: u32 = @intCast(end.arrived() - before);
+    try end.setUnread(end.unread + if (end.reader.pause > 0) new else 0);
+    if (new > 0) end.last_progress = world.now;
+}
+
+fn policySettle(world: *World) !void {
+    policySyncClocks(world);
+    var rounds: usize = 0;
+    while (rounds < 64) : (rounds += 1) {
+        var moved = false;
+        for (world.ends) |end| if (end.el.utp_send_queue.len > 0) {
+            moved = true;
+        };
+        if (moved) try world.takeQueues();
+        while (world.in_transit.items.len > 0 and world.in_transit.items[0].at <= world.now) {
+            const packet = world.in_transit.orderedRemove(0);
+            try policyDeliver(world, &packet);
+            moved = true;
+        }
+        if (!moved) break;
+    }
+    if (world.in_transit.items.len > 0 and world.in_transit.items[0].at <= world.now) return error.PacketsNotSettled;
+}
+
+/// Deliver packets queued by `from`, leaving responses of the receiver queued.
+fn policyDeliverQueuedFrom(world: *World, from: u1) !usize {
+    const end = world.ends[from];
+    var count: usize = 0;
+    while (end.el.utp_send_queue.popFront()) |queued| {
+        var packet: Packet = .{ .at = world.now, .to = from ^ 1, .len = @intCast(queued.len), .bytes = undefined };
+        @memcpy(packet.bytes[0..queued.len], queued.data[0..queued.len]);
+        try policyDeliver(world, &packet);
+        count += 1;
+    }
+    return count;
+}
+
+fn policyAllZero(bytes: []const u8) bool {
+    for (bytes) |byte| if (byte != 0) return false;
+    return true;
+}
+
+fn createIdleReceiver(encrypted: bool, survivor: u1, start: u64) !World {
+    var world = try World.create(.{
+        .link = .{ .latency = 0 },
+        .encrypted = encrypted,
+        .start = start,
+        .sends = &policy_sends,
+    });
+    errdefer world.destroy();
+    try world.connect();
+    try world.write(survivor ^ 1, 32);
+    try policySettle(&world);
+    const sock = try world.ends[survivor].socket();
+    if (sock.outBufCount() != 0) return error.UnexpectedOutstanding;
+    if (sock.hasPendingSend()) return error.UnexpectedPending;
+    return world;
+}
+
+const PolicyEvent = struct {
+    at: u64,
+    header: Header,
+    payload: [8]u8 = @splat(0),
+    payload_len: usize = 0,
+};
+
+test "uTP idle keepalive detects a silent remote after receiving data" {
+    const start = 1000 * s;
+    for ([_]u1{ 0, 1 }) |survivor| {
+        var world = try createIdleReceiver(false, survivor, start);
+        defer world.destroy();
+        const end = world.ends[survivor];
+        const sock = try end.socket();
+        sock.rto = 500_000;
+
+        var events: [16]PolicyEvent = undefined;
+        var event_count: usize = 0;
+        var t: u64 = start;
+        while (t <= start + 22500 * ms) : (t += 100 * ms) {
+            world.now = t;
+            policySyncClocks(&world);
+            peer_policy.sendKeepAlives(&end.el);
+            utp_handler.utpTick(&end.el);
+            while (end.el.utp_send_queue.popFront()) |packet| {
+                const header = Header.decode(packet.data[0..packet.len]).?;
+                const payload_len = packet.len - Header.size;
+                try std.testing.expect(payload_len <= 8);
+                var event: PolicyEvent = .{ .at = t, .header = header, .payload_len = payload_len };
+                @memcpy(event.payload[0..payload_len], packet.data[Header.size..packet.len]);
+                events[event_count] = event;
+                event_count += 1;
+            }
+            if (t == start + 14 * s) {
+                try std.testing.expectEqual(@as(usize, 0), event_count);
+                try std.testing.expectEqual(@as(u16, 0), sock.outBufCount());
+                try std.testing.expect(!sock.hasPendingSend());
+            }
+        }
+
+        const expected = [_]struct { at: u64, kind: utp.PacketType }{
+            .{ .at = start + 15 * s, .kind = .st_data },
+            .{ .at = start + 15500 * ms, .kind = .st_data },
+            .{ .at = start + 16500 * ms, .kind = .st_data },
+            .{ .at = start + 18500 * ms, .kind = .st_data },
+            .{ .at = start + 22500 * ms, .kind = .st_reset },
+        };
+        try std.testing.expectEqual(expected.len, event_count);
+        for (expected, events[0..event_count]) |want, got| {
+            try std.testing.expectEqual(want.at, got.at);
+            try std.testing.expectEqual(want.kind, got.header.packet_type);
+        }
+        for (events[0..4]) |event| {
+            try std.testing.expectEqual(@as(usize, 4), event.payload_len);
+            try std.testing.expect(policyAllZero(event.payload[0..event.payload_len]));
+            try std.testing.expectEqual(events[0].header.seq_nr, event.header.seq_nr);
+        }
+        try std.testing.expectEqual(@as(usize, 0), events[4].payload_len);
+        try std.testing.expect(end.el.utp_manager.?.getSocket(end.slot) == null);
+        try std.testing.expectEqual(@as(u16, 0), end.el.utp_manager.?.connectionCount());
+        try std.testing.expectEqual(PeerState.free, end.el.peers[0].state);
+        try std.testing.expectEqual(@as(u16, 0), end.el.peer_count);
+    }
+}
+
+test "uTP idle keepalive ACK preserves a healthy stream" {
+    const start = 1000 * s;
+    for ([_]bool{ false, true }) |encrypted| {
+        var world = try createIdleReceiver(encrypted, 0, start);
+        defer world.destroy();
+        const a = world.ends[0];
+        const b = world.ends[1];
+        const sock = try a.socket();
+
+        try std.testing.expectEqual(@as(usize, 32), a.arrived());
+        try std.testing.expectEqual(@as(usize, 0), b.arrived());
+
+        var t: u64 = start;
+        while (t < start + 15 * s) : (t += 100 * ms) {
+            world.now = t + 100 * ms;
+            policySyncClocks(&world);
+            peer_policy.sendKeepAlives(&a.el);
+            utp_handler.utpTick(&a.el);
+            utp_handler.utpTick(&b.el);
+            if (world.now == start + 14 * s) {
+                try std.testing.expectEqual(@as(usize, 0), b.arrived());
+                try std.testing.expectEqual(@as(usize, 0), b.el.utp_send_queue.len);
+                try std.testing.expectEqual(@as(u16, 0), sock.outBufCount());
+                try std.testing.expect(!sock.hasPendingSend());
+            }
+        }
+        try std.testing.expectEqual(start + 15 * s, world.now);
+        try std.testing.expectEqual(@as(usize, 0), b.arrived());
+        try std.testing.expectEqual(@as(usize, 1), a.el.utp_send_queue.len);
+        const queued = a.el.utp_send_queue.front().?;
+        const queued_header = Header.decode(queued.data[0..queued.len]).?;
+        try std.testing.expectEqual(utp.PacketType.st_data, queued_header.packet_type);
+        try std.testing.expectEqual(@as(usize, 4), queued.len - Header.size);
+        if (!encrypted) try std.testing.expect(policyAllZero(queued.data[Header.size..queued.len]));
+
+        try policySettle(&world);
+        try std.testing.expectEqual(@as(usize, 4), b.arrived());
+        try std.testing.expect(policyAllZero(b.inbox[0..4]));
+        try std.testing.expectEqual(@as(u16, 0), sock.outBufCount());
+        try std.testing.expectEqual(@as(u8, 0), sock.unanswered_timeouts);
+
+        // The stream continues cleanly, including after an encrypted keepalive.
+        try world.write(0, 16);
+        try policySettle(&world);
+        try std.testing.expectEqual(@as(usize, 20), b.arrived());
+        try std.testing.expectEqualSlices(u8, a.sent.items[0..16], b.inbox[4..20]);
+        try std.testing.expectEqual(@as(u16, 0), sock.outBufCount());
+
+        t = world.now;
+        while (t < start + 30 * s) : (t += 100 * ms) {
+            world.now = t + 100 * ms;
+            policySyncClocks(&world);
+            peer_policy.sendKeepAlives(&a.el);
+            utp_handler.utpTick(&a.el);
+            utp_handler.utpTick(&b.el);
+            if (world.now == start + 29 * s) {
+                try std.testing.expectEqual(@as(usize, 0), a.el.utp_send_queue.len);
+                try std.testing.expectEqual(@as(u16, 0), sock.outBufCount());
+            }
+        }
+        try std.testing.expectEqual(start + 30 * s, world.now);
+        try std.testing.expectEqual(@as(usize, 1), a.el.utp_send_queue.len);
+        const second = a.el.utp_send_queue.front().?;
+        const second_header = Header.decode(second.data[0..second.len]).?;
+        try std.testing.expectEqual(utp.PacketType.st_data, second_header.packet_type);
+        try std.testing.expectEqual(@as(usize, 4), second.len - Header.size);
+        if (!encrypted) try std.testing.expect(policyAllZero(second.data[Header.size..second.len]));
+        try policySettle(&world);
+        try std.testing.expectEqual(@as(usize, 24), b.arrived());
+        try std.testing.expect(policyAllZero(b.inbox[20..24]));
+        try std.testing.expectEqual(@as(u16, 0), sock.outBufCount());
+    }
+}
+
+test "uTP idle keepalive recovers when its ACK is lost" {
+    const start = 1000 * s;
+    var world = try createIdleReceiver(false, 0, start);
+    defer world.destroy();
+    const a = world.ends[0];
+    const b = world.ends[1];
+    const sock = try a.socket();
+    sock.rto = 500_000;
+
+    world.now = start + 15 * s;
+    policySyncClocks(&world);
+    peer_policy.sendKeepAlives(&a.el);
+    try std.testing.expectEqual(@as(usize, 1), a.el.utp_send_queue.len);
+    const first = a.el.utp_send_queue.front().?;
+    const first_header = Header.decode(first.data[0..first.len]).?;
+    const probe_seq = first_header.seq_nr;
+    try std.testing.expectEqual(utp.PacketType.st_data, first_header.packet_type);
+    try std.testing.expectEqual(@as(usize, 4), first.len - Header.size);
+    try std.testing.expect(policyAllZero(first.data[Header.size..first.len]));
+
+    try std.testing.expectEqual(@as(usize, 1), try policyDeliverQueuedFrom(&world, 0));
+    try std.testing.expectEqual(@as(usize, 4), b.arrived());
+    try std.testing.expect(policyAllZero(b.inbox[0..4]));
+    try std.testing.expectEqual(@as(u16, 1), sock.outBufCount());
+
+    // Drop the first ACK.
+    while (b.el.utp_send_queue.popFront()) |_| {}
+    try std.testing.expectEqual(@as(usize, 0), b.el.utp_send_queue.len);
+
+    world.now = start + 15 * s + 500 * ms;
+    policySyncClocks(&world);
+    utp_handler.utpTick(&a.el);
+    try std.testing.expectEqual(@as(usize, 1), a.el.utp_send_queue.len);
+    const retransmit = a.el.utp_send_queue.front().?;
+    const retransmit_header = Header.decode(retransmit.data[0..retransmit.len]).?;
+    try std.testing.expectEqual(utp.PacketType.st_data, retransmit_header.packet_type);
+    try std.testing.expectEqual(probe_seq, retransmit_header.seq_nr);
+    try std.testing.expectEqual(@as(usize, 4), retransmit.len - Header.size);
+    try std.testing.expect(policyAllZero(retransmit.data[Header.size..retransmit.len]));
+    try std.testing.expectEqual(@as(u8, 1), sock.timeouts);
+    try std.testing.expectEqual(@as(u8, 1), sock.unanswered_timeouts);
+
+    // The duplicate DATA is acknowledged but does not advance the stream again.
+    try std.testing.expectEqual(@as(usize, 1), try policyDeliverQueuedFrom(&world, 0));
+    try std.testing.expectEqual(@as(usize, 4), b.arrived());
+    try std.testing.expectEqual(@as(usize, 1), b.el.utp_send_queue.len);
+    try std.testing.expectEqual(@as(usize, 1), try policyDeliverQueuedFrom(&world, 1));
+
+    try std.testing.expectEqual(@as(u8, 0), sock.timeouts);
+    try std.testing.expectEqual(@as(u8, 0), sock.unanswered_timeouts);
+    try std.testing.expect(!sock.may_probe);
+    try std.testing.expectEqual(@as(u16, 0), sock.outBufCount());
+    try std.testing.expectEqual(@as(u32, 0), sock.bytesInFlight());
+    try std.testing.expectEqual(@as(u16, 0), sock.resend_pending_count);
+    try std.testing.expectEqual(@as(usize, 4), b.arrived());
+}
+
+test "uTP idle keepalive does not duplicate outstanding DATA" {
+    const start = 1000 * s;
+    var world = try createIdleReceiver(false, 0, start);
+    defer world.destroy();
+    const a = world.ends[0];
+    const sock = try a.socket();
+
+    try world.write(0, 7);
+    while (a.el.utp_send_queue.popFront()) |_| {}
+    try std.testing.expectEqual(@as(usize, 0), a.el.utp_send_queue.len);
+    try std.testing.expectEqual(@as(u16, 1), sock.outBufCount());
+
+    const seq_nr = sock.seq_nr;
+    const out_seq_start = sock.out_seq_start;
+    const timer_start_us = sock.timer_start_us;
+    const rto = sock.rto;
+    const bytes_in_flight = sock.bytes_in_flight;
+    const last_send_time_us = sock.last_send_time_us;
+    const activity = a.el.peer_times[0].last_activity;
+
+    world.now = start + 16 * s;
+    policySyncClocks(&world);
+    peer_policy.sendKeepAlives(&a.el);
+
+    try std.testing.expectEqual(@as(usize, 0), a.el.utp_send_queue.len);
+    try std.testing.expectEqual(@as(u16, 1), sock.outBufCount());
+    try std.testing.expectEqual(seq_nr, sock.seq_nr);
+    try std.testing.expectEqual(out_seq_start, sock.out_seq_start);
+    try std.testing.expectEqual(timer_start_us, sock.timer_start_us);
+    try std.testing.expectEqual(rto, sock.rto);
+    try std.testing.expectEqual(bytes_in_flight, sock.bytes_in_flight);
+    try std.testing.expectEqual(last_send_time_us, sock.last_send_time_us);
+    try std.testing.expectEqual(@as(usize, 0), sock.pendingSendSlice().len);
+    try std.testing.expectEqual(activity, a.el.peer_times[0].last_activity);
+}
+
+test "uTP idle keepalive does not append behind pending data" {
+    const start = 1000 * s;
+    var world = try createIdleReceiver(false, 0, start);
+    defer world.destroy();
+    const a = world.ends[0];
+    const sock = try a.socket();
+    sock.peer_wnd_size = 0;
+    sock.may_probe = false;
+
+    try world.write(0, 32);
+    try std.testing.expectEqual(@as(u16, 0), sock.outBufCount());
+    try std.testing.expect(sock.hasPendingSend());
+    try std.testing.expectEqual(@as(usize, 32), sock.pendingSendSlice().len);
+    var pending_before: [32]u8 = undefined;
+    @memcpy(&pending_before, sock.pendingSendSlice());
+    try std.testing.expectEqual(@as(usize, 0), a.el.utp_send_queue.len);
+
+    world.now = start + 16 * s;
+    policySyncClocks(&world);
+    peer_policy.sendKeepAlives(&a.el);
+
+    try std.testing.expectEqual(@as(u16, 0), sock.outBufCount());
+    try std.testing.expect(sock.hasPendingSend());
+    try std.testing.expectEqual(@as(usize, 32), sock.pendingSendSlice().len);
+    try std.testing.expectEqualSlices(u8, &pending_before, sock.pendingSendSlice());
+    try std.testing.expectEqual(@as(usize, 0), a.el.utp_send_queue.len);
+    try std.testing.expectEqual(@as(i64, 1000), a.el.peer_times[0].last_activity);
+}
+
+test "uTP idle keepalive uses the existing zero-window probe" {
+    const start = 1000 * s;
+
+    // A reopened window sends the remaining bytes of the keepalive.
+    {
+        var world = try createIdleReceiver(false, 0, start);
+        defer world.destroy();
+        const a = world.ends[0];
+        const b = world.ends[1];
+        const sock = try a.socket();
+        sock.peer_wnd_size = 0;
+        sock.may_probe = false;
+        try std.testing.expectEqual(@as(u16, 0), sock.outBufCount());
+        try std.testing.expect(!sock.hasPendingSend());
+
+        world.now = start + 15 * s;
+        policySyncClocks(&world);
+        peer_policy.sendKeepAlives(&a.el);
+        try std.testing.expectEqual(@as(u16, 0), sock.outBufCount());
+        try std.testing.expect(sock.hasPendingSend());
+        try std.testing.expectEqual(@as(usize, 4), sock.pendingSendSlice().len);
+        try std.testing.expect(policyAllZero(sock.pendingSendSlice()));
+        try std.testing.expectEqual(@as(usize, 0), a.el.utp_send_queue.len);
+
+        utp_handler.utpTick(&a.el);
+        try std.testing.expectEqual(@as(usize, 1), a.el.utp_send_queue.len);
+        const probe = a.el.utp_send_queue.front().?;
+        const probe_header = Header.decode(probe.data[0..probe.len]).?;
+        try std.testing.expectEqual(utp.PacketType.st_data, probe_header.packet_type);
+        try std.testing.expectEqual(@as(usize, 1), probe.len - Header.size);
+        try std.testing.expectEqual(@as(u8, 0), probe.data[Header.size]);
+        try std.testing.expectEqual(@as(u16, 1), sock.outBufCount());
+        try std.testing.expectEqual(@as(usize, 3), sock.pendingSendSlice().len);
+
+        try policySettle(&world);
+        try std.testing.expectEqual(@as(usize, 4), b.arrived());
+        try std.testing.expect(policyAllZero(b.inbox[0..4]));
+        try std.testing.expectEqual(@as(usize, 0), sock.pendingSendSlice().len);
+        try std.testing.expectEqual(@as(u16, 0), sock.outBufCount());
+        try std.testing.expectEqual(@as(u8, 0), sock.timeouts);
+        try std.testing.expectEqual(@as(u8, 0), sock.unanswered_timeouts);
+        try std.testing.expect(!sock.may_probe);
+        try std.testing.expect(sock.peer_wnd_size > 0);
+    }
+
+    // A silent remote still ends the connection after the retransmissions.
+    {
+        var world = try createIdleReceiver(false, 0, start);
+        defer world.destroy();
+        const a = world.ends[0];
+        const sock = try a.socket();
+        sock.peer_wnd_size = 0;
+        sock.may_probe = false;
+
+        world.now = start + 15 * s;
+        policySyncClocks(&world);
+        peer_policy.sendKeepAlives(&a.el);
+        try std.testing.expectEqual(@as(usize, 4), sock.pendingSendSlice().len);
+        try std.testing.expectEqual(@as(usize, 0), a.el.utp_send_queue.len);
+
+        utp_handler.utpTick(&a.el);
+        try std.testing.expectEqual(@as(usize, 1), a.el.utp_send_queue.len);
+        const probe = a.el.utp_send_queue.popFront().?;
+        const probe_header = Header.decode(probe.data[0..probe.len]).?;
+        try std.testing.expectEqual(utp.PacketType.st_data, probe_header.packet_type);
+        try std.testing.expectEqual(@as(usize, 1), probe.len - Header.size);
+        try std.testing.expectEqual(@as(u16, 1), sock.outBufCount());
+        try std.testing.expectEqual(@as(usize, 3), sock.pendingSendSlice().len);
+
+        var retransmits: usize = 0;
+        var resets: usize = 0;
+        var t: u64 = start + 15 * s;
+        while (t <= start + 22 * s) : (t += 100 * ms) {
+            world.now = t;
+            policySyncClocks(&world);
+            if (t > start + 15 * s) peer_policy.sendKeepAlives(&a.el);
+            utp_handler.utpTick(&a.el);
+            while (a.el.utp_send_queue.popFront()) |packet| {
+                const header = Header.decode(packet.data[0..packet.len]).?;
+                switch (header.packet_type) {
+                    .st_data => retransmits += 1,
+                    .st_reset => resets += 1,
+                    else => return error.UnexpectedPacket,
+                }
+            }
+            if (t == start + 21 * s) {
+                try std.testing.expect(a.el.utp_manager.?.getSocket(a.slot) != null);
+                try std.testing.expectEqual(@as(u16, 1), a.el.peer_count);
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 2), retransmits);
+        try std.testing.expectEqual(@as(usize, 1), resets);
+        try std.testing.expect(a.el.utp_manager.?.getSocket(a.slot) == null);
+        try std.testing.expectEqual(@as(u16, 0), a.el.utp_manager.?.connectionCount());
+        try std.testing.expectEqual(PeerState.free, a.el.peers[0].state);
+        try std.testing.expectEqual(@as(u16, 0), a.el.peer_count);
+    }
+}
+
+test "uTP idle keepalive respects recent ACK traffic across timestamp wrap" {
+    const start = 4293 * s;
+    var world = try World.create(.{
+        .link = .{ .latency = 0 },
+        .start = start,
+        .sends = &policy_sends,
+    });
+    defer world.destroy();
+    try world.connect();
+    const a = world.ends[0];
+    const b = world.ends[1];
+    const sock = try a.socket();
+    const remote_sock = try b.socket();
+    a.el.peer_times[0].last_activity = 4273;
+
+    policySyncClocks(&world);
+    const ack = remote_sock.makeAck(b.el.clock.nowUs32());
+    utp_handler.handleDatagram(&a.el, &ack, World.addresses[1]);
+    try std.testing.expectEqual(a.el.clock.nowUs32(), sock.last_recv_time);
+
+    var t: u64 = start;
+    while (t < start + 15 * s) : (t += 100 * ms) {
+        world.now = t + 100 * ms;
+        policySyncClocks(&world);
+        peer_policy.sendKeepAlives(&a.el);
+        utp_handler.utpTick(&a.el);
+        if (world.now == start + 14 * s) {
+            try std.testing.expectEqual(@as(usize, 0), a.el.utp_send_queue.len);
+            try std.testing.expectEqual(@as(u16, 0), sock.outBufCount());
+        }
+        if (world.now < start + 15 * s) {
+            try std.testing.expectEqual(@as(usize, 0), a.el.utp_send_queue.len);
+        }
+    }
+    try std.testing.expectEqual(start + 15 * s, world.now);
+    try std.testing.expectEqual(@as(usize, 1), a.el.utp_send_queue.len);
+    const queued = a.el.utp_send_queue.front().?;
+    const header = Header.decode(queued.data[0..queued.len]).?;
+    try std.testing.expectEqual(utp.PacketType.st_data, header.packet_type);
+    try std.testing.expectEqual(@as(usize, 4), queued.len - Header.size);
+    try std.testing.expect(policyAllZero(queued.data[Header.size..queued.len]));
+}
+
+test "uTP keepalive ACK does not extend a block request deadline" {
+    const start = 1000 * s;
+    var world = try createIdleReceiver(false, 0, start);
+    defer world.destroy();
+    const a = world.ends[0];
+    const sock = try a.socket();
+    a.el.peer_times[0].request_started_at = 1000;
+    a.el.peers[0].inflight_requests = 1;
+
+    world.now = start + 15 * s;
+    policySyncClocks(&world);
+    peer_policy.sendKeepAlives(&a.el);
+    utp_handler.utpTick(&a.el);
+    try policySettle(&world);
+    try std.testing.expectEqual(@as(u16, 0), sock.outBufCount());
+    try std.testing.expectEqual(@as(i64, 1000), a.el.peer_times[0].request_started_at);
+    try std.testing.expectEqual(@as(i64, 1015), a.el.peer_times[0].last_activity);
+
+    peer_policy.checkPeerTimeouts(&a.el);
+    try std.testing.expectEqual(PeerState.active_recv_body, a.el.peers[0].state);
+
+    world.now = 1060 * s;
+    policySyncClocks(&world);
+    peer_policy.checkPeerTimeouts(&a.el);
+    try std.testing.expectEqual(PeerState.active_recv_body, a.el.peers[0].state);
+    try std.testing.expectEqual(@as(u16, 1), a.el.peer_count);
+
+    world.now = 1061 * s;
+    policySyncClocks(&world);
+    peer_policy.checkPeerTimeouts(&a.el);
+    try std.testing.expectEqual(PeerState.free, a.el.peers[0].state);
+    try std.testing.expectEqual(@as(u16, 0), a.el.peer_count);
+}
+
+test "uTP idle keepalive skips inactive peer states" {
+    for ([_]PeerState{ .connecting, .handshake_send, .handshake_recv }) |state| {
+        var world = try World.create(.{
+            .link = .{ .latency = 0 },
+            .sends = &policy_sends,
+        });
+        defer world.destroy();
+        try world.connect();
+        const end = world.ends[0];
+        const sock = try end.socket();
+        end.el.peers[0].state = state;
+        end.el.peer_times[0].last_activity = 1000;
+
+        world.now += 16 * s;
+        policySyncClocks(&world);
+        peer_policy.sendKeepAlives(&end.el);
+        try std.testing.expectEqual(@as(usize, 0), end.el.utp_send_queue.len);
+        try std.testing.expectEqual(@as(u16, 0), sock.outBufCount());
+        try std.testing.expect(!sock.hasPendingSend());
+        try std.testing.expectEqual(@as(i64, 1000), end.el.peer_times[0].last_activity);
+    }
+}
