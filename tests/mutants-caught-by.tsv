@@ -50,6 +50,13 @@ api-port-in-use-ignored	tests.all	bound_socket_test.test.the WebAPI listens at i
 api-server-freed-in-flight	tests.all	rpc_server_sim_test.test.nothing uses the server after deinit
 api-unusable-interface-accepted	src.root	rpc.listen_places.test.settings that can never work are refused, and the reason says which
 api-wider-not-noticed	src.root	rpc.listen_places.test.the warnings are for the right settings
+autotmm-add-ignores-explicit	src.root	daemon.placement_policy.test.AutoTMM explicit add overrides paths and defaults
+autotmm-category-skips-freeze	tests.all	restore_test.test.AutoTMM places before first open and recovers a split staging move with its final path
+autotmm-conflict-stays-enabled	tests.all	api_native_preview_test.test.AutoTMM freezes shared source and destination conflicts with a clearable warning
+autotmm-disabled-inherits	src.root	daemon.placement_policy.test.AutoTMM resolves category inheritance, staging modes and containment
+autotmm-migration-enables-existing	tests.all	torrent_store_test.test.AutoTMM v8 migration is manual and category options survive reopen
+autotmm-staging-loses-final	tests.all	restore_test.test.AutoTMM places before first open and recovers a split staging move with its final path
+autotmm-unchecked-final-edit	tests.all	restore_test.test.AutoTMM checks a new final destination after an in-flight staging move
 bad-piece-blamed-on-empty-slot	tests.all	peer_rules_test.test.a peer that sent all of a bad piece may leave before its hash is known
 ban-clear-source-keeps-entries-on-oom	src.root	net.ban_list.test.clearSource removes every matching ban even without memory
 ban-copies-reason-after-insert	src.root	net.ban_list.test.a ban that runs out of memory adds nothing

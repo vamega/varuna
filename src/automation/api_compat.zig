@@ -200,11 +200,16 @@ pub fn run(shell: *Shell, args: []const []const u8) !void {
 
     const arena = shell.arena.allocator();
     var comparison: Comparison = .{ .arena = arena };
-    try comparison.compare(
-        "",
-        try readRecord(arena, varuna.record_path),
-        try readRecord(arena, qbittorrent.record_path),
-    );
+    const ours = try readRecord(arena, varuna.record_path);
+    const reference = try readRecord(arena, qbittorrent.record_path);
+    // A skipped or truncated placement probe must not look like parity.
+    for ([_][]const u8{ "AutoTMM defaults", "AutoTMM disabled", "AutoTMM empty", "AutoTMM path", "AutoTMM inherit", "AutoTMM added", "AutoTMM moved" }) |step| {
+        for ([_]std.json.Value{ ours, reference }) |record| {
+            const reply = record.object.get(step) orelse return error.IncompletePlacementProbe;
+            if (!reply.object.contains("result")) return error.IncompletePlacementProbe;
+        }
+    }
+    try comparison.compare("", ours, reference);
     comparison.printAccepted();
     if (comparison.failures > 0) {
         printReport("{d} differences from qBittorrent; records are in {s}\n", .{ comparison.failures, work_dir });

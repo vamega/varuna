@@ -5674,6 +5674,48 @@
         .new = "bf.piece_count > 0 and bf.count > bf.piece_count",
     },
     .{
+        .name = "autotmm-migration-enables-existing",
+        .file = "src/storage/schema.zig",
+        .old = "ADD COLUMN auto_tmm INTEGER NOT NULL DEFAULT 0",
+        .new = "ADD COLUMN auto_tmm INTEGER NOT NULL DEFAULT 1",
+    },
+    .{
+        .name = "autotmm-staging-loses-final",
+        .file = "src/daemon/session_manager.zig",
+        .old = "const keep_final = staging and !std.mem.eql(u8, final, job.dst_root);",
+        .new = "const keep_final = staging and std.mem.eql(u8, final, job.dst_root);",
+    },
+    .{
+        .name = "autotmm-unchecked-final-edit",
+        .file = "src/daemon/session_manager.zig",
+        .old = "const final = if (session.final_path.len > 0) session.final_path else session.save_path;",
+        .new = "const final = if (session.category) |name| self.category_store.get(name).?.save_path else session.save_path;",
+    },
+    .{
+        .name = "autotmm-category-skips-freeze",
+        .file = "src/storage/torrent_store.zig",
+        .old = "for (policy.freeze) |hash| try self.run(.freeze, .{hash});",
+        .new = "for (policy.freeze[0..0]) |hash| try self.run(.freeze, .{hash});",
+    },
+    .{
+        .name = "autotmm-conflict-stays-enabled",
+        .file = "src/daemon/session_manager.zig",
+        .old = "self.freeze(session, true);\n                        session.savePatch(.{ .auto_tmm = false });",
+        .new = "session.placement_frozen = true;\n                        session.savePatch(.{ .auto_tmm = false });",
+    },
+    .{
+        .name = "autotmm-add-ignores-explicit",
+        .file = "src/daemon/placement_policy.zig",
+        .old = "return explicit orelse (default and save.len == 0 and download.len == 0);",
+        .new = "return (explicit orelse default) and save.len == 0 and download.len == 0;",
+    },
+    .{
+        .name = "autotmm-disabled-inherits",
+        .file = "src/daemon/placement_policy.zig",
+        .old = ".disabled => \"\",",
+        .new = ".disabled => self.temp,",
+    },
+    .{
         .name = "editCategory-wipes-savePath-when-left-out",
         .file = "src/rpc/handlers.zig",
         .old = "options.save_path = params.get(\"savePath\");",

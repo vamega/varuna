@@ -651,6 +651,37 @@ step("trackers, in sync", lambda: sorted(sync.state["trackers"]))
 step("delete without deleteFiles", lambda: status("POST", "torrents/delete", data={"hashes": SMALL.hash}))
 step("delete all", lambda: client.torrents_delete(torrent_hashes="all"))
 step("nothing left", lambda: wait_for(lambda: names() == []))
+
+# Placement preferences and category options have their own strict record;
+# the general preference comparison tolerates unrelated missing settings.
+TMM_KEYS = ("auto_tmm_enabled", "torrent_changed_tmm_enabled",
+            "category_changed_tmm_enabled", "save_path_changed_tmm_enabled")
+step("AutoTMM defaults", lambda: {k: client.app.preferences[k] for k in TMM_KEYS})
+step("AutoTMM enable", lambda: status("POST", "app/setPreferences",
+     data={"json": json.dumps({"auto_tmm_enabled": True, "category_changed_tmm_enabled": True})}))
+step("AutoTMM settings", lambda: {k: client.app.preferences[k] for k in TMM_KEYS})
+step("AutoTMM create", lambda: status("POST", "torrents/createCategory", data={
+    "category": "Films", "savePath": "movies", "downloadPathEnabled": "false",
+    "ratioLimit": "2.5", "seedingTimeLimit": "42", "inactiveSeedingTimeLimit": "15",
+    "shareLimitAction": "RemoveWithContent", "shareLimitsMode": "MatchAll"}))
+step("AutoTMM disabled", lambda: client.torrents_categories()["Films"])
+for label, enabled, path in (("empty", "true", ""), ("path", "true", ROOT + "/scratch"), ("inherit", "", "")):
+    step("AutoTMM edit " + label, lambda: status("POST", "torrents/editCategory",
+         data={"category": "Films", "downloadPathEnabled": enabled, "downloadPath": path}))
+    step("AutoTMM " + label, lambda: client.torrents_categories()["Films"])
+step("AutoTMM add", lambda: status("POST", "torrents/add",
+     files={"torrents": ("small.torrent", SMALL.data)}, data={
+         "category": "Films", "autoTMM": "true", "savepath": ROOT + "/ignored", "stopped": "true"}))
+step("AutoTMM added", lambda: wait_state(SMALL.hash, "stoppedDL", "auto_tmm", "category", "save_path"))
+for enabled in ("false", "true"):
+    step("AutoTMM set " + enabled, lambda: status("POST", "torrents/setAutoManagement",
+         data={"hashes": SMALL.hash, "enable": enabled}))
+    step("AutoTMM after " + enabled, lambda: fields(SMALL.hash, "auto_tmm", "save_path"))
+step("AutoTMM missing enable", lambda: status("POST", "torrents/setAutoManagement", data={"hashes": "all"}))
+step("AutoTMM set category", lambda: status("POST", "torrents/setCategory",
+     data={"hashes": SMALL.hash, "category": ""}))
+step("AutoTMM moved", lambda: wait_state(SMALL.hash, "stoppedDL", "auto_tmm", "category", "save_path",
+     extra=lambda row: row["save_path"] == ROOT + "/data"))
 step("logout", lambda: status("POST", "auth/logout"))
 step("no access after logout", lambda: status("GET", "torrents/info"))
 
