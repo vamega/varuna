@@ -440,4 +440,326 @@ pub fn main() !void {
     try benchPieceStats(stdout);
     try benchPiecePicker(stdout, "piece_picker_20k_seeds", 100);
     try benchPiecePicker(stdout, "piece_picker_20k_leechers", 50);
+    try benchDhtFindClosest(stdout);
+    try benchJsonEscape(stdout);
+    try benchPieceSetsAlt(stdout);
+    try benchUtpInOrder(stdout);
+    try benchTcpPendingSends(stdout);
+    try benchSeedInterleaved(stdout);
+}
+
+fn benchDhtFindClosest(stdout: *std.Io.Writer) !void {
+    const allocator = std.heap.page_allocator;
+    const rt = varuna.dht.routing_table;
+    const node_id = varuna.dht.node_id;
+    const net = @import("net_compat");
+    var rng = varuna.runtime.random.Random.simRandom(0x501);
+    const table = try allocator.create(rt.RoutingTable);
+    defer allocator.destroy(table);
+    const own_id = node_id.generateRandom(&rng);
+    table.* = rt.RoutingTable.init(own_id);
+
+    var added: usize = 0;
+    var bucket: usize = 160;
+    while (bucket > 0 and added < 1000) {
+        bucket -= 1;
+        const cap: usize = if (bucket < rt.K) @min(rt.K, @as(usize, 1) << @intCast(bucket)) else rt.K;
+        var in_b: usize = 0;
+        while (in_b < cap and added < 1000) {
+            const id = node_id.randomIdInBucket(&rng, own_id, @intCast(bucket));
+            const res = table.addNode(.{
+                .id = id,
+                .address = net.Address.initIp4(.{ 10, 0, 0, @intCast((added % 250) + 1) }, 6881),
+                .last_seen = 1_000_000,
+                .ever_responded = (added % 5 != 0),
+                .failed_queries = if (added % 5 == 0) 2 else 0,
+            }, 1_000_000);
+            if (res == .added) {
+                added += 1;
+                in_b += 1;
+            }
+        }
+    }
+
+    var targets: [64]node_id.NodeId = undefined;
+    for (&targets) |*t| t.* = node_id.generateRandom(&rng);
+
+    const iterations: usize = 50_000;
+    var buf: [rt.K]node_id.NodeInfo = undefined;
+    var checksum: u64 = 0;
+    var timer = try BenchTimer.start();
+    for (0..iterations) |i| {
+        const n = table.findClosest(targets[i & 63], rt.K, &buf);
+        checksum +%= buf[0].id[0] +% buf[n - 1].id[19];
+    }
+    try printResult(stdout, "dht_find_closest_1k", iterations, timer.read(), null, checksum);
+}
+
+fn benchJsonEscape(stdout: *std.Io.Writer) !void {
+    const json_body = varuna.rpc.json_body;
+    const samples = [_][]const u8{
+        "/srv/seedbox/downloads/linux-iso/ubuntu-26.04.1-desktop-amd64-release-2026.iso",
+        "Debian.13.Trixie.amd64.DVD.1.Official.Release.Collection.2026-GROUP/debian.iso",
+        "Show.Name.S01E01.1080p.WEB-DL.DDP5.1.H.265-RELEASE [Part \"1\" \\ Special]",
+        "Archival-Dataset-2026-Alpha-Beta-Gamma-Delta-Epsilon-Zeta-Eta-Theta-Iota-00042",
+    };
+    const iterations: usize = 200_000;
+    var out_buf: [512]u8 = undefined;
+    var checksum: u64 = 0;
+    var total_bytes: u64 = 0;
+    var timer = try BenchTimer.start();
+    for (0..iterations) |i| {
+        const s = samples[i & 3];
+        var w: std.Io.Writer = .fixed(&out_buf);
+        var j: std.json.Stringify = .{ .writer = &w };
+        try j.write(json_body.text(s));
+        const written = w.buffered();
+        checksum +%= written.len +% written[written.len - 2];
+        total_bytes += s.len;
+    }
+    try printResult(stdout, "json_escape_text", iterations, timer.read(), total_bytes, checksum);
+}
+
+fn benchPieceSetsAlt(stdout: *std.Io.Writer) !void {
+    const sqlite = varuna.storage.sqlite3;
+    const ps_mod = varuna.storage.piece_sets;
+    var handle: ?*sqlite.Db = null;
+    if (sqlite.sqlite3_open_v2(":memory:", &handle, sqlite.SQLITE_OPEN_READWRITE, null) != sqlite.SQLITE_OK) return error.OpenFailed;
+    const db = handle.?;
+    defer _ = sqlite.sqlite3_close(db);
+    try sqlite.exec(db, ps_mod.table);
+    var sets = try ps_mod.PieceSets.init(db);
+    defer sets.deinit();
+
+    var pieces: [400]u32 = undefined;
+    for (&pieces, 0..) |*p, i| p.* = @intCast((i % 4) * 4096 + i / 4);
+    const hash: [20]u8 = @splat(0x42);
+
+    const iterations: usize = 200;
+    var checksum: u64 = 0;
+    var timer = try BenchTimer.start();
+    for (0..iterations) |_| {
+        try sqlite.exec(db, "BEGIN IMMEDIATE");
+        try sets.clear(&hash);
+        try sets.add(&hash, &pieces);
+        try sqlite.exec(db, "COMMIT");
+        checksum +%= pieces[0] + 1;
+    }
+    try printResult(stdout, "piece_sets_alt_400", iterations, timer.read(), null, checksum);
+}
+
+fn benchUtpInOrder(stdout: *std.Io.Writer) !void {
+    const utp = varuna.net.utp;
+    const utp_mgr = varuna.net.utp_manager;
+    try stdout.print("utp_sizes: UtpSocket={}, ProcessResult={}, PacketResult={}\n", .{
+        @sizeOf(utp.UtpSocket),
+        @sizeOf(utp.ProcessResult),
+        @sizeOf(utp_mgr.PacketResult),
+    });
+
+    const allocator = std.heap.page_allocator;
+    var sock = utp.UtpSocket{};
+    sock.allocator = allocator;
+    sock.state = .connected;
+    sock.send_id = 10;
+    sock.ack_nr = 0;
+    defer sock.deinit();
+
+    var payload: [1380]u8 = @splat(0x5a);
+    const iterations: usize = 200_000;
+    var seq: u16 = 1;
+    var checksum: u64 = 0;
+    var timer = try BenchTimer.start();
+    for (0..iterations) |i| {
+        const hdr = utp.Header{
+            .packet_type = .st_data,
+            .extension = .none,
+            .connection_id = 10,
+            .timestamp_us = @truncate(i * 10),
+            .timestamp_diff_us = 0,
+            .wnd_size = 1024 * 1024,
+            .seq_nr = seq,
+            .ack_nr = 0,
+        };
+        const res = sock.processPacket(hdr, &payload, @truncate(i * 10 + 5));
+        std.mem.doNotOptimizeAway(res);
+        checksum +%= res.data_len +% res.response_len +% res.response.?[19];
+        seq +%= 1;
+    }
+    try printResult(stdout, "utp_inorder_data", iterations, timer.read(), iterations * payload.len, checksum);
+
+    // Also measure UtpManager.processPacket end-to-end on real encoded datagrams
+    // (exposes PacketResult struct copies + header decode + socket dispatch).
+    const net = @import("net_compat");
+    var mgr = utp_mgr.UtpManager.init(allocator);
+    defer mgr.deinit();
+    const remote = net.Address.initIp4(.{ 10, 0, 0, 1 }, 6881);
+    const syn_buf = (utp.Header{
+        .packet_type = .st_syn,
+        .extension = .none,
+        .connection_id = 500,
+        .timestamp_us = 1000,
+        .timestamp_diff_us = 0,
+        .wnd_size = 1024 * 1024,
+        .seq_nr = 1,
+        .ack_nr = 0,
+    }).encode();
+    _ = mgr.processPacket(&syn_buf, remote, 1000).?;
+    const slot = mgr.accept().?;
+    const conn_id = mgr.getSocket(slot).?.recv_id;
+
+    var pkt: [utp.Header.size + 1380]u8 = @splat(0x5a);
+    var mseq: u16 = 2;
+    var mchecksum: u64 = 0;
+    timer = try BenchTimer.start();
+    for (0..iterations) |i| {
+        const hdr = utp.Header{
+            .packet_type = .st_data,
+            .extension = .none,
+            .connection_id = conn_id,
+            .timestamp_us = @truncate(2000 + i * 10),
+            .timestamp_diff_us = 0,
+            .wnd_size = 1024 * 1024,
+            .seq_nr = mseq,
+            .ack_nr = 0,
+        };
+        @memcpy(pkt[0..utp.Header.size], &hdr.encode());
+        const res = mgr.processPacket(&pkt, remote, @truncate(2000 + i * 10 + 5)).?;
+        std.mem.doNotOptimizeAway(res);
+        mchecksum +%= res.data_len +% res.response_len +% res.response.?[19];
+        mseq +%= 1;
+    }
+    try printResult(stdout, "utp_mgr_inorder_data", iterations, timer.read(), iterations * 1380, mchecksum);
+}
+
+fn benchTcpPendingSends(stdout: *std.Io.Writer) !void {
+    const SimIO = varuna.io.sim_io.SimIO;
+    const EL = varuna.io.event_loop.EventLoopOf(SimIO);
+    const protocol = varuna.io.protocol;
+    const net = @import("net_compat");
+    const allocator = std.heap.page_allocator;
+
+    const num_peers: u16 = 256;
+    var el = try EL.initBareWithIOCapacity(allocator, try SimIO.init(allocator, .{
+        .socket_capacity = num_peers * 2 + 8,
+        .recv_queue_capacity_bytes = 64 * 1024,
+        .hostility = .none,
+    }), 0, num_peers);
+    defer el.deinit();
+    const tid = try el.addTorrentContext(.{ .shared_fds = &.{}, .info_hash = @splat(0x11), .peer_id = @splat(0x22) });
+
+    var remotes: [num_peers]@import("posix_compat").fd_t = undefined;
+    for (0..num_peers) |i| {
+        const slot: u16 = @intCast(i);
+        const fds = try el.io.createSocketpair();
+        remotes[i] = fds[1];
+        el.peers[slot] = .{
+            .fd = fds[0],
+            .state = .connecting,
+            .mode = .outbound,
+            .torrent_id = tid,
+            .address = net.Address.initIp4(.{ 127, 0, 0, 1 }, 6881),
+        };
+        el.peer_count += 1;
+        el.markActivePeer(slot);
+        el.attachPeerToTorrent(tid, slot);
+    }
+    defer {
+        for (0..num_peers) |i| el.removePeer(@intCast(i));
+        for (remotes) |fd| el.io.closeSocket(fd);
+    }
+
+    const msg = "0123456789abcdef0123456789abcdef";
+    const rounds: usize = 20;
+    const total_sends = rounds * num_peers * 4;
+    var checksum: u64 = 0;
+
+    var timer = try BenchTimer.start();
+    for (0..rounds) |_| {
+        for (0..num_peers) |i| {
+            const slot: u16 = @intCast(i);
+            for (0..4) |_| {
+                const ps = try el.trackPendingSendCopy(slot, el.nextSendId(), msg);
+                el.submitPendingSend(ps);
+            }
+            checksum +%= @intFromBool(protocol.hasTooMuchUnsent(&el, slot));
+        }
+        while (el.pending_sends.items.len > 0) {
+            try el.io.tick(1);
+        }
+    }
+    try printResult(stdout, "tcp_send_fifo_256p", total_sends, timer.read(), total_sends * msg.len, checksum);
+}
+
+fn benchSeedInterleaved(stdout: *std.Io.Writer) !void {
+    const SimIO = varuna.io.sim_io.SimIO;
+    const EL = varuna.io.event_loop.EventLoopOf(SimIO);
+    const seed_handler = varuna.io.seed_handler;
+    const Session = varuna.torrent.session.Session;
+    const Bitfield = varuna.bitfield.Bitfield;
+    const allocator = std.heap.page_allocator;
+
+    const piece_len: u32 = 256 * 1024;
+    const piece_count: u32 = 8;
+    const block_len: u32 = 16 * 1024;
+    const blocks_per_piece: u32 = piece_len / block_len;
+    const total_len: usize = @as(usize, piece_len) * piece_count;
+    const hashes: [20 * piece_count]u8 = @splat('h');
+    const metainfo = try std.mem.concat(allocator, u8, &.{
+        "d4:infod6:lengthi2097152e4:name1:p12:piece lengthi262144e6:pieces160:", &hashes, "ee",
+    });
+    defer allocator.free(metainfo);
+    const session = try Session.load(allocator, metainfo, "/tmp");
+    defer session.deinit(allocator);
+    var complete = try Bitfield.init(allocator, piece_count);
+    defer complete.deinit(allocator);
+    for (0..piece_count) |i| try complete.set(@intCast(i));
+
+    var el = try EL.initBareWithIOCapacity(allocator, try SimIO.init(allocator, .{ .hostility = .none }), 0, 16);
+    defer el.deinit();
+    const file_bytes = try allocator.alloc(u8, total_len);
+    defer allocator.free(file_bytes);
+    for (file_bytes, 0..) |*b, i| b.* = @intCast(i % 251);
+    try el.io.setFileBytes(50, file_bytes);
+    const tid = try el.addTorrentContext(.{
+        .session = &session,
+        .shared_fds = &.{50},
+        .complete_pieces = &complete,
+        .info_hash = session.metainfo.info_hash,
+        .peer_id = @splat('p'),
+    });
+    for (0..piece_count) |slot| el.peers[slot].torrent_id = tid;
+
+    const repeats: usize = 50;
+    const total_blocks: usize = repeats * piece_count * blocks_per_piece;
+    var disk_reads: u64 = 0;
+    var checksum: u64 = 0;
+    var timer = try BenchTimer.start();
+    for (0..repeats) |_| {
+        for (0..blocks_per_piece) |blk_i| {
+            for (0..piece_count) |p_i| {
+                var req: [12]u8 = @splat(0);
+                std.mem.writeInt(u32, req[0..4], @intCast(p_i), .big);
+                std.mem.writeInt(u32, req[4..8], @intCast(blk_i * block_len), .big);
+                std.mem.writeInt(u32, req[8..12], block_len, .big);
+                const before = el.pending_reads.items.len;
+                seed_handler.servePieceRequest(&el, @intCast(p_i), &req);
+                if (el.pending_reads.items.len > before) disk_reads += 1;
+                while (el.pending_reads.items.len > 0) try el.io.tick(1);
+                checksum +%= el.queued_responses.items.len;
+                seed_handler.dropQueuedResponses(&el);
+            }
+        }
+    }
+    const elapsed = timer.read();
+    const read_bytes = disk_reads * piece_len;
+    const uploaded_bytes = total_blocks * block_len;
+    const amp_x100 = (read_bytes * 100) / uploaded_bytes;
+    try stdout.print("seed_interleaved_8p: blocks={}, disk_reads={}, read_amp={}.{d:0>2}x, ", .{
+        total_blocks,
+        disk_reads,
+        amp_x100 / 100,
+        amp_x100 % 100,
+    });
+    try printResult(stdout, "seed_interleaved_8p_time", total_blocks, elapsed, uploaded_bytes, checksum);
 }
