@@ -60,6 +60,9 @@ pub fn Pool(comptime IO: type) type {
             path: [:0]const u8,
             identity: Identity,
             storage_device: ?StorageDevice = null,
+            /// Torrent that owns this pooled file, retained after detach for
+            /// multi-device timeout confirmation.
+            owner_torrent_id: ?u32 = null,
             resident: ?*Handle = null,
             failed: ?anyerror = null,
             waiters: ?*Waiter = null,
@@ -109,7 +112,7 @@ pub fn Pool(comptime IO: type) type {
         watchdog: ?*Watchdog = null,
         clock: ?*const Clock = null,
         device_timeout_context: ?*anyopaque = null,
-        on_device_timeout: ?*const fn (?*anyopaque, StorageDevice, Key) void = null,
+        on_device_timeout: ?*const fn (?*anyopaque, StorageDevice, Key, ?u32) void = null,
 
         pub fn init(allocator: Allocator, io: *IO, limit: usize) Self {
             return .{ .allocator = allocator, .io = io, .limit = limit };
@@ -164,6 +167,19 @@ pub fn Pool(comptime IO: type) type {
             };
             self.entry(key).* = .{ .path = owned, .identity = identity, .storage_device = storage_device };
             return key;
+        }
+
+        /// Remember which torrent owns these pooled files so detached
+        /// eviction timeouts keep a stable origin across all its files.
+        pub fn setOwnerTorrentId(self: *Self, keys: []const Key, owner_torrent_id: ?u32) void {
+            for (keys) |key| {
+                if (key >= -1) continue;
+                const raw: i64 = -2 - @as(i64, key);
+                if (raw < 0) continue;
+                const index: usize = @intCast(raw);
+                if (index >= self.slots.items.len) continue;
+                self.slots.items[index].owner_torrent_id = owner_torrent_id;
+            }
         }
 
         fn forget(self: *Self, key: Key) void {
@@ -324,7 +340,7 @@ pub fn Pool(comptime IO: type) type {
             }
             log.warn("data file eviction sync timed out", .{ .path = slot_entry.path });
             const device = slot_entry.storage_device orelse StorageDevice.single(slot_entry.identity.device);
-            if (self.on_device_timeout) |cb| cb(self.device_timeout_context, device, h.key);
+            if (self.on_device_timeout) |cb| cb(self.device_timeout_context, device, h.key, slot_entry.owner_torrent_id);
         }
 
         /// Whether any descriptor of `keys` is pinned, waiting, or has a
@@ -871,9 +887,11 @@ test "SimIO statx reports the configured device for path and raw descriptors" {
 test "data file pool eviction fsync timeout fails the device and keeps dirty state" {
     const DeviceSeen = struct {
         value: ?StorageDevice = null,
-        fn note(ctx: ?*anyopaque, device: StorageDevice, _: Key) void {
+        owner: ?u32 = null,
+        fn note(ctx: ?*anyopaque, device: StorageDevice, _: Key, owner: ?u32) void {
             const self: *@This() = @ptrCast(@alignCast(ctx.?));
             self.value = device;
+            self.owner = owner;
         }
     };
     var seen: DeviceSeen = .{};
@@ -888,6 +906,7 @@ test "data file pool eviction fsync timeout fails the device and keeps dirty sta
     var pool = Pool(SimIO).init(testing.allocator, &io, 1);
     const a = try pool.add("/a", try Trial.make(&io, "/a"));
     const b = try pool.add("/b", try Trial.make(&io, "/b"));
+    pool.setOwnerTorrentId(&.{ a, b }, 7);
 
     var clock = @import("clock.zig").Clock.simAtMs(1_000);
     var watchdog: disk_deadline.WatchdogOf(SimIO) = .{ .timeout_ms = 1_000 };
@@ -908,6 +927,7 @@ test "data file pool eviction fsync timeout fails the device and keeps dirty sta
 
     watchdog.expire(&io, 2_000);
     try testing.expectEqual(@as(?StorageDevice, StorageDevice.single(0)), seen.value);
+    try testing.expectEqual(@as(?u32, 7), seen.owner);
     try testing.expectEqual(@as(?anyerror, error.DiskIoTimeout), pool.entry(a).failed);
     try testing.expect(pool.entry(a).resident.?.dirty);
     try testing.expect(pool.needsSync(a));
@@ -1021,7 +1041,7 @@ test "data file pool arms watchdog before inline completion during submission" {
 
 test "a hung eviction on one file does not starve healthy files in the pool" {
     const IgnoreDevice = struct {
-        fn call(_: ?*anyopaque, _: StorageDevice, _: Key) void {}
+        fn call(_: ?*anyopaque, _: StorageDevice, _: Key, _: ?u32) void {}
     };
     var io = try SimIO.init(testing.allocator, .{
         .hostility = .none,

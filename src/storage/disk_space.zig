@@ -21,11 +21,12 @@ pub fn isMultiDeviceFsType(f_type: u64) bool {
 }
 
 /// Extract the absolute path from a raw `user.mergerfs.fullpath` xattr value.
-/// Rejects empty, non-absolute, or malformed values.
+/// Allows at most one trailing NUL and rejects empty, non-absolute, or
+/// embedded-NUL values.
 pub fn parseFgetxattrPath(raw: []const u8) ?[]const u8 {
-    const end = std.mem.indexOfScalar(u8, raw, 0) orelse raw.len;
-    const path = raw[0..end];
+    const path = if (raw.len > 0 and raw[raw.len - 1] == 0) raw[0 .. raw.len - 1] else raw;
     if (path.len == 0 or path[0] != '/') return null;
+    if (std.mem.indexOfScalar(u8, path, 0) != null) return null;
     return path;
 }
 
@@ -107,22 +108,22 @@ pub fn deviceOf(fd: std.posix.fd_t) ?u64 {
 /// Rich storage topology of an open file. Startup-only: probes filesystem
 /// type and mergerfs branch metadata once while the file is open. Null where
 /// the device is not known, or for the simulated kernel whose descriptors
-/// are not real host files.
-pub fn storageDeviceOf(fd: std.posix.fd_t) ?disk_failure.StorageDevice {
+/// are not real host files. When `confined` is true, the mergerfs branch path
+/// is never resolved outside the allowed roots; a FUSE mount stays a
+/// conservative multi-device pool.
+pub fn storageDeviceOf(fd: std.posix.fd_t, confined: bool) ?disk_failure.StorageDevice {
     if (comptime @import("posix_compat").sim != null) return null;
     const file = fileInfo(fd) orelse return null;
     if (builtin.os.tag == .linux) {
-        return linuxStorageDevice(fd, file.device);
+        return linuxStorageDevice(fd, file.device, confined);
     } else {
         return disk_failure.StorageDevice.single(file.device);
     }
 }
 
 fn fsTypeValue(raw: anytype) u64 {
-    return switch (@typeInfo(@TypeOf(raw)).int.signedness) {
-        .signed => @bitCast(@as(i64, @intCast(raw))),
-        .unsigned => @intCast(raw),
-    };
+    const U = @Int(.unsigned, @bitSizeOf(@TypeOf(raw)));
+    return @as(u64, @as(U, @bitCast(raw)));
 }
 
 const BackingBranch = struct {
@@ -130,18 +131,20 @@ const BackingBranch = struct {
     fs_type: ?u64,
 };
 
-fn linuxStorageDevice(fd: std.posix.fd_t, mount_device: u64) disk_failure.StorageDevice {
+fn linuxStorageDevice(fd: std.posix.fd_t, mount_device: u64, confined: bool) disk_failure.StorageDevice {
     var info: FileSystem = undefined;
     if (linux.errno(linux.syscall2(.fstatfs, @intCast(fd), @intFromPtr(&info))) != .SUCCESS)
         return disk_failure.StorageDevice.single(mount_device);
     const f_type = fsTypeValue(info.f_type);
     if (f_type == FUSE_SUPER_MAGIC) {
-        if (mergerfsBranch(fd)) |branch| {
-            return .{
-                .backing = branch.device,
-                .mount = mount_device,
-                .multi_device_pool = if (branch.fs_type) |backing_fs| isMultiDeviceFsType(backing_fs) else false,
-            };
+        if (!confined) {
+            if (mergerfsBranch(fd)) |branch| {
+                return .{
+                    .backing = branch.device,
+                    .mount = mount_device,
+                    .multi_device_pool = if (branch.fs_type) |backing_fs| isMultiDeviceFsType(backing_fs) else false,
+                };
+            }
         }
         // An unresolved FUSE union mount: one hung branch may not affect every file.
         return .{ .backing = mount_device, .mount = mount_device, .multi_device_pool = true };
@@ -165,6 +168,8 @@ fn mergerfsBranch(fd: std.posix.fd_t) ?BackingBranch {
     var backing_info: linux.Statx = undefined;
     const stat_rc = linux.statx(std.posix.AT.FDCWD, path_z, linux.AT.SYMLINK_NOFOLLOW, linux.STATX.BASIC_STATS, &backing_info);
     if (linux.errno(stat_rc) != .SUCCESS) return null;
+    // Never let a symlink branch redirect the follow-up statfs elsewhere.
+    if (!backing_info.mask.TYPE or (backing_info.mode & linux.S.IFMT) == linux.S.IFLNK) return null;
     const device = @as(u64, backing_info.dev_major) << 32 | backing_info.dev_minor;
 
     var fs_info: FileSystem = undefined;
@@ -211,7 +216,9 @@ test "filesystem magic classifies multi-device pools" {
 
 test "mergerfs fullpath xattr parsing accepts only clean absolute paths" {
     try std.testing.expectEqualStrings("/branches/disk1/file.bin", parseFgetxattrPath("/branches/disk1/file.bin").?);
-    try std.testing.expectEqualStrings("/branches/disk2/file.bin", parseFgetxattrPath("/branches/disk2/file.bin\x00trailing").?);
+    try std.testing.expectEqualStrings("/branches/disk1/file.bin", parseFgetxattrPath("/branches/disk1/file.bin\x00").?);
+    try std.testing.expectEqual(null, parseFgetxattrPath("/branches/disk2/file.bin\x00trailing"));
+    try std.testing.expectEqual(null, parseFgetxattrPath("/branches/disk1/file.bin\x00\x00"));
     try std.testing.expectEqual(null, parseFgetxattrPath(""));
     try std.testing.expectEqual(null, parseFgetxattrPath("\x00/branches/disk1/file.bin"));
     try std.testing.expectEqual(null, parseFgetxattrPath("relative/path"));

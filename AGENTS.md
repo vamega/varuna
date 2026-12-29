@@ -254,7 +254,7 @@ Daemon paths that must use `io_uring`:
 Allowed daemon exceptions (background threads only):
 - SQLite operations -- SQLite blocks, so never call it on the event-loop thread while the loop runs. The resume database has one writer: `src/storage/torrent_store_writer.zig`. The event loop queues a change there and gets a ticket; wait for the ticket before you delete or move files. `src/daemon/torrent_restorer.zig` reads the torrents of the last run on its own thread, and the thread that starts a new torrent reads its old settings. Each opens its own connection. Direct use is fine before the event loop starts and after it ends.
 - CPU-bound piece hashing -- the hasher thread pool in `src/io/hasher.zig`
-- one-time file creation, directory setup, and truncation during `PieceStore.init`
+- one-time file creation, directory setup, truncation, and startup filesystem/topology probing (`fstatfs`, `fgetxattr`, `statfs`) during `PieceStore.init`
 - one-time `stat` of a torrent's files before they are created, on the thread that starts it (`TorrentSession.checkFiles`)
 - Console diagnostics during bootstrap or failure before the backend exists. Live daemon logs use the shared backend, including stderr.
 - test helpers that simulate peers or trackers

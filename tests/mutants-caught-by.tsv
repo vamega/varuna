@@ -233,7 +233,7 @@ disk-burst-drops-records	src.root	io.completion_pool.test.a repeated burst of di
 disk-device-copies-foreign-file-index	tests.all	disk_failure_test.test.device faults do not propagate through another device of a multi-device torrent
 disk-device-crosses-unrelated-device	tests.all	disk_failure_test.test.device-wide errors stop every torrent on the same device and not another
 disk-device-propagates-file-not-found	src.root	io.disk_failure.test.only whole-device errors propagate across files of one device
-disk-enospc-kills-pure-seed	tests.all	disk_failure_test.test.pure read-only seed survives a full disk while downloading siblings stop
+disk-enospc-kills-pure-seed	src.root	io.disk_failure.test.only space errors let read-only users survive
 disk-mergerfs-uses-mount-for-enospc	src.root	io.disk_failure.test.mergerfs faults route by mount only for a dead FUSE daemon
 disk-multidevice-cascades-first-timeout	tests.all	disk_failure_test.test.multi-device pool timeout stops one torrent until a distinct source confirms within 120 s
 disk-timeout-accepts-late-success	src.root	io.disk_deadline.test.watchdog cancel submission failure keeps the target quarantined

@@ -123,7 +123,7 @@ pub fn PieceStoreOf(comptime IO: type) type {
             for (files, file_devices, created, entries) |*file, *device, *ours, entry| {
                 ours.* = false;
                 file.* = try openOrCreate(session.roots, io, entry.full_path, ours);
-                device.* = deviceOfIo(io, file.handle);
+                device.* = deviceOfIo(io, file.handle, session.roots.entries.len != 0);
                 opened += 1;
             }
 
@@ -182,7 +182,7 @@ pub fn PieceStoreOf(comptime IO: type) type {
                 for (batch, batch_entries, batch_identities, created[start..][0..len], file_devices[start..][0..len]) |*file, entry, *identity, *ours, *device| {
                     file.* = try openOrCreate(session.roots, io, entry.full_path, ours);
                     opened += 1;
-                    device.* = deviceOfIo(io, file.handle);
+                    device.* = deviceOfIo(io, file.handle, session.roots.entries.len != 0);
                     if (session.roots.entries.len != 0) {
                         if (!@hasDecl(IO, "statx")) return error.OperationNotSupported;
                         var info: linux.Statx = undefined;
@@ -544,13 +544,13 @@ fn fileIdentity(fd: posix.fd_t) !Identity {
 
 /// Storage topology from the backend's own view where it has one (SimIO),
 /// so a synthetic descriptor never reaches a host stat call.
-fn deviceOfIo(io: anytype, fd: posix.fd_t) ?StorageDevice {
+fn deviceOfIo(io: anytype, fd: posix.fd_t, confined: bool) ?StorageDevice {
     if (comptime @hasDecl(@TypeOf(io.*), "fileStorageDevice")) return io.fileStorageDevice(fd);
     if (comptime @hasDecl(@TypeOf(io.*), "fileDevice")) {
         if (io.fileDevice(fd)) |device| return StorageDevice.single(device);
         return null;
     }
-    return disk_space.storageDeviceOf(fd);
+    return disk_space.storageDeviceOf(fd, confined);
 }
 
 /// Disk space still missing for `fd`, using the backend's own metadata when it

@@ -25,6 +25,7 @@ const TorrentStoreWriter = varuna.storage.torrent_store_writer.TorrentStoreWrite
 const Sha1 = varuna.crypto.Sha1;
 const disk_io = varuna.io.disk_io;
 const disk_failure = varuna.io.disk_failure;
+const ifc = varuna.io.io_interface;
 const StorageDevice = disk_failure.StorageDevice;
 const TorrentId = varuna.io.types.TorrentId;
 
@@ -1291,6 +1292,29 @@ fn completeTracker(allocator: std.mem.Allocator) !PieceTracker {
     return PieceTracker.init(allocator, 1, 32, 32, &bits, 32);
 }
 
+const PoolWrite = struct {
+    el: *EventLoop,
+    result: ?anyerror!usize = null,
+    completion: ifc.Completion = .{},
+
+    fn done(ud: ?*anyopaque, _: *ifc.Completion, result: ifc.Result) ifc.CallbackAction {
+        const self: *@This() = @ptrCast(@alignCast(ud.?));
+        self.result = result.write;
+        return .disarm;
+    }
+
+    fn wait(self: *@This()) !void {
+        for (0..100) |_| {
+            if (self.result) |result| {
+                _ = try result;
+                return;
+            }
+            try self.el.io.tick(0);
+        }
+        return error.OperationStalled;
+    }
+};
+
 test "mergerfs branch faults stop only the affected backing and dead FUSE stops the mount" {
     var el = try EventLoop.initBareWithIO(testing.allocator, try SimIO.init(testing.allocator, .{}), 0);
     defer el.deinit();
@@ -1449,4 +1473,115 @@ test "a pure seeding torrent keeps serving after a full disk stops downloading s
     varuna.io.seed_handler.servePieceRequest(&w.el, c_slot, &request);
     try w.pump(10);
     try testing.expect(c.stats().total_uploaded > before);
+}
+
+test "live recheck timeout on a multi-device pool does not confirm itself" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const a = try w.add("recheck-a.bin");
+    const b = try w.add("recheck-b.bin");
+    const pool = StorageDevice{ .backing = 50, .mount = 50, .multi_device_pool = true };
+    try w.setStorageDevice(a, pool);
+    try w.setStorageDevice(b, pool);
+    _ = try w.connectSeeder(a);
+    try w.pump(20);
+    try testing.expectEqual(.seeding, a.stats().state);
+    const b_tid = b.session.torrent_id_in_shared.?;
+
+    w.el.io.config.hostility = .none;
+    w.el.io.config.faults.read_latency_ns = 10 * std.time.ns_per_s;
+    w.el.io.config.faults.uncancellable_disk = true;
+    w.el.disk_watchdog.timeout_ms = 1_000;
+    try testing.expect(try a.session.forceRecheckLive());
+    try w.pump(8);
+    try testing.expectEqual(.@"error", a.stats().state);
+    try testing.expectEqual(@as(?disk_failure.Failure, null), w.el.getTorrentContext(b_tid).?.disk.failure);
+    try testing.expect(b.stats().state != .@"error");
+    try testing.expectEqual(@as(?[]const u8, null), b.stats().error_msg);
+
+    try w.el.io.advance(10 * std.time.ns_per_s);
+    try w.pump(20);
+    try testing.expectEqual(@as(usize, 0), w.el.rechecks.items.len);
+    try testing.expectEqual(@as(u32, 0), w.el.open_rechecks);
+}
+
+test "a read-only live recheck survives NoSpaceLeft from another torrent on the same disk" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const full = try w.add("full-sibling.bin");
+    const checked = try w.add("checked-readonly.bin");
+    try w.setDevice(full, 1);
+    try w.setDevice(checked, 1);
+    _ = try w.connectSeeder(checked);
+    try w.pump(200);
+    try testing.expectEqual(.seeding, checked.stats().state);
+    const full_tid = full.session.torrent_id_in_shared.?;
+
+    w.el.recheck_budget.max_reads = 0;
+    try testing.expect(try checked.session.forceRecheckLive());
+    try testing.expectEqual(@as(usize, 1), w.el.rechecks.items.len);
+
+    disk_io.failTorrent(&w.el, full_tid, .{ .operation = .write, .err = error.NoSpaceLeft, .file_index = 0 });
+    try testing.expectEqual(error.NoSpaceLeft, w.el.getTorrentContext(full_tid).?.disk.failure.?.err);
+    try testing.expectEqual(@as(?disk_failure.Failure, null), w.el.rechecks.items[0].failure);
+    try testing.expectEqual(@as(?disk_failure.Failure, null), w.el.getTorrentContext(checked.session.torrent_id_in_shared.?).?.disk.failure);
+    w.el.cancelAllRechecks();
+    try w.pump(5);
+}
+
+test "two detached eviction timeouts from one torrent do not confirm a multi-device pool" {
+    const sim_io = try SimIO.init(testing.allocator, .{
+        .hostility = .none,
+        .faults = .{
+            .fsync_latency_ns = 10 * std.time.ns_per_s,
+            .uncancellable_disk = true,
+        },
+    });
+    var el = try EventLoop.initBareWithIO(testing.allocator, sim_io, 0);
+    defer el.deinit();
+    el.clock = varuna.runtime.Clock.simAtMs(1_000_000);
+    el.disk_watchdog.timeout_ms = 1_000;
+    el.data_files = @TypeOf(el.data_files).init(testing.allocator, &el.io, 2);
+    el.wireDiskWatchdog();
+
+    const pool_device = StorageDevice{ .backing = 50, .mount = 50, .multi_device_pool = true };
+    const sibling_device = [_]?StorageDevice{pool_device};
+    const sibling_fds = [_]posix.fd_t{0};
+    const healthy = try addTopologyContext(&el, &sibling_fds, &sibling_device, 3, null);
+
+    try el.io.setPathBytes("/evict-a", "");
+    try el.io.setPathBytes("/evict-b", "");
+    const pool = &el.data_files;
+    const key_a = try pool.addWithStorageDevice("/evict-a", .{ .device = 0, .inode = std.hash.Wyhash.hash(0, "/evict-a") }, pool_device);
+    const key_b = try pool.addWithStorageDevice("/evict-b", .{ .device = 0, .inode = std.hash.Wyhash.hash(0, "/evict-b") }, pool_device);
+    pool.setOwnerTorrentId(&.{ key_a, key_b }, 77);
+
+    var write_a: PoolWrite = .{ .el = &el };
+    try pool.submit(&el.io, .{ .write = .{ .fd = key_a, .offset = 0, .buf = "a" } }, &write_a.completion, &write_a, PoolWrite.done);
+    try write_a.wait();
+    var write_b: PoolWrite = .{ .el = &el };
+    try pool.submit(&el.io, .{ .write = .{ .fd = key_b, .offset = 0, .buf = "b" } }, &write_b.completion, &write_b, PoolWrite.done);
+    try write_b.wait();
+
+    pool.retire(&.{ key_a, key_b });
+    try testing.expectEqual(@as(usize, 2), el.disk_watchdog.active_count);
+    el.clock.advanceMs(1_000);
+    try el.tick();
+    // Both files belong to the same detached torrent: no confirmation.
+    try testing.expectEqual(@as(?disk_failure.Failure, null), el.getTorrentContext(healthy).?.disk.failure);
+
+    // A distinct source still confirms the pool.
+    disk_io.failDeviceFrom(&el, pool_device, .{ .operation = .sync, .err = error.DiskIoTimeout }, null, 78);
+    try testing.expectEqual(error.DiskIoTimeout, el.getTorrentContext(healthy).?.disk.failure.?.err);
+
+    try el.io.advance(10 * std.time.ns_per_s);
+    for (0..200) |_| {
+        el.data_files.pump();
+        try el.io.tick(0);
+        if (el.data_files.changes == 0 and el.disk_watchdog.pendingOps() == 0) break;
+    }
+    try testing.expectEqual(@as(usize, 0), el.data_files.changes);
+    try testing.expectEqual(@as(usize, 0), el.disk_watchdog.pendingOps());
 }

@@ -1386,7 +1386,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             self.data_files.on_device_timeout = dataFilesDeviceTimeout;
         }
 
-        fn dataFilesDeviceTimeout(context: ?*anyopaque, device: disk_failure.StorageDevice, key: posix.fd_t) void {
+        fn dataFilesDeviceTimeout(context: ?*anyopaque, device: disk_failure.StorageDevice, key: posix.fd_t, owner_torrent_id: ?u32) void {
             const self: *Self = @ptrCast(@alignCast(context.?));
             const failure: disk_failure.Failure = .{
                 .operation = .sync,
@@ -1409,6 +1409,9 @@ pub fn EventLoopOf(comptime IO: type) type {
                     .err = error.DiskIoTimeout,
                     .file_index = origin_file,
                 });
+            } else if (owner_torrent_id) |owner| {
+                // Every detached file of one torrent shares its owner key.
+                disk_io.failDeviceFrom(self, device, failure, null, @as(u64, owner));
             } else {
                 disk_io.failDeviceFrom(self, device, failure, null, disk_io.evictionTimeoutSourceKey(key));
             }

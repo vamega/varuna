@@ -6,6 +6,12 @@
 - Refined device-wide fault routing: `SocketNotConnected` follows the mount `st_dev` (dead FUSE daemon), while space/quota, device removal, read-only and timeout faults follow the backing device. `NoSpaceLeft`/`DiskQuota` no longer stop pure read-only seeds (completed or upload-only with no dirty/pending/durability) or read-only rechecks.
 - Multi-device pools (bcachefs/Btrfs/ZFS/unresolved FUSE) confirm `DiskIoTimeout` conservatively: the first timeout stops only its source and records `(backing, origin_key, timestamp)` in a 16-entry inline EventLoop table; only a distinct source within 120 s cascades to siblings. Single disks and resolved mergerfs branches still propagate immediately.
 
+## Review refinements
+- Prevented a live recheck timeout from self-confirming on a multi-device pool: `liveRecheckFailed` only marks the torrent failed when `recheck.failure_propagated` is already set instead of invoking `failDeviceFrom` a second time.
+- Carried each pooled data file's `owner_torrent_id` into eviction timeout callbacks so two dirty files of one detached torrent share an origin key instead of confirming the pool.
+- Hardened mergerfs xattr parsing (single trailing NUL only, no embedded NULs), skipped unconfined branch resolution under `allowed_roots` confinement, rejected symlink branches, and made `fsTypeValue` width/sign safe.
+- Hardened the timeout confirmation window against backward clocks, refreshed same-origin timestamps, consumed confirmations after cascade, and added read-only recheck and detached-eviction regressions plus `statfs` policy coverage.
+
 ## What was learned
 - Mergerfs needs two identities at once: the mount `st_dev` remains the identity for `statx` inode revalidation and dead-FUSE routing, while the resolved branch `st_dev` is the right grouping key for space, device and timeout faults.
 - Pure seeds can remain healthy through a full backend disk only if all write/durability state is clear (`pending_writes`, `dirty_writes_since_sync`, `pending_resume_durability`); any dirty state keeps the conservative stop.

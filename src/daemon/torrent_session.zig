@@ -1711,6 +1711,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             ) catch return false;
             self.torrent_id_in_shared = tid;
             if (self.store) |*stored| stored.owner_torrent_id = tid;
+            sel.data_files.setOwnerTorrentId(self.shared_fds.?, tid);
             sel.setUncheckedPieces(tid, if (self.unchecked) |*unchecked| unchecked else null);
 
             // Set complete_pieces immediately so peers see the bitfield
@@ -2029,7 +2030,6 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         /// the torrent on the next pass. Propagate without our lock held,
         /// because waking sibling rechecks may run their callbacks.
         fn liveRecheckFailed(self: *Self, recheck: *AsyncRecheck, failure: disk_failure.Failure) void {
-            _ = recheck;
             const sel = self.shared_event_loop orelse return;
             var tid: ?TorrentId = null;
             {
@@ -2037,7 +2037,17 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 defer self.mutex.unlock();
                 tid = self.torrent_id_in_shared;
             }
-            if (tid) |id| disk_io.failTorrent(sel, id, failure);
+            if (tid) |id| {
+                if (recheck.failure_propagated) {
+                    // The recheck already routed its device fault once (for a
+                    // timeout or another torrent's device failure). Record only
+                    // this torrent's own failure so one timeout cannot confirm
+                    // a multi-device pool by invoking failDeviceFrom twice.
+                    disk_io.markFailed(sel, id, failure);
+                } else {
+                    disk_io.failTorrent(sel, id, failure);
+                }
+            }
             _ = sel.cancelRechecksOf(self);
         }
 

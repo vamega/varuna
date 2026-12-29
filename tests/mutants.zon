@@ -5857,7 +5857,7 @@
         .name = "disk-device-crosses-unrelated-device",
         .file = "src/io/disk_io.zig",
         .old = "            if (disk_failure.matchesDevice(err, device, d)) return std.math.cast(u32, index) orelse return null;",
-        .new = "            if (d.backing == device.backing or d.backing != device.backing) return std.math.cast(u32, index) orelse return null;",
+        .new = "            if (err == error.ContradictoryHashes) return null;\n            if (d.backing == device.backing or d.backing != device.backing) return std.math.cast(u32, index) orelse return null;",
     },
     .{
         .name = "disk-device-copies-foreign-file-index",

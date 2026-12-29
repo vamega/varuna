@@ -136,15 +136,18 @@ pub fn confirmMultiDeviceTimeout(
             if (free == null) free = i;
             continue;
         }
-        if (now_ms -| entry.timestamp_ms > timeout_confirm_window_ms) {
+        if (now_ms < entry.timestamp_ms or now_ms -| entry.timestamp_ms > timeout_confirm_window_ms) {
             entry.used = false;
             if (free == null) free = i;
             continue;
         }
         if (entry.backing != backing) continue;
-        if (entry.origin_key == origin_key) return false;
-        entry.origin_key = origin_key;
-        entry.timestamp_ms = now_ms;
+        if (entry.origin_key == origin_key) {
+            entry.timestamp_ms = now_ms;
+            return false;
+        }
+        // Consume the confirmation so recovery starts a fresh pair.
+        entry.used = false;
         return true;
     }
     const slot = free orelse blk: {
@@ -317,19 +320,30 @@ test "a multi-device pool needs a second distinct timeout within the window" {
     var next: usize = 0;
     const t0: i64 = 1_000;
     try std.testing.expect(!confirmMultiDeviceTimeout(&table, &next, 50, 1, t0));
-    // Same source, even much later inside the window, is not a confirmation.
-    try std.testing.expect(!confirmMultiDeviceTimeout(&table, &next, 50, 1, t0 + 60_000));
-    // A distinct source inside the window confirms the pool.
-    try std.testing.expect(confirmMultiDeviceTimeout(&table, &next, 50, 2, t0 + 90_000));
+    // Same source refreshes the sliding window but never confirms.
+    try std.testing.expect(!confirmMultiDeviceTimeout(&table, &next, 50, 1, t0 + 100_000));
+    // A distinct source 80 s after the refresh (180 s after the first) confirms.
+    try std.testing.expect(confirmMultiDeviceTimeout(&table, &next, 50, 2, t0 + 180_000));
+    // The confirmation was consumed; one later source must not cascade alone.
+    try std.testing.expect(!confirmMultiDeviceTimeout(&table, &next, 50, 3, t0 + 190_000));
+    try std.testing.expect(confirmMultiDeviceTimeout(&table, &next, 50, 4, t0 + 195_000));
+
     // Another backing device is independent.
-    try std.testing.expect(!confirmMultiDeviceTimeout(&table, &next, 51, 3, t0 + 90_000));
-    try std.testing.expect(confirmMultiDeviceTimeout(&table, &next, 51, 4, t0 + 90_001));
+    try std.testing.expect(!confirmMultiDeviceTimeout(&table, &next, 51, 5, t0 + 195_000));
+    try std.testing.expect(confirmMultiDeviceTimeout(&table, &next, 51, 6, t0 + 195_001));
 
     // Expired entries never confirm.
     var expired_table: [timeout_confirm_slots]TimeoutConfirmation = @splat(.{});
     var expired_next: usize = 0;
     try std.testing.expect(!confirmMultiDeviceTimeout(&expired_table, &expired_next, 50, 1, t0));
     try std.testing.expect(!confirmMultiDeviceTimeout(&expired_table, &expired_next, 50, 2, t0 + timeout_confirm_window_ms + 1));
+
+    // A backward clock expires the old entry instead of treating it as current.
+    var backward_table: [timeout_confirm_slots]TimeoutConfirmation = @splat(.{});
+    var backward_next: usize = 0;
+    try std.testing.expect(!confirmMultiDeviceTimeout(&backward_table, &backward_next, 50, 1, t0));
+    try std.testing.expect(!confirmMultiDeviceTimeout(&backward_table, &backward_next, 50, 2, t0 - 500));
+    try std.testing.expect(confirmMultiDeviceTimeout(&backward_table, &backward_next, 50, 3, t0 - 400));
 
     // The bounded table never grows and wraps cleanly.
     var full_table: [timeout_confirm_slots]TimeoutConfirmation = @splat(.{});
