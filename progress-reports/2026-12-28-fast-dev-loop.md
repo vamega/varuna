@@ -94,7 +94,14 @@ After a 2-round adversarial review and trace-replay analysis of the 189 s `verif
 | `zig build test-web-seed-e2e` | 25.8 s | 25.8 s | **9.6–9.8 s** solo (14.2 s loaded) | **2.7×** |
 | `zig build test-api-compat` | 53.8 s | 48.8–53.8 s | **38.0–40.4 s** | **1.4×** |
 | `zig build verify -- --group types` (warm) | — | — | **19 s** (6 checks) | new |
-| `zig build verify` (`.#performance-tools`, 38 checks) | 495–576 s | 189–245 s | **140 s** (93 s parallel + 38 s `api-compat`) | **3.5–4.1×** |
+| `zig build verify` (`.#performance-tools`, 38 checks) | 495–576 s | 189–245 s | **72–82 s** warm (**111 s** cold `programs`) | **6.0–7.9×** |
 
-### Remaining Follow-Up
-- **Keeping `test-api-compat` `.alone = true`**: under the 5× loaded overlap gate, 4/5 runs passed and 1/5 hit `HarnessTimeout` (20 s) on Varuna's `files are gone` step because `/tmp` SQLite `fsync` contention delayed `resume.db`'s `saved_first` delete ticket to 21.79 s. Keep `.alone = true` until `store_writer` / `saved_first` delete latency under concurrent disk `fsync` load is improved (at which point `verify` drops to ~102 s).
+### Store-Writer Wakeup & Overlapping `test-api-compat`
+- Investigation of Worker 4's one-off 21.79 s `files are gone` timeout falsified a persistent SQLite `fsync` regression on `/tmp` (LUKS+LVM+ext4 NVMe measured `p50=1.5–2.3 ms`, `p99=11.2 ms`, `max=304.6 ms` during full `verify`, and `max=443.8 ms` under a 16-thread ext4 `fsync`+file-create storm).
+- Fixed three real delete/move latency gaps without weakening `PRAGMA synchronous=FULL` crash safety:
+  - `src/storage/torrent_store_writer.zig`: added `setWaker`/`clearWaker`/`hasWaker`, wakes the attached backend waker on `settle()` outside the mutex, and logs `slow resume DB commit` warnings when `apply()` exceeds `slow_commit_warn_ms` (default 2,000 ms, elided in `sim-daemon`).
+  - `src/daemon/session_manager.zig`: lazily attaches cross-thread backend wakers (`IO != SimIO`) to `store_writer` (cleared before `destroy()`), and ticks newly started `DeleteJob`s immediately in `tickDeleteJobs()`.
+  - `src/storage/delete_job.zig`: advances non-I/O stage transitions (`stat_padding` → `prepare_cleanup_root` → `open_dir` / `done`) in the same tick instead of yielding to extra 100 ms idle timeouts.
+  - Result: `the folder is gone` dropped **274–398 ms → 32 ms**, `files are gone` **121–213 ms → 0 ms**, `moved` **68–88 ms → 34 ms**.
+- With those fixes in place, `test-api-compat` passed **6/6** full loaded `verify` overlap runs (`37.5–42.4 s`, 0 unexpected diffs, 0 timeouts), so `.alone = true` was removed in `src/automation/verify.zig` and `test-api-compat` scheduled early via LPT — cutting warm `zig build verify` from **140 s → 72–82 s** (matching the 75.8 s trace-replay prediction).
+- Unrelated pre-existing flake noticed during the 6-run gate: `bind-webapi` hit `WrongWarnings` once (`src/automation/bind_settings.zig:680`) because it checked `daemon.stderr.log` before async `io_uring` log writes flushed on daemon stop (all expected warning lines appeared in `daemon.stderr.log` once stopped).

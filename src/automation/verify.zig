@@ -323,6 +323,9 @@ fn checksFor(shell: *Shell, zig_exe: []const u8, mode: Mode, selected: GroupSet)
     if (mode != .small and builtin.os.tag == .linux) {
         if (try list.step(.e2e, "test-tui-pty")) |c| c.cpu_heavy = true;
     }
+    if (try list.step(.e2e, "test-api-compat")) |c| {
+        c.programs = &.{"qbittorrent-nox"};
+    }
     if (mode != .small and selected.contains(.e2e)) {
         const scenarios = try swarm_scenarios.checkList(shell);
         for (scenarios) |*scenario| scenario.group = @tagName(Group.e2e);
@@ -335,10 +338,6 @@ fn checksFor(shell: *Shell, zig_exe: []const u8, mode: Mode, selected: GroupSet)
     _ = try list.step(.e2e, "test-swarm");
     _ = try list.step(.e2e, "test-daemon-seed");
     _ = try list.step(.e2e, "test-web-seed-e2e");
-    if (try list.step(.e2e, "test-api-compat")) |c| {
-        c.programs = &.{"qbittorrent-nox"};
-        c.alone = true;
-    }
     if (mode == .small) return list.items.items;
 
     // Code that the default options leave out of the build.
