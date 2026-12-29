@@ -681,6 +681,7 @@ fn acceptUtpConnection(self: anytype, mgr: *utp_mgr.UtpManager) void {
             .utp_slot = utp_slot,
             .address = remote_addr,
         };
+        self.attachUtpPeerOwner(utp_slot, peer_slot);
         // Without it, a peer that says nothing keeps its slot for ever.
         self.peer_times[peer_slot].last_activity = self.clock.now();
         self.peer_count += 1;
@@ -758,13 +759,17 @@ pub fn redial(self: anytype, peer_slot: u16) void {
     self.allocator.destroy(peer.mse_initiator.?);
     peer.mse_initiator = null;
     peer.mse_recv_remaining = &.{};
-    resetUtpConnection(self, peer.utp_slot.?);
+    const old_utp_slot = peer.utp_slot.?;
+    self.detachUtpPeerOwner(old_utp_slot, peer_slot);
+    resetUtpConnection(self, old_utp_slot);
     // Its number may go to another peer.
     peer.utp_slot = null;
-    peer.utp_slot = dial(self, peer.address) catch {
+    const new_utp_slot = dial(self, peer.address) catch {
         self.removePeer(peer_slot);
         return;
     };
+    peer.utp_slot = new_utp_slot;
+    self.attachUtpPeerOwner(new_utp_slot, peer_slot);
     peer.state = .connecting;
     self.startHalfOpen(peer);
 }
@@ -851,13 +856,31 @@ pub fn utpSendPiece(self: anytype, peer_slot: u16, piece: u32, offset: u32, bloc
 }
 
 /// Find the peer slot associated with a uTP connection slot.
+///
+/// The owner index maps each connection slot to its peer in O(1). Both
+/// generations are checked so an entry from a reused peer slot or uTP slot is
+/// never followed. A connection that just closed has already moved its uTP
+/// generation to the next value; it is matched only while the slot is inactive
+/// (`freeSlot` increments the generation before `handleDatagram` sees
+/// `result.closed`).
 pub fn findPeerByUtpSlot(self: anytype, utp_slot: u16) ?u16 {
-    for (self.peers, 0..) |*peer, i| {
-        if (peer.state != .free and peer.transport == .utp and peer.utp_slot != null and peer.utp_slot.? == utp_slot) {
-            return @intCast(i);
+    const owners = &self.utp_peer_owners;
+    if (utp_slot >= owners.len) return null;
+    const owner = owners[utp_slot];
+    if (!owner.occupied) return null;
+    if (owner.peer_slot >= self.peers.len) return null;
+    if (self.slot_generations[owner.peer_slot] != owner.peer_generation) return null;
+    if (self.utp_manager) |mgr| {
+        const generation = mgr.generations[utp_slot];
+        if (generation != owner.utp_generation) {
+            const just_closed = generation == owner.utp_generation +% 1 and !mgr.slot_active[utp_slot];
+            if (!just_closed) return null;
         }
     }
-    return null;
+    const peer = &self.peers[owner.peer_slot];
+    if (peer.state == .free or peer.state == .disconnecting) return null;
+    if (peer.transport != .utp or peer.utp_slot == null or peer.utp_slot.? != utp_slot) return null;
+    return owner.peer_slot;
 }
 
 /// The metadata fetch that has a uTP connection. No peer has it then.
@@ -909,10 +932,13 @@ pub fn utpTick(self: anytype) void {
             at.fetch.utpEnded(at.slot);
             continue;
         }
+        // Find the peer before resetting: reset frees the socket and advances
+        // its generation.
+        const peer_slot = findPeerByUtpSlot(self, utp_slot);
         resetUtpConnection(self, utp_slot);
         // Remove the associated peer.
-        if (findPeerByUtpSlot(self, utp_slot)) |peer_slot| {
-            if (self.peers[peer_slot].state == .connecting) self.connectFailed(peer_slot) else self.removePeer(peer_slot);
+        if (peer_slot) |slot| {
+            if (self.peers[slot].state == .connecting) self.connectFailed(slot) else self.removePeer(slot);
         }
     }
 
@@ -966,6 +992,7 @@ test "uTP handshake delivery rejects invalid protocol prefix" {
         .torrent_id = torrent_id,
         .utp_slot = utp_slot,
     };
+    el.attachUtpPeerOwner(utp_slot, slot);
     el.peer_count = 1;
     el.markActivePeer(slot);
     el.attachPeerToTorrent(torrent_id, slot);
@@ -1497,6 +1524,7 @@ test "uTP body delivery does not re-arm a slot removed by message processing" {
         .torrent_id = torrent_id,
         .utp_slot = utp_slot,
     };
+    el.attachUtpPeerOwner(utp_slot, slot);
     el.peer_count = 1;
     el.markActivePeer(slot);
     el.attachPeerToTorrent(torrent_id, slot);
@@ -1679,4 +1707,131 @@ test "a uTP block that is in the stream is not sent again when the next one fail
     try std.testing.expect(no_memory.has_induced_failure);
     try std.testing.expectEqual(13 + small, sock.pendingSendSlice().len);
     try std.testing.expectEqual(small, el.peers[0].bytes_uploaded_to);
+}
+
+test "uTP owner index finds a peer in a high peer slot" {
+    const event_loop_mod = @import("event_loop.zig");
+    const SimIO = @import("sim_io.zig").SimIO;
+    const EL = event_loop_mod.EventLoopOf(SimIO);
+    const sim_io = try SimIO.init(std.testing.allocator, .{ .seed = 0x5255 });
+    var el = try EL.initBareWithIOCapacity(std.testing.allocator, sim_io, 0, 3001);
+    defer el.deinit();
+
+    const utp_slot = try connectTestUtp(&el);
+    const peer_slot: u16 = 3000;
+    el.peers[peer_slot] = Peer{
+        .fd = -1,
+        .state = .handshake_recv,
+        .mode = .outbound,
+        .transport = .utp,
+        .utp_slot = utp_slot,
+    };
+    el.peer_count = 1;
+    el.attachUtpPeerOwner(utp_slot, peer_slot);
+    try std.testing.expectEqual(@as(?u16, peer_slot), findPeerByUtpSlot(&el, utp_slot));
+    try std.testing.expectEqual(@as(u16, peer_slot), el.utp_peer_owners[utp_slot].peer_slot);
+
+    // The index, not the peer's fields, is the lookup path.
+    el.detachUtpPeerOwner(utp_slot, peer_slot);
+    try std.testing.expectEqual(@as(?u16, null), findPeerByUtpSlot(&el, utp_slot));
+}
+
+test "a remote uTP FIN or RESET finds its peer after the socket generation advances" {
+    const event_loop_mod = @import("event_loop.zig");
+    for ([_]utp_mod.PacketType{ .st_fin, .st_reset }) |ending| {
+        const seeder = try TestSeeder.create();
+        defer seeder.destroy();
+        const el = &seeder.el;
+        const remote_b = net.Address.initIp4(.{ 10, 0, 0, 2 }, 2000);
+        receiveTestPacket(el, TestClient.remote, .st_syn, 100, 1, 0, "");
+        receiveTestPacket(el, remote_b, .st_syn, 200, 1, 0, "");
+        try std.testing.expectEqual(2, el.peer_count);
+        const slot0 = el.peers[0].utp_slot.?;
+        const slot1 = el.peers[1].utp_slot.?;
+        try std.testing.expect(slot0 != slot1);
+        const mgr = el.utp_manager.?;
+        const generation = mgr.generations[slot1];
+
+        // Closing the second connection advances its generation before the
+        // handler sees the closed result, yet the owner must still be found.
+        receiveTestPacket(el, remote_b, ending, 201, 2, 0, "");
+        try std.testing.expectEqual(generation +% 1, mgr.generations[slot1]);
+        try std.testing.expect(mgr.getSocket(slot1) == null);
+        try std.testing.expectEqual(@as(u16, 1), el.peer_count);
+        try std.testing.expectEqual(event_loop_mod.PeerState.free, el.peers[1].state);
+        try std.testing.expectEqual(event_loop_mod.PeerState.inbound_handshake_recv, el.peers[0].state);
+        try std.testing.expect(!el.utp_peer_owners[slot1].occupied);
+        try std.testing.expectEqual(@as(?u16, 0), findPeerByUtpSlot(el, slot0));
+    }
+}
+
+test "detaching an old uTP peer owner keeps the new owner of a reused slot" {
+    const event_loop_mod = @import("event_loop.zig");
+    const SimIO = @import("sim_io.zig").SimIO;
+    const EL = event_loop_mod.EventLoopOf(SimIO);
+    const sim_io = try SimIO.init(std.testing.allocator, .{ .seed = 0x5253 });
+    var el = try EL.initBareWithIOCapacity(std.testing.allocator, sim_io, 0, 4);
+    defer el.deinit();
+
+    const utp_slot = try connectTestUtp(&el);
+    el.peers[1] = Peer{
+        .fd = -1,
+        .state = .inbound_handshake_recv,
+        .mode = .inbound,
+        .transport = .utp,
+        .utp_slot = utp_slot,
+    };
+    el.attachUtpPeerOwner(utp_slot, 0);
+    el.attachUtpPeerOwner(utp_slot, 1);
+    // The old peer finishes tearing down after peer slot 1 took the uTP slot.
+    el.detachUtpPeerOwner(utp_slot, 0);
+    try std.testing.expect(el.utp_peer_owners[utp_slot].occupied);
+    try std.testing.expectEqual(@as(u16, 1), el.utp_peer_owners[utp_slot].peer_slot);
+    try std.testing.expectEqual(@as(?u16, 1), findPeerByUtpSlot(&el, utp_slot));
+}
+
+test "uTP redial moves the owner entry to the new connection generation" {
+    const event_loop_mod = @import("event_loop.zig");
+    const SimIO = @import("sim_io.zig").SimIO;
+    const EL = event_loop_mod.EventLoopOf(SimIO);
+    const Random = @import("../runtime/random.zig").Random;
+    const allocator = std.testing.allocator;
+    const sim_io = try SimIO.init(allocator, .{ .seed = 0x5254 });
+    var el = try EL.initBareWithIOCapacity(allocator, sim_io, 0, 4);
+    defer el.deinit();
+
+    const manager = try allocator.create(utp_mgr.UtpManager); // owned by the event loop
+    manager.* = .init(allocator);
+    el.utp_manager = manager;
+    el.random = .simRandom(3);
+    const remote = net.Address.initIp4(.{ 10, 0, 0, 1 }, 1000);
+    const old_slot = (try manager.connect(&el.random, remote, 0)).slot;
+    const old_generation = manager.generations[old_slot];
+    const peer_slot: u16 = 0;
+    el.peers[peer_slot] = Peer{
+        .fd = -1,
+        .state = .mse_handshake_recv,
+        .mode = .outbound,
+        .transport = .utp,
+        .utp_slot = old_slot,
+        .address = remote,
+    };
+    el.peer_count = 1;
+    el.attachUtpPeerOwner(old_slot, peer_slot);
+    var random: Random = .simRandom(7);
+    const mi = try allocator.create(mse.MseInitiatorHandshake);
+    mi.* = .init(&random, @splat(1), .forced);
+    el.peers[peer_slot].mse_initiator = mi;
+
+    redial(&el, peer_slot);
+
+    const new_slot = el.peers[peer_slot].utp_slot.?;
+    const new_generation = manager.generations[new_slot];
+    try std.testing.expect(new_generation != old_generation);
+    try std.testing.expectEqual(@as(?u16, peer_slot), findPeerByUtpSlot(&el, new_slot));
+    const owner = el.utp_peer_owners[new_slot];
+    try std.testing.expect(owner.occupied);
+    try std.testing.expectEqual(peer_slot, owner.peer_slot);
+    try std.testing.expectEqual(new_generation, owner.utp_generation);
+    try std.testing.expectEqual(el.slot_generations[peer_slot], owner.peer_generation);
 }

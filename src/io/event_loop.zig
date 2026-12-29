@@ -122,6 +122,12 @@ pub fn EventLoopOf(comptime IO: type) type {
         // instantiation; sim tests instantiate `AsyncMetadataFetchOf(SimIO)`
         // through this alias.
         pub const AsyncMetadataFetch = metadata_handler.AsyncMetadataFetchOf(IO);
+        pub const UtpPeerOwner = struct {
+            peer_slot: u16 = 0,
+            peer_generation: u16 = 0,
+            utp_generation: u32 = 0,
+            occupied: bool = false,
+        };
         /// How long a VPN that came back stays unused at most.
         const source_check_interval_s: i64 = 10;
         /// More magnet links than this have to wait for their turn.
@@ -379,6 +385,9 @@ pub fn EventLoopOf(comptime IO: type) type {
         // uTP over UDP: single UDP socket + connection multiplexer
         udp_fd: posix.fd_t = -1,
         utp_manager: ?*utp_mgr.UtpManager = null,
+        /// O(1) mapping from a uTP connection slot to its peer. Checked against
+        /// both peer and uTP generations so stale entries are never followed.
+        utp_peer_owners: [utp_mgr.max_connections]UtpPeerOwner = @splat(.{}),
         retired_packets: PacketStats = .{},
         utp_settings: utp_mod.UtpSettings = .{},
         utp_preallocate_packet_pool: bool = false,
@@ -1126,8 +1135,30 @@ pub fn EventLoopOf(comptime IO: type) type {
             self.io.deinit();
         }
 
+        pub fn attachUtpPeerOwner(self: *Self, utp_slot: u16, peer_slot: u16) void {
+            if (utp_slot >= self.utp_peer_owners.len or peer_slot >= self.peers.len) return;
+            self.utp_peer_owners[utp_slot] = .{
+                .peer_slot = peer_slot,
+                .peer_generation = self.slot_generations[peer_slot],
+                .utp_generation = if (self.utp_manager) |mgr| mgr.generations[utp_slot] else 0,
+                .occupied = true,
+            };
+        }
+
+        pub fn detachUtpPeerOwner(self: *Self, utp_slot: u16, peer_slot: u16) void {
+            if (utp_slot >= self.utp_peer_owners.len) return;
+            const owner = &self.utp_peer_owners[utp_slot];
+            if (!owner.occupied or owner.peer_slot != peer_slot) return;
+            owner.* = .{};
+        }
+
+        pub fn clearAllUtpPeerOwners(self: *Self) void {
+            self.utp_peer_owners = @splat(.{});
+        }
+
         /// Tell the peers on uTP that we leave, before their socket is closed.
         fn resetAllUtpConnections(self: *Self) void {
+            self.clearAllUtpPeerOwners();
             for (self.peers) |*peer| {
                 if (peer.state == .free or peer.transport != .utp) continue;
                 const utp_slot = peer.utp_slot orelse continue;
@@ -2194,6 +2225,7 @@ pub fn EventLoopOf(comptime IO: type) type {
                 .utp_slot = conn.slot,
                 .address = address,
             };
+            self.attachUtpPeerOwner(conn.slot, peer_slot);
             self.storePeerSwarmHash(peer, selected_hash);
             self.peer_count += 1;
             self.startHalfOpen(peer);
@@ -2354,6 +2386,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             // socket can drain public-swarm bursts without serializing each
             // datagram on a fresh submit/complete cycle.
             try utp_handler.submitInitialUtpRecvs(self);
+            self.clearAllUtpPeerOwners();
             self.utp_manager = mgr;
             self.udp_listener_failed = false;
             if (self.proxy == null) log.info("uTP listener started", .{ .port = self.port });
@@ -2387,6 +2420,7 @@ pub fn EventLoopOf(comptime IO: type) type {
                 self.metadata_fetches.items[i].utpStopped();
             }
 
+            self.clearAllUtpPeerOwners();
             if (self.utp_manager) |mgr| {
                 self.retired_packets = self.packetStats();
                 mgr.release();
@@ -2781,7 +2815,7 @@ pub fn EventLoopOf(comptime IO: type) type {
                     self.io.closeSocket(fd);
                 }
             } else {
-                self.cleanupPeer(peer);
+                self.cleanupPeer(slot, peer);
                 peer.* = Peer{};
             }
             if (self.peer_count > 0) self.peer_count -= 1;
@@ -2813,7 +2847,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             }
             if (peer.disconnecting_completions != 0) return;
 
-            self.cleanupPeer(peer);
+            self.cleanupPeer(slot, peer);
             peer.* = Peer{};
         }
 
@@ -4512,12 +4546,15 @@ pub fn EventLoopOf(comptime IO: type) type {
             peer.body_class = null;
         }
 
-        fn cleanupPeer(self: *Self, peer: *Peer) void {
+        fn cleanupPeer(self: *Self, peer_slot: u16, peer: *Peer) void {
             if (peer.proxy_handshake) |handshake| self.allocator.destroy(handshake);
             if (peer.proxy_tls) |tunnel| tunnel.release();
             // Clean up uTP slot if this is a uTP peer
             if (peer.transport == .utp) {
-                if (peer.utp_slot) |utp_slot| utp_handler.resetUtpConnection(self, utp_slot);
+                if (peer.utp_slot) |utp_slot| {
+                    self.detachUtpPeerOwner(utp_slot, peer_slot);
+                    utp_handler.resetUtpConnection(self, utp_slot);
+                }
             }
             if (peer.fd >= 0) {
                 // Clean TCP shutdown before close -- signal peer we are done,
