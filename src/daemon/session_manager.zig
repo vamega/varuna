@@ -2464,6 +2464,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             session.forgetMove();
             session.stop();
             session.startup_recheck_requested = true;
+            session.doubt_dirty = true;
             session.recreate_files = true;
             session.savePatch(.{
                 .needs_recheck = true,

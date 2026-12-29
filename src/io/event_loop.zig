@@ -1109,6 +1109,7 @@ pub fn EventLoopOf(comptime IO: type) type {
                         self.allocator.destroy(wsm);
                     }
                     tc.pending_resume_durability.deinit(self.allocator);
+                    tc.pending_resume_gen = 0;
                     tc.durable_resume_pieces.deinit(self.allocator);
                     if (tc.super_seed) |ss| {
                         ss.deinit();
@@ -1530,6 +1531,7 @@ pub fn EventLoopOf(comptime IO: type) type {
                 hash_messages.forgetTorrent(self, tc);
                 tc.pending_resume_durability.deinit(self.allocator);
                 tc.pending_resume_durability = std.ArrayList(u32).empty;
+                tc.pending_resume_gen = 0;
                 tc.new_pieces.deinit(self.allocator);
                 tc.new_pieces = .empty;
                 tc.durable_resume_pieces.deinit(self.allocator);
@@ -3295,6 +3297,7 @@ pub fn EventLoopOf(comptime IO: type) type {
                 return;
             };
             pending.replaceRangeAssumeCapacity(0, ready_count, &.{});
+            if (ready_count > 0) tc.pending_resume_gen +%= 1;
             // Writes that completed during the sweep stay dirty.
             tc.dirty_writes_since_sync -|= ctx.dirty_snapshot;
         }
@@ -3439,6 +3442,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             const tc = self.getTorrentContext(torrent_id) orelse return error.TorrentNotFound;
             tc.dirty_writes_since_sync +|= 1;
             try tc.pending_resume_durability.append(self.allocator, piece_index);
+            tc.pending_resume_gen +%= 1;
         }
 
         pub fn drainDurableResumePieces(

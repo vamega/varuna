@@ -530,6 +530,14 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         saved_totals: torrent_store.TransferStats = .{},
         /// The resume DB lists pieces in doubt.
         doubt_saved: bool = false,
+        /// Doubt state changed since the last successful `saveDoubt`.
+        doubt_dirty: bool = true,
+        /// Event-loop torrent the last successful doubt save was for.
+        saved_doubt_tid: ?TorrentId = null,
+        /// `pending_resume_gen` covered by the last successful doubt save.
+        saved_doubt_pending_gen: u64 = 0,
+        /// `startup_recheck_requested` covered by the last successful save.
+        saved_doubt_needs_recheck: bool = false,
 
         // Lifetime transfer stats baseline loaded from DB on startup.
         // Current session totals (from event loop peers) are added on top.
@@ -1386,7 +1394,10 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 self.mutex.lock();
                 defer self.mutex.unlock();
                 // A force-recheck is cut short; run it on resume.
-                if (self.state == .checking) self.startup_recheck_requested = true;
+                if (self.state == .checking) {
+                    self.startup_recheck_requested = true;
+                    self.doubt_dirty = true;
+                }
                 self.enterDiskError(failure);
             }
             self.detachFromSharedEventLoop(.drop_pieces);
@@ -1396,6 +1407,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         /// Caller must hold `self.mutex`.
         fn noteUnverified(self: *Self, pieces: []const u32) void {
             if (pieces.len == 0) return;
+            self.doubt_dirty = true;
             if (self.unverified_pieces == null) {
                 self.unverified_pieces = Bitfield.init(self.allocator, self.piece_count) catch {
                     self.startup_recheck_requested = true;
@@ -1413,6 +1425,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             const tracker_now = &(self.piece_tracker orelse return);
             var pieces = Bitfield.init(self.allocator, self.piece_count) catch {
                 self.startup_recheck_requested = true;
+                self.doubt_dirty = true;
                 return;
             };
             for (0..self.piece_count) |i| {
@@ -1458,6 +1471,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             // A failed open says nothing about files that were fine before.
             if (failure.operation != .open and failure.storageMayHaveChanged()) {
                 self.startup_recheck_requested = true;
+                self.doubt_dirty = true;
             }
             if (self.pending_peers) |peers| self.allocator.free(peers);
             self.pending_peers = null;
@@ -1519,6 +1533,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 if (self.state == .checking and self.session != null and self.shared_fds != null) {
                     if (self.startup_recheck_requested) {
                         self.startup_recheck_requested = false;
+                        self.doubt_dirty = true;
                         action = .recheck;
                     } else if (self.unverified_pieces) |*pieces| {
                         action = .recheck;
@@ -1770,7 +1785,10 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             if (recheck.failure) |failure| {
                 // Leave the resume DB alone: pieces we could not read are
                 // not missing. Resuming runs the same recheck again.
-                if (recheck.candidates == null) self.startup_recheck_requested = true;
+                if (recheck.candidates == null) {
+                    self.startup_recheck_requested = true;
+                    self.doubt_dirty = true;
+                }
                 self.enterDiskError(failure);
                 if (self.shared_event_loop) |sel| _ = sel.cancelRechecksOf(self);
                 return;
@@ -1808,6 +1826,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             if (self.unverified_pieces) |*up| {
                 up.deinit(self.allocator);
                 self.unverified_pieces = null;
+                self.doubt_dirty = true;
             }
 
             // Free resume_pieces now that recheck is done
@@ -2704,6 +2723,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 if (started.found_files) {
                     self.startup_recheck_requested = true;
                     self.doubt_saved = true;
+                    self.doubt_dirty = true;
                 }
                 self.savePatch(.{ .files_created = true, .needs_recheck = if (started.found_files) true else null });
             }
@@ -2787,6 +2807,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             if (took_live) return;
             self.stop();
             self.startup_recheck_requested = true;
+            self.doubt_dirty = true;
             self.savePatch(.{ .needs_recheck = true });
             self.start();
         }
@@ -4370,11 +4391,15 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             return true;
         }
 
-        pub fn savePatch(self: *Self, patch: torrent_store.Patch) void {
+        fn savePatchOk(self: *Self, patch: torrent_store.Patch) bool {
             inline for (@typeInfo(torrent_store.Patch).@"struct".field_names) |name| {
                 if (@field(patch, name) != null) self.changed_settings.insert(@field(SettingName, name));
             }
-            _ = self.save(.{ .update = .{ .info_hash = self.info_hash, .patch = patch } });
+            return self.save(.{ .update = .{ .info_hash = self.info_hash, .patch = patch } });
+        }
+
+        pub fn savePatch(self: *Self, patch: torrent_store.Patch) void {
+            _ = self.savePatchOk(patch);
         }
 
         /// The files stay where they are, also after a restart.
@@ -4416,6 +4441,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         /// read from the page cache and are saved once an fsync covers them.
         fn saveCheckedPieces(self: *Self, found: *const Bitfield, unsynced: []const u32) void {
             self.doubt_saved = false;
+            self.doubt_dirty = true;
             self.forgetUnchecked();
             self.unsaved_pieces.clearRetainingCapacity();
             var pieces: std.ArrayList(u32) = .empty;
@@ -4432,29 +4458,79 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         /// that were written but that no fsync has covered. The next start reads
         /// those pieces back, which is cheaper than downloading them again.
         pub fn saveDoubt(self: *Self) void {
-            const pending: []const u32 = blk: {
-                const sel = self.shared_event_loop orelse break :blk &.{};
-                const tc = sel.getTorrentContext(self.torrent_id_in_shared orelse break :blk &.{}) orelse break :blk &.{};
-                break :blk tc.pending_resume_durability.items;
-            };
+            const tid = self.torrent_id_in_shared;
+            const tc = if (tid) |id|
+                if (self.shared_event_loop) |sel| sel.getTorrentContext(id) else null
+            else
+                null;
+            const pending: []const u32 = if (tc) |context| context.pending_resume_durability.items else &.{};
+            const pending_gen: u64 = if (tc) |context| context.pending_resume_gen else 0;
+
             const doubt = pending.len > 0 or self.unverified_pieces != null or self.startup_recheck_requested;
-            if (!doubt and !self.doubt_saved) return;
+            if (!doubt and !self.doubt_saved) {
+                self.doubt_dirty = false;
+                self.saved_doubt_tid = tid;
+                self.saved_doubt_pending_gen = pending_gen;
+                self.saved_doubt_needs_recheck = false;
+                return;
+            }
+            if (doubt and self.doubt_saved and !self.doubt_dirty and
+                self.saved_doubt_tid == tid and
+                self.saved_doubt_pending_gen == pending_gen and
+                self.saved_doubt_needs_recheck == self.startup_recheck_requested)
+            {
+                return;
+            }
             if (!doubt) {
+                if (!self.savePatchOk(.{ .unverified_pieces = "" })) {
+                    self.doubt_dirty = true;
+                    return;
+                }
                 self.doubt_saved = false;
-                self.savePatch(.{ .unverified_pieces = "" });
+                self.doubt_dirty = false;
+                self.saved_doubt_tid = tid;
+                self.saved_doubt_pending_gen = pending_gen;
+                self.saved_doubt_needs_recheck = false;
+                return;
+            }
+
+            const byte_len = Bitfield.byteCount(self.piece_count);
+            var stack_bits: [4096]u8 = undefined;
+            var heap_bits: ?Bitfield = null;
+            defer if (heap_bits) |*pieces| pieces.deinit(self.allocator);
+            const bits: []u8 = if (byte_len <= stack_bits.len)
+                stack_bits[0..byte_len]
+            else blk: {
+                heap_bits = Bitfield.init(self.allocator, self.piece_count) catch {
+                    _ = self.savePatchOk(.{ .needs_recheck = true });
+                    self.doubt_dirty = true;
+                    return;
+                };
+                break :blk heap_bits.?.bits;
+            };
+            @memset(bits, 0);
+            if (self.unverified_pieces) |old| @memcpy(bits, old.bits);
+            for (pending) |piece| {
+                if (piece >= self.piece_count) continue;
+                const byte_index: usize = @intCast(piece / 8);
+                const bit_index: u3 = @intCast(7 - (piece % 8));
+                bits[byte_index] |= @as(u8, 1) << bit_index;
+            }
+
+            // A live check that runs was saved when it began.
+            const needs_recheck = self.startup_recheck_requested;
+            if (!self.savePatchOk(.{
+                .needs_recheck = if (needs_recheck) true else null,
+                .unverified_pieces = bits,
+            })) {
+                self.doubt_dirty = true;
                 return;
             }
             self.doubt_saved = true;
-            // A live check that runs was saved when it began.
-            const needs_recheck: ?bool = if (self.startup_recheck_requested) true else null;
-            var pieces = Bitfield.init(self.allocator, self.piece_count) catch {
-                self.savePatch(.{ .needs_recheck = true });
-                return;
-            };
-            defer pieces.deinit(self.allocator);
-            if (self.unverified_pieces) |old| @memcpy(pieces.bits, old.bits);
-            for (pending) |piece| pieces.set(piece) catch {};
-            self.savePatch(.{ .needs_recheck = needs_recheck, .unverified_pieces = pieces.bits });
+            self.doubt_dirty = false;
+            self.saved_doubt_tid = tid;
+            self.saved_doubt_pending_gen = pending_gen;
+            self.saved_doubt_needs_recheck = needs_recheck;
         }
 
         /// A recheck may have found a piece broken since it was written.
@@ -4541,6 +4617,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             if (!self.save(.{ .pieces_added = .{ .info_hash = self.info_hash, .pieces = finished.items } })) return;
             const doubt = if (self.unverified_pieces) |*doubt| doubt else return;
             for (pieces) |piece| doubt.clear(piece);
+            self.doubt_dirty = true;
             if (doubt.count == 0) {
                 doubt.deinit(self.allocator);
                 self.unverified_pieces = null;
@@ -5370,4 +5447,245 @@ test "effective tracker URLs switch to private torrent metadata without keeping 
     try std.testing.expectEqual(@as(u32, 0), session.effectiveTrackerTier(0));
     try std.testing.expectEqual(@as(u32, 1), session.effectiveTrackerTier(1));
     try std.testing.expectEqual(original, session.effectiveTrackerSourceHash().?);
+}
+
+const DoubtTest = struct {
+    const SimIO = @import("../io/sim_io.zig").SimIO;
+    const SimLoop = event_loop_mod.EventLoopOf(SimIO);
+    const SimSession = TorrentSessionOf(SimIO);
+
+    allocator: std.mem.Allocator,
+    tmp: fs.TmpDir,
+    db_path: [:0]const u8,
+    writer: *TorrentStoreWriter,
+    loop: SimLoop,
+    session: SimSession,
+    tid: TorrentId,
+    info_hash: [20]u8,
+
+    fn init(self: *DoubtTest, piece_count: u32) !void {
+        const allocator = std.testing.allocator;
+        self.allocator = allocator;
+        self.tmp = fs.tmpDir(.{});
+        errdefer self.tmp.cleanup();
+        self.db_path = try std.fmt.allocPrintSentinel(allocator, ".zig-cache/tmp/{s}/resume.db", .{self.tmp.sub_path}, 0);
+        errdefer allocator.free(self.db_path);
+        self.info_hash = @splat(1);
+        var store = try torrent_store.TorrentStore.open(self.db_path);
+        errdefer store.close();
+        try store.apply(&.{.{ .add = .{ .torrent = .{
+            .info_hash = self.info_hash,
+            .source = .{ .magnet = "magnet:?xt=urn:btih:0101010101010101010101010101010101010101" },
+            .name = "doubt",
+            .save_path = "/tmp",
+            .added_on = 0,
+        } } }});
+        self.writer = try TorrentStoreWriter.create(allocator, store, .{});
+        errdefer _ = self.writer.destroy();
+        self.loop = try SimLoop.initBareWithIO(allocator, try SimIO.init(allocator, .{}), 0);
+        errdefer self.loop.deinit();
+        self.tid = try self.loop.addTorrentContext(.{
+            .shared_fds = &.{},
+            .info_hash = self.info_hash,
+            .peer_id = @splat(2),
+        });
+        const save_path = try allocator.dupe(u8, "/tmp");
+        errdefer allocator.free(save_path);
+        const name = try allocator.dupe(u8, "doubt");
+        errdefer allocator.free(name);
+        self.session = .{
+            .allocator = allocator,
+            .torrent_bytes = "",
+            .save_path = save_path,
+            .info_hash = self.info_hash,
+            .info_hash_hex = std.fmt.bytesToHex(self.info_hash, .lower),
+            .name = name,
+            .total_size = 0,
+            .piece_count = piece_count,
+            .added_on = 0,
+            .peer_id = @splat(2),
+            .tracker_key = @splat(0),
+            .shared_event_loop = &self.loop,
+            .torrent_id_in_shared = self.tid,
+            .store_writer = self.writer,
+            .stored = true,
+        };
+    }
+
+    fn deinit(self: *DoubtTest) void {
+        self.session.deinit();
+        std.debug.assert(self.writer.destroy() == 0);
+        self.loop.deinit();
+        self.allocator.free(self.db_path);
+        self.tmp.cleanup();
+    }
+
+    fn saved(self: *DoubtTest, arena: std.mem.Allocator) !torrent_store.Torrent {
+        self.writer.flush();
+        var store = try torrent_store.TorrentStore.open(self.db_path);
+        defer store.close();
+        return try store.load(arena, self.info_hash);
+    }
+
+    fn expectSavedDoubt(self: *DoubtTest, piece_count: u32, pieces: []const u32) !void {
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const row = try self.saved(arena.allocator());
+        var expected = try Bitfield.init(self.allocator, piece_count);
+        defer expected.deinit(self.allocator);
+        for (pieces) |piece| try expected.set(piece);
+        try std.testing.expectEqualSlices(u8, expected.bits, row.unverified_pieces);
+    }
+
+    fn expectDoubtCleared(self: *DoubtTest) !void {
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const row = try self.saved(arena.allocator());
+        try std.testing.expectEqual(@as(usize, 0), row.unverified_pieces.len);
+    }
+
+    fn drainPending(self: *DoubtTest) void {
+        self.loop.data_files.limit = 1;
+        self.loop.submitTorrentSync(self.tid, true);
+        self.loop.data_files.limit = 0;
+    }
+};
+
+test "saveDoubt saves only when the pieces in doubt change" {
+    var h: DoubtTest = undefined;
+    try h.init(40);
+    defer h.deinit();
+
+    try h.loop.markPieceAwaitingDurability(h.tid, 2);
+    try h.loop.markPieceAwaitingDurability(h.tid, 9);
+    h.session.saveDoubt();
+    try std.testing.expectEqual(@as(u64, 1), h.writer.submitted);
+    try h.expectSavedDoubt(40, &.{ 2, 9 });
+    try std.testing.expect(h.session.doubt_saved);
+    try std.testing.expect(!h.session.doubt_dirty);
+
+    for (0..5) |_| h.session.saveDoubt();
+    h.session.persistNewCompletions();
+    try std.testing.expectEqual(@as(u64, 1), h.writer.submitted);
+
+    try h.loop.markPieceAwaitingDurability(h.tid, 0);
+    h.session.saveDoubt();
+    try std.testing.expectEqual(@as(u64, 2), h.writer.submitted);
+    try h.expectSavedDoubt(40, &.{ 0, 2, 9 });
+
+    h.drainPending();
+    try std.testing.expectEqual(@as(usize, 0), h.loop.getTorrentContext(h.tid).?.pending_resume_durability.items.len);
+    h.session.saveDoubt();
+    try std.testing.expectEqual(@as(u64, 3), h.writer.submitted);
+    try h.expectDoubtCleared();
+    try std.testing.expect(!h.session.doubt_saved);
+
+    h.session.saveDoubt();
+    try std.testing.expectEqual(@as(u64, 3), h.writer.submitted);
+}
+
+test "saveDoubt saves unverified pieces, recheck flag and torrent changes" {
+    var h: DoubtTest = undefined;
+    try h.init(40);
+    defer h.deinit();
+
+    h.session.noteUnverified(&.{3});
+    h.session.saveDoubt();
+    try std.testing.expectEqual(@as(u64, 1), h.writer.submitted);
+    try h.expectSavedDoubt(40, &.{3});
+
+    // Adding to the same bitfield must also mark it dirty.
+    h.session.noteUnverified(&.{7});
+    h.session.saveDoubt();
+    try std.testing.expectEqual(@as(u64, 2), h.writer.submitted);
+    try h.expectSavedDoubt(40, &.{ 3, 7 });
+
+    h.session.startup_recheck_requested = true;
+    h.session.doubt_dirty = true;
+    h.session.saveDoubt();
+    try std.testing.expectEqual(@as(u64, 3), h.writer.submitted);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expect((try h.saved(arena.allocator())).needs_recheck);
+    try h.expectSavedDoubt(40, &.{ 3, 7 });
+
+    h.session.startup_recheck_requested = false;
+    h.session.doubt_dirty = true;
+    h.session.saveDoubt();
+    try std.testing.expectEqual(@as(u64, 4), h.writer.submitted);
+    try h.expectSavedDoubt(40, &.{ 3, 7 });
+
+    // Changing the event-loop torrent id saves the same bits again.
+    h.session.torrent_id_in_shared = null;
+    h.session.saveDoubt();
+    try std.testing.expectEqual(@as(u64, 5), h.writer.submitted);
+    try h.expectSavedDoubt(40, &.{ 3, 7 });
+
+    // Clearing the unverified pieces saves the empty blob once.
+    if (h.session.unverified_pieces) |*up| up.deinit(h.allocator);
+    h.session.unverified_pieces = null;
+    h.session.doubt_dirty = true;
+    h.session.saveDoubt();
+    try std.testing.expectEqual(@as(u64, 6), h.writer.submitted);
+    try h.expectDoubtCleared();
+    h.session.saveDoubt();
+    try std.testing.expectEqual(@as(u64, 6), h.writer.submitted);
+}
+
+test "saveDoubt retries after the resume writer rejects a change" {
+    const QuietLog = struct {
+        fn send(_: *anyopaque, _: @import("logging").Level, _: @import("logging").Encoded) void {}
+    };
+    var quiet_context: u8 = 0;
+    @import("logging").configure(.{ .level = .@"error" }, .{ .context = &quiet_context, .send = QuietLog.send });
+    defer @import("logging").configure(.{}, null);
+
+    var h: DoubtTest = undefined;
+    try h.init(40);
+    defer h.deinit();
+    try h.loop.markPieceAwaitingDurability(h.tid, 5);
+
+    h.writer.options.backlog_bytes_max = 0;
+    h.session.saveDoubt();
+    try std.testing.expectEqual(@as(u64, 0), h.writer.submitted);
+    try std.testing.expect(h.session.doubt_dirty);
+    try std.testing.expect(!h.session.doubt_saved);
+
+    h.writer.options.backlog_bytes_max = 256 * 1024 * 1024;
+    h.session.saveDoubt();
+    try std.testing.expectEqual(@as(u64, 1), h.writer.submitted);
+    try std.testing.expect(!h.session.doubt_dirty);
+    try std.testing.expect(h.session.doubt_saved);
+    try h.expectSavedDoubt(40, &.{5});
+
+    h.writer.options.backlog_bytes_max = 0;
+    h.drainPending();
+    h.session.saveDoubt();
+    try std.testing.expectEqual(@as(u64, 1), h.writer.submitted);
+    try std.testing.expect(h.session.doubt_dirty);
+    try std.testing.expect(h.session.doubt_saved);
+
+    h.writer.options.backlog_bytes_max = 256 * 1024 * 1024;
+    h.session.saveDoubt();
+    try std.testing.expectEqual(@as(u64, 2), h.writer.submitted);
+    try std.testing.expect(!h.session.doubt_dirty);
+    try std.testing.expect(!h.session.doubt_saved);
+    try h.expectDoubtCleared();
+}
+
+test "saveDoubt stack and heap bitfields match Bitfield.set" {
+    const Case = struct { pieces: u32, pending: []const u32 };
+    for ([_]Case{
+        .{ .pieces = 40, .pending = &.{ 0, 7, 8, 39 } },
+        .{ .pieces = 32768, .pending = &.{ 0, 7, 32767 } },
+        .{ .pieces = 32769, .pending = &.{ 0, 1, 7, 32767, 32768 } },
+    }) |case| {
+        var h: DoubtTest = undefined;
+        try h.init(case.pieces);
+        defer h.deinit();
+        for (case.pending) |piece| try h.loop.markPieceAwaitingDurability(h.tid, piece);
+        h.session.saveDoubt();
+        try std.testing.expectEqual(@as(u64, 1), h.writer.submitted);
+        try h.expectSavedDoubt(case.pieces, case.pending);
+    }
 }

@@ -367,6 +367,9 @@ pub const TorrentContext = struct {
     /// Piece completions whose writes have reached write CQEs but have
     /// not yet been covered by a successful per-torrent fsync sweep.
     pending_resume_durability: std.ArrayList(u32) = std.ArrayList(u32).empty,
+    /// Bumped whenever `pending_resume_durability` changes, so the session
+    /// can skip saving an unchanged doubt bitfield.
+    pending_resume_gen: u64 = 0,
     /// Piece completions covered by a successful fsync sweep and ready
     /// for the session's background resume writer to queue to SQLite.
     durable_resume_pieces: std.ArrayList(u32) = std.ArrayList(u32).empty,

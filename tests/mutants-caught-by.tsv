@@ -637,6 +637,7 @@ restored-magnet-name-lost	tests.all	restore_test.test.magnet links come back, an
 restored-magnet-without-dht	tests.all	magnet_test.test.a magnet link without trackers waits for peers from the user or the DHT
 restored-torrent-queued-twice	src.root	daemon.queue_manager.test.a torrent that is restored after a restart has one place in the queue
 resume-before-fsync	tests.all	disk_failure_test.test.pieces covered by a failed fsync are not trusted after resume
+resume-doubt-ignores-pending-generation	src.root	daemon.torrent_session.test.saveDoubt saves only when the pieces in doubt change
 resume-durable-on-fsync-error	tests.all	disk_failure_test.test.pieces covered by a failed fsync are not trusted after resume
 resume-forgets-a-move	tests.all	restore_test.test.the next start does not repeat a move that was given up
 ring-for-each-start	tests.all	restore_test.test.many torrents come back a few at a time and in the order of the queue

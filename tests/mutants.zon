@@ -4092,8 +4092,8 @@
     .{
         .name = "recheck-keeps-pieces-unchecked",
         .file = "src/daemon/torrent_session.zig",
-        .old = "            self.doubt_saved = false;\n            self.forgetUnchecked();\n",
-        .new = "            self.doubt_saved = false;\n",
+        .old = "            self.doubt_dirty = true;\n            self.forgetUnchecked();\n",
+        .new = "            self.doubt_dirty = true;\n",
     },
     .{
         .name = "unchecked-pieces-not-saved",
@@ -5762,5 +5762,11 @@
         .file = "src/storage/delete_job.zig",
         .old = "if (self.io_pending or self.event_stage == prev_stage) return;",
         .new = "_ = prev_stage; return;",
+    },
+    .{
+        .name = "resume-doubt-ignores-pending-generation",
+        .file = "src/daemon/torrent_session.zig",
+        .old = "                self.saved_doubt_pending_gen == pending_gen and\n",
+        .new = "",
     },
 }

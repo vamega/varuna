@@ -458,6 +458,7 @@ pub fn TorrentRestorerOf(comptime IO: type) type {
             session.startup_recheck_requested = saved.needs_recheck;
             session.bypass_page_cache = saved.mustBypassPageCache();
             session.doubt_saved = saved.needs_recheck or saved.unverified_pieces.len > 0;
+            session.doubt_dirty = true;
             if (saved.error_message.len > 0) {
                 session.error_message = try allocator.dupe(u8, saved.error_message);
                 session.state = .@"error";
@@ -494,15 +495,18 @@ pub fn TorrentRestorerOf(comptime IO: type) type {
                 // A list of the wrong length says nothing about single pieces.
                 if (saved.unverified_pieces.len != Bitfield.byteCount(session.piece_count)) {
                     session.startup_recheck_requested = true;
+                    session.doubt_dirty = true;
                 } else {
                     session.unverified_pieces = try Bitfield.init(self.allocator, session.piece_count);
                     session.unverified_pieces.?.importBitfield(saved.unverified_pieces);
+                    session.doubt_dirty = true;
                 }
             }
 
             if (saved.unchecked_pieces.len > 0) {
                 if (saved.unchecked_pieces.len != Bitfield.byteCount(session.piece_count)) {
                     session.startup_recheck_requested = true;
+                    session.doubt_dirty = true;
                 } else {
                     session.unchecked = .{ .pieces = try Bitfield.init(self.allocator, session.piece_count) };
                     session.unchecked.?.pieces.importBitfield(saved.unchecked_pieces);
