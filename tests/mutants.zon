@@ -5811,4 +5811,10 @@
         .old = "                cache.dropJob(job);\n                if (self.blocks == null) _ = cache.buildAndCache(self.file_index, self.hashes) catch {};\n                return;",
         .new = "                return;",
     },
+    .{
+        .name = "seed-queued-response-waits-for-idle-timeout",
+        .file = "src/io/event_loop.zig",
+        .old = "            seed_handler.flushQueuedResponses(self);\n\n            // Block on the io_interface ring",
+        .new = "            // Block on the io_interface ring",
+    },
 }

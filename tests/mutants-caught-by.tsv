@@ -666,6 +666,7 @@ scrape-with-trackers-off	src.root	daemon.session_manager.test.torrents that are 
 scrape-word-in-the-query	src.root	tracker.scrape.test.a slash in the query does not hide the word to replace
 second-copy-of-piece-is-used	src.root	torrent.piece_tracker.test.a claimed piece is not claimed again
 seed-announces-completed	tests.all	restore_test.test.a seed that comes back tells its tracker that it started, not that it completed
+seed-queued-response-waits-for-idle-timeout	src.root	io.seed_handler.test.a completed skip_checking check sends its block before the loop waits
 seeding-time-includes-stops	tests.all	restore_test.test.seeding time excludes pauses, checks and downtime when enforcing a limit
 send-has-too-many-parts	src.root	io.seed_handler.test.one send has no more parts than the kernel takes
 sequential-skips-for-good	src.root	torrent.piece_tracker.test.sequential claim matches the scalar reference with masks, peers, and hints
