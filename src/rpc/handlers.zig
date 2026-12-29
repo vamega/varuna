@@ -1919,12 +1919,11 @@ pub fn ApiHandlerOf(comptime IO: type) type {
         /// An empty or relative path, or one whose filesystem cannot be read,
         /// is -1, as in qBittorrent 5.3.2.
         fn handleFreeSpaceAtPath(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
-            _ = self;
             const path = params.get("path") orelse
                 return .{ .status = 400, .body = "Missing required parameters: path", .content_type = "text/plain" };
             const disk_space = @import("../storage/disk_space.zig");
             const free: i64 = if (path.len > 0)
-                if (disk_space.available(path)) |bytes| std.math.cast(i64, bytes) orelse -1 else -1
+                if (disk_space.availableWithin(self.session_manager.roots, path)) |bytes| std.math.cast(i64, bytes) orelse -1 else -1
             else
                 -1;
             const body = std.fmt.allocPrint(allocator, "{d}", .{free}) catch |err|

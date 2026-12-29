@@ -549,6 +549,10 @@ test "allowed roots reject out-of-policy API paths before changing settings or s
         defer freeBody(response);
         try std.testing.expectEqual(403, response.status);
     }
+    const outside_space = ctx.handle("GET", "/api/v2/app/getFreeSpaceAtPath?path=/outside", "");
+    defer freeBody(outside_space);
+    try std.testing.expectEqual(@as(u16, 200), outside_space.status);
+    try std.testing.expectEqualStrings("-1", outside_space.body);
     try std.testing.expectEqualStrings("/data", ctx.sm.default_save_path);
     try std.testing.expectEqualStrings("", ctx.sm.temp_path);
     try std.testing.expectEqual(0, ctx.sm.move_jobs.count());
