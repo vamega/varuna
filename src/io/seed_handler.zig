@@ -4,6 +4,7 @@ const log = @import("logging").scoped(.seed_handler);
 const storage = @import("../storage/root.zig");
 const EventLoop = @import("event_loop.zig").EventLoop;
 const buffer_pools = @import("buffer_pools.zig");
+const disk_io = @import("disk_io.zig");
 const PieceBuffer = buffer_pools.PieceBuffer;
 const VectoredSendState = buffer_pools.VectoredSendState;
 const BlockRequest = @import("types.zig").BlockRequest;
@@ -643,6 +644,7 @@ fn serveBlockWithCharge(self: anytype, slot: u16, request: BlockRequest, charge_
             .torrent_id = peer.torrent_id,
             .piece_index = piece_index,
             .file_index = span.file_index,
+            .device = disk_io.deviceForFile(self, tc, span.file_index),
             .fd = fd,
             .offset = span.file_offset,
             .data = .{ .read = piece_buffer.buf[span.piece_offset..][0..span.length] },

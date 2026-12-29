@@ -8,6 +8,14 @@
 - `SimIO` gained `fsync_latency_ns`, global `uncancellable_disk`, and per-fd `setUncancellable`; an uncancellable cancel returns an unsuccessful cancel result without performing, expediting, removing, or inline-delivering the target.
 - Tests cover the watchdog state machine, data-file eviction timeout, sync/LastSync timeout durability suppression, same-`st_dev` sibling propagation, seeding read buffer pinning, startup recheck timeout versus unrelated torrent id 0, and retired-store isolation. Added four mutants (`disk-timeout-releases-on-cancel-cqe`, `disk-timeout-accepts-late-success`, `disk-timeout-reuses-before-cancel-returns`, `disk-timeout-sync-publishes-durable`) and updated stale mutant patterns. Two restore tests that intentionally jump the simulated clock by 120 s over real I/O raise the watchdog deadline for their time-travel setup.
 
+## Adversarial review fixes
+- Arm `watchdog.watch` before every watched `io.<op>` submission with `rollbackSubmit` on submit failure, and publish eviction state before submission so inline callbacks cannot observe stale fields.
+- Snapshot `device: ?u64` on each recheck `ReadOp` and `DiskOp` while the session slices are alive; timeout propagation uses the snapshot after `destroy`/detach.
+- Reserve `ending_rechecks` capacity before starting a recheck and fail store retirement closed while `untracked_ending_rechecks > 0`.
+- Track `cancel_submitted` to prevent duplicate cancels when an inline cancel completes inside `on_timeout`; track `timed_out_changes` so quarantined eviction flushes do not starve healthy pool files.
+- Finalize a waiting `LastSync` immediately with `failed = true` after a fatal earlier-sweep error instead of submitting another fsync onto a failed disk.
+- Reworked `disk-timeout-sync-publishes-durable` to bypass only the timeout guards, and confirmed it is caught by `periodic sync watchdog timeout never publishes durable pieces`.
+
 ## What was learned
 - Expiration must be sequenced before blocking I/O, but existing tests that simulate long wall-clock jumps with real kernel I/O need an explicit larger watchdog deadline; a real `io_uring` CQE may not have been dispatched yet even when the filesystem work finished.
 - `data_files` must own the watch activation inside `Request.start`: watching a queued waiter would arm a deadline before any kernel loan exists. Keeping the `Watch` node in caller/request-stable memory avoids per-op heap allocation and timer SQEs.

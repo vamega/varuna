@@ -75,6 +75,7 @@ pub fn Pool(comptime IO: type) type {
             node: std.DoublyLinkedList.Node = .{},
             c: ifc.Completion = .{},
             watch: disk_deadline.Watch = .{},
+            timeout_counted: bool = false,
             info: linux.Statx = undefined,
         };
 
@@ -87,6 +88,9 @@ pub fn Pool(comptime IO: type) type {
         count: usize = 0,
         peak: usize = 0,
         changes: usize = 0,
+        /// Changes whose physical callback is already timed out and quarantined.
+        /// Admission gates on the remaining active changes.
+        timed_out_changes: usize = 0,
         hits: u64 = 0,
         opens: u64 = 0,
         evictions: u64 = 0,
@@ -106,6 +110,10 @@ pub fn Pool(comptime IO: type) type {
 
         pub fn init(allocator: Allocator, io: *IO, limit: usize) Self {
             return .{ .allocator = allocator, .io = io, .limit = limit };
+        }
+
+        fn activeChanges(self: *const Self) usize {
+            return self.changes -| self.timed_out_changes;
         }
 
         fn entry(self: *Self, key: Key) *Entry {
@@ -181,10 +189,10 @@ pub fn Pool(comptime IO: type) type {
                     return h.fd;
                 }
             } else if (e.waiters == null) {
-                if (self.count < self.limit and self.changes < max_changes and self.cold == null) {
+                if (self.count < self.limit and self.activeChanges() < max_changes and self.cold == null) {
                     try self.open(key);
                 } else {
-                    if (self.changes == 0) if (self.idle.first) |node| try self.evict(@fieldParentPtr("node", node));
+                    if (self.activeChanges() == 0) if (self.idle.first) |node| try self.evict(@fieldParentPtr("node", node));
                     self.enqueue(key);
                 }
             }
@@ -248,22 +256,43 @@ pub fn Pool(comptime IO: type) type {
             std.debug.assert(h.phase == .ready and h.pins == 0);
             h.c = .{};
             const slot_entry = self.entry(h.key);
-            if (h.dirty and slot_entry.failed == null) {
-                if (self.watchdog) |watchdog| {
-                    const clock = self.clock orelse @panic("data_files watchdog without clock");
-                    try self.io.fsync(.{ .fd = h.fd, .datasync = true }, &h.c, &h.watch, Watchdog.onTargetDone);
-                    watchdog.watch(&h.watch, &h.c, h, onChange, h, evictTimeout, clock.monotonicMs());
-                } else {
-                    try self.io.fsync(.{ .fd = h.fd, .datasync = true }, &h.c, h, onChange);
-                }
-                h.phase = .flushing;
-            } else {
-                try self.io.close(.{ .fd = h.fd }, &h.c, h, onChange);
-                h.phase = .closing;
-            }
+            const flush = h.dirty and slot_entry.failed == null;
+            // Publish the new state before submitting: a backend may invoke
+            // the callback inline inside the submit call.
+            h.phase = if (flush) .flushing else .closing;
             self.idle.remove(&h.node);
             if (!slot_entry.retiring) self.evictions += 1;
             self.changes += 1;
+            const rollback = struct {
+                fn call(pool: *Self, handle: *Handle, counted: bool) void {
+                    pool.changes -= 1;
+                    if (counted) pool.evictions -= 1;
+                    handle.phase = .ready;
+                    pool.idle.prepend(&handle.node);
+                }
+            }.call;
+            const counted = !slot_entry.retiring;
+            if (flush) {
+                if (self.watchdog) |watchdog| {
+                    const clock = self.clock orelse @panic("data_files watchdog without clock");
+                    watchdog.watch(&h.watch, &h.c, h, onChange, h, evictTimeout, clock.monotonicMs());
+                    errdefer watchdog.rollbackSubmit(&h.watch);
+                    self.io.fsync(.{ .fd = h.fd, .datasync = true }, &h.c, &h.watch, Watchdog.onTargetDone) catch |err| {
+                        rollback(self, h, counted);
+                        return err;
+                    };
+                } else {
+                    self.io.fsync(.{ .fd = h.fd, .datasync = true }, &h.c, h, onChange) catch |err| {
+                        rollback(self, h, counted);
+                        return err;
+                    };
+                }
+            } else {
+                self.io.close(.{ .fd = h.fd }, &h.c, h, onChange) catch |err| {
+                    rollback(self, h, counted);
+                    return err;
+                };
+            }
         }
 
         fn evictTimeout(userdata: ?*anyopaque) void {
@@ -271,6 +300,10 @@ pub fn Pool(comptime IO: type) type {
             const self = h.pool;
             const slot_entry = self.entry(h.key);
             slot_entry.failed = error.DiskIoTimeout;
+            if (!h.timeout_counted) {
+                h.timeout_counted = true;
+                self.timed_out_changes += 1;
+            }
             log.warn("data file eviction sync timed out", .{ .path = slot_entry.path });
             if (self.on_device_timeout) |cb| cb(self.device_timeout_context, slot_entry.identity.device);
         }
@@ -307,10 +340,10 @@ pub fn Pool(comptime IO: type) type {
             if (self.limit == 0 or self.pumping) return;
             self.pumping = true;
             defer self.pumping = false;
-            while (self.changes < max_changes) {
+            while (self.activeChanges() < max_changes) {
                 if (self.idle.first) |node| {
                     const h: *Handle = @fieldParentPtr("node", node);
-                    if (self.entry(h.key).retiring or self.entry(h.key).failed != null or self.entry(h.key).waiters != null or (self.cold != null and self.count >= self.limit and self.changes == 0)) {
+                    if (self.entry(h.key).retiring or self.entry(h.key).failed != null or self.entry(h.key).waiters != null or (self.cold != null and self.count >= self.limit and self.activeChanges() == 0)) {
                         self.evict(h) catch return;
                         continue;
                     }
@@ -356,6 +389,11 @@ pub fn Pool(comptime IO: type) type {
             const self = h.pool;
             const key = h.key;
             self.changes -= 1;
+            if (h.timeout_counted) {
+                h.timeout_counted = false;
+                std.debug.assert(self.timed_out_changes > 0);
+                self.timed_out_changes -= 1;
+            }
             defer self.pump();
             switch (h.phase) {
                 .opening => {
@@ -447,7 +485,6 @@ pub fn Pool(comptime IO: type) type {
                         var real = args;
                         real.fd = fd;
                         if (r.watchdog) |watchdog| {
-                            try @field(IO, @tagName(tag))(r.pool.io, real, r.completion, r.watch.?, Watchdog.onTargetDone);
                             watchdog.watch(
                                 r.watch.?,
                                 r.completion,
@@ -457,6 +494,8 @@ pub fn Pool(comptime IO: type) type {
                                 r.timeout_cb.?,
                                 r.clock.?.monotonicMs(),
                             );
+                            errdefer watchdog.rollbackSubmit(r.watch.?);
+                            try @field(IO, @tagName(tag))(r.pool.io, real, r.completion, r.watch.?, Watchdog.onTargetDone);
                         } else {
                             try @field(IO, @tagName(tag))(r.pool.io, real, r.completion, r, done);
                         }
@@ -561,8 +600,9 @@ pub fn Pool(comptime IO: type) type {
             if (key >= -1) {
                 switch (op) {
                     inline else => |args, tag| {
-                        try @field(IO, @tagName(tag))(io, args, c, watch, Watchdog.onTargetDone);
                         watchdog.watch(watch, c, ud, cb, timeout_ud, timeout_cb, clock.monotonicMs());
+                        errdefer watchdog.rollbackSubmit(watch);
+                        try @field(IO, @tagName(tag))(io, args, c, watch, Watchdog.onTargetDone);
                     },
                 }
                 return;
@@ -870,6 +910,155 @@ test "data file pool eviction fsync timeout fails the device and keeps dirty sta
 
     try testing.expectEqual(0, try (try reader.wait(&io)).read);
     try Trial.finish(&pool, &.{ a, b });
+}
+
+test "data file pool arms watchdog before inline completion during submission" {
+    const InlineIO = struct {
+        const Self = @This();
+        fail_next: bool = false,
+
+        fn read(self: *Self, op: ifc.ReadOp, c: *ifc.Completion, ud: ?*anyopaque, cb: ifc.Callback) !void {
+            if (self.fail_next) {
+                self.fail_next = false;
+                return error.SubmissionQueueFull;
+            }
+            c.op = .{ .read = op };
+            _ = cb(ud, c, .{ .read = @as(anyerror!usize, op.buf.len) });
+        }
+
+        fn write(_: *Self, _: ifc.WriteOp, _: *ifc.Completion, _: ?*anyopaque, _: ifc.Callback) !void {
+            return error.UnexpectedWrite;
+        }
+
+        fn fsync(_: *Self, _: ifc.FsyncOp, _: *ifc.Completion, _: ?*anyopaque, _: ifc.Callback) !void {
+            return error.UnexpectedFsync;
+        }
+
+        fn fallocate(_: *Self, _: ifc.FallocateOp, _: *ifc.Completion, _: ?*anyopaque, _: ifc.Callback) !void {
+            return error.UnexpectedFallocate;
+        }
+
+        fn openat(_: *Self, _: anytype, _: *ifc.Completion, _: ?*anyopaque, _: ifc.Callback) !void {
+            return error.UnexpectedOpen;
+        }
+
+        fn close(_: *Self, _: ifc.CloseOp, _: *ifc.Completion, _: ?*anyopaque, _: ifc.Callback) !void {
+            return error.UnexpectedClose;
+        }
+
+        fn statx(_: *Self, _: anytype, _: *ifc.Completion, _: ?*anyopaque, _: ifc.Callback) !void {
+            return error.UnexpectedStatx;
+        }
+    };
+    const NoTimeout = struct {
+        fn call(_: ?*anyopaque) void {}
+    };
+    var io: InlineIO = .{};
+    var pool: Pool(InlineIO) = .{};
+    var watchdog: disk_deadline.WatchdogOf(InlineIO) = .{ .timeout_ms = 1_000 };
+    const clock = @import("clock.zig").Clock.simAtMs(0);
+    var buf = [4]u8{ 1, 2, 3, 4 };
+    var completion: ifc.Completion = .{};
+    var watch: disk_deadline.Watch = .{};
+    var trial: Trial = .{};
+    try pool.submitWatched(
+        &io,
+        .{ .read = .{ .fd = 5, .offset = 0, .buf = &buf } },
+        &completion,
+        &trial,
+        Trial.done,
+        &watch,
+        &watchdog,
+        &trial,
+        NoTimeout.call,
+        &clock,
+    );
+    try testing.expectEqual(@as(usize, 4), try trial.result.?.read);
+    try testing.expectEqual(@as(usize, 0), watchdog.active_count);
+    try testing.expect(watch.delivered);
+    try testing.expect(!watch.target_pending);
+
+    io.fail_next = true;
+    var failed_completion: ifc.Completion = .{};
+    var failed_watch: disk_deadline.Watch = .{};
+    var failed_trial: Trial = .{};
+    try testing.expectError(error.SubmissionQueueFull, pool.submitWatched(
+        &io,
+        .{ .read = .{ .fd = 5, .offset = 0, .buf = &buf } },
+        &failed_completion,
+        &failed_trial,
+        Trial.done,
+        &failed_watch,
+        &watchdog,
+        &failed_trial,
+        NoTimeout.call,
+        &clock,
+    ));
+    try testing.expectEqual(@as(usize, 0), watchdog.active_count);
+    try testing.expectEqual(@as(?i64, null), watchdog.nextDeadlineMs());
+    try testing.expect(!failed_watch.target_pending);
+    try testing.expect(failed_trial.result == null);
+}
+
+test "a hung eviction on one file does not starve healthy files in the pool" {
+    const IgnoreDevice = struct {
+        fn call(_: ?*anyopaque, _: u64) void {}
+    };
+    var io = try SimIO.init(testing.allocator, .{
+        .hostility = .none,
+        .faults = .{
+            .fsync_latency_ns = 10 * std.time.ns_per_s,
+            .uncancellable_disk = true,
+        },
+    });
+    defer io.deinit();
+    var pool = Pool(SimIO).init(testing.allocator, &io, 2);
+    const a = try pool.add("/a", try Trial.make(&io, "/a"));
+    const b = try pool.add("/b", try Trial.make(&io, "/b"));
+    const c = try pool.add("/c", try Trial.make(&io, "/c"));
+
+    var clock = @import("clock.zig").Clock.simAtMs(1_000);
+    var watchdog: disk_deadline.WatchdogOf(SimIO) = .{ .timeout_ms = 1_000 };
+    pool.watchdog = &watchdog;
+    pool.clock = &clock;
+    pool.device_timeout_context = null;
+    pool.on_device_timeout = IgnoreDevice.call;
+
+    var write_a: Trial = .{};
+    try pool.submit(&io, .{ .write = .{ .fd = a, .offset = 0, .buf = "a" } }, &write_a.completion, &write_a, Trial.done);
+    try testing.expectEqual(@as(usize, 1), try (try write_a.wait(&io)).write);
+    var write_b: Trial = .{};
+    try pool.submit(&io, .{ .write = .{ .fd = b, .offset = 0, .buf = "b" } }, &write_b.completion, &write_b, Trial.done);
+    try testing.expectEqual(@as(usize, 1), try (try write_b.wait(&io)).write);
+
+    var read_c: Trial = .{};
+    var buf: [1]u8 = undefined;
+    try pool.submit(&io, .{ .read = .{ .fd = c, .offset = 0, .buf = &buf } }, &read_c.completion, &read_c, Trial.done);
+    try testing.expectEqual(@as(usize, 1), watchdog.active_count);
+    try testing.expect(pool.entry(a).resident.?.phase == .flushing);
+
+    watchdog.expire(&io, 2_000);
+    try testing.expectEqual(@as(usize, 1), pool.timed_out_changes);
+    try testing.expectEqual(@as(usize, 1), pool.changes);
+    try testing.expectEqual(@as(usize, 1), watchdog.expired_pending);
+
+    // New operations on healthy files complete at once while A stays hung.
+    io.config.faults.fsync_latency_ns = 0;
+    for (0..64) |_| {
+        if (read_c.result != null) break;
+        pool.pump();
+        try io.tick(0);
+    }
+    try testing.expect(read_c.result != null);
+    try testing.expectEqual(@as(usize, 0), try read_c.result.?.read);
+    try testing.expectEqual(@as(usize, 1), watchdog.expired_pending);
+    try testing.expect(pool.entry(a).resident.?.phase == .flushing);
+
+    // Release the hung target and retire everything.
+    try io.advance(10 * std.time.ns_per_s);
+    try testing.expectEqual(@as(usize, 0), watchdog.expired_pending);
+    try testing.expect(pool.needsSync(a));
+    try Trial.finish(&pool, &.{ a, b, c });
 }
 
 test "data file callback can reuse its request and a failed pin gives it back" {

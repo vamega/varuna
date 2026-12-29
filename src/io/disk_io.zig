@@ -30,6 +30,8 @@ pub fn DiskOpOf(comptime EL: type) type {
         torrent_id: TorrentId,
         piece_index: u32,
         file_index: u32,
+        /// Device identity snapshotted at creation while the session was alive.
+        device: ?u64 = null,
         fd: posix.fd_t,
         /// See `WriteOp`.
         may_lack_space: bool = false,
@@ -99,9 +101,8 @@ pub fn DiskOpOf(comptime EL: type) type {
             result catch |err| self.onError(err);
         }
 
-        fn onTimeout(userdata: ?*anyopaque) void {
-            const self: *Self = @ptrCast(@alignCast(userdata.?));
-            failTorrent(self.el, self.torrent_id, .{
+        fn failTimeout(self: *Self) void {
+            const failure: Failure = .{
                 .operation = switch (self.data) {
                     .read => .read,
                     .write => .write,
@@ -110,7 +111,17 @@ pub fn DiskOpOf(comptime EL: type) type {
                 .file_index = self.file_index,
                 .piece_index = self.piece_index,
                 .retries = self.retries,
-            });
+            };
+            if (self.el.getTorrentContext(self.torrent_id) != null) {
+                failTorrent(self.el, self.torrent_id, failure);
+            } else if (self.device) |device| {
+                failDevice(self.el, device, failure, null);
+            }
+        }
+
+        fn onTimeout(userdata: ?*anyopaque) void {
+            const self: *Self = @ptrCast(@alignCast(userdata.?));
+            self.failTimeout();
         }
 
         fn onCompletion(
@@ -125,16 +136,7 @@ pub fn DiskOpOf(comptime EL: type) type {
                     if (self.isWanted()) self.onTransferred(n) else self.finish(false);
                 } else |err| {
                     if (err == error.DiskIoTimeout) {
-                        failTorrent(self.el, self.torrent_id, .{
-                            .operation = switch (self.data) {
-                                .read => .read,
-                                .write => .write,
-                            },
-                            .err = err,
-                            .file_index = self.file_index,
-                            .piece_index = self.piece_index,
-                            .retries = self.retries,
-                        });
+                        self.failTimeout();
                         self.finish(false);
                     } else {
                         self.onError(err);
@@ -397,6 +399,7 @@ pub fn startPieceWrite(
             .torrent_id = torrent_id,
             .piece_index = piece_index,
             .file_index = span.file_index,
+            .device = deviceForFile(el, tc, span.file_index),
             .fd = tc.shared_fds[span.file_index],
             .may_lack_space = file_space.mayLackSpace(tc.file_space, span.file_index),
             .offset = span.file_offset,

@@ -1016,8 +1016,10 @@ test "a disk deadline timeout stops same-device siblings and leaves another devi
     try w.setDevice(a, 1);
     try w.setDevice(b, 1);
     try w.setDevice(c, 2);
+    _ = try w.connectSeeder(b);
     _ = try w.connectSeeder(c);
     try w.pump(20);
+    try testing.expectEqual(.seeding, b.stats().state);
     try testing.expectEqual(.seeding, c.stats().state);
 
     w.el.io.config.hostility = .none;
@@ -1025,7 +1027,6 @@ test "a disk deadline timeout stops same-device siblings and leaves another devi
     w.el.io.config.faults.uncancellable_disk = true;
     w.el.disk_watchdog.timeout_ms = 1_000;
     _ = try w.connectSeeder(a);
-    _ = try w.connectSeeder(b);
     try w.pump(8);
     // The session notices on its next pass and detaches the failed torrent.
     try testing.expectEqual(.@"error", a.stats().state);
@@ -1147,4 +1148,38 @@ test "a hung write on one retired store does not keep another retired store open
     try w.pump(50);
     try testing.expectEqual(@as(usize, 0), w.el.retired_stores.items.len);
     try testing.expectEqual(@as(usize, 0), w.el.pending_writes.count());
+}
+test "a destroyed recheck timeout uses its snapshotted device after session slices are freed" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const t = try w.add("moving.bin");
+    _ = try w.connectSeeder(t);
+    try w.pump(20);
+    try testing.expectEqual(.seeding, t.stats().state);
+    try w.setDevice(t, 1);
+    const sibling = try w.add("sibling.bin");
+    try w.setDevice(sibling, 1);
+
+    w.el.io.config.hostility = .none;
+    w.el.io.config.faults.read_latency_ns = 10 * std.time.ns_per_s;
+    w.el.io.config.faults.uncancellable_disk = true;
+    w.el.disk_watchdog.timeout_ms = 1_000;
+    try testing.expect(try t.session.forceRecheckLive());
+    try w.pump(1);
+    try testing.expectEqual(@as(usize, 1), w.el.rechecks.items.len);
+
+    // Stopping frees shared_fds and shared_file_devices while the read is hung.
+    t.session.stop();
+    try testing.expectEqual(@as(usize, 0), w.el.rechecks.items.len);
+    try testing.expectEqual(@as(usize, 1), w.el.open_rechecks);
+
+    try w.pump(8);
+    try testing.expectEqual(.@"error", sibling.stats().state);
+    try w.expectStopped(sibling, "storage unavailable", "DiskIoTimeout");
+
+    // The late read still completes and releases the pinned recheck.
+    try w.pump(50);
+    try testing.expectEqual(@as(u32, 0), w.el.open_rechecks);
+    try testing.expectEqual(@as(usize, 0), w.el.disk_watchdog.expired_pending);
 }

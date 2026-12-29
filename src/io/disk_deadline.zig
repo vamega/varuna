@@ -39,6 +39,8 @@ const WatchNode = struct {
     target_pending: bool = false,
     /// A cancel completion is still held by the backend.
     cancel_pending: bool = false,
+    /// A cancel has been submitted for this target at least once.
+    cancel_submitted: bool = false,
     /// The logical deadline has passed.
     expired: bool = false,
     /// Result delivered by the target completion when it returns.
@@ -106,6 +108,17 @@ pub fn WatchdogOf(comptime IO: type) type {
             self.active_count += 1;
         }
 
+        /// Undo a watch armed just before a submission that failed. The
+        /// backend did not take the completion, so it has no callback to run.
+        pub fn rollbackSubmit(self: *Self, node: *WatchNode) void {
+            std.debug.assert(!node.expired);
+            std.debug.assert(!node.cancel_pending);
+            std.debug.assert(!node.cancel_submitted);
+            std.debug.assert(node.lifecycle_depth == 0);
+            if (node.in_queue) self.unlink(node);
+            node.target_pending = false;
+        }
+
         fn unlink(self: *Self, node: *WatchNode) void {
             if (!node.in_queue) return;
             if (node.prev) |prev| prev.next = node.next else self.head = node.next;
@@ -150,8 +163,9 @@ pub fn WatchdogOf(comptime IO: type) type {
 
             // The timeout hook may have already routed a cancel through
             // `cancelWatch` (for example recheck destruction). Never submit a
-            // second cancel for the same target.
-            if (node.target_pending and !node.cancel_pending) {
+            // second cancel for the same target, even if that first cancel
+            // completed synchronously.
+            if (node.target_pending and !node.cancel_pending and !node.cancel_submitted) {
                 self.startCancel(io, node);
             }
 
@@ -160,8 +174,9 @@ pub fn WatchdogOf(comptime IO: type) type {
         }
 
         fn startCancel(self: *Self, io: *IO, node: *WatchNode) void {
-            if (node.cancel_pending or !node.target_pending) return;
+            if (node.cancel_submitted or node.cancel_pending or !node.target_pending) return;
             node.cancel_pending = true;
+            node.cancel_submitted = true;
             self.cancels_in_flight += 1;
             io.cancel(
                 .{ .target = node.target },
@@ -170,6 +185,7 @@ pub fn WatchdogOf(comptime IO: type) type {
                 onCancelDone,
             ) catch {
                 node.cancel_pending = false;
+                node.cancel_submitted = false;
                 self.cancels_in_flight -= 1;
             };
         }
@@ -178,7 +194,7 @@ pub fn WatchdogOf(comptime IO: type) type {
         /// completion. The original callback waits until both the target and
         /// the cancel have returned.
         pub fn cancelWatch(self: *Self, io: *IO, node: *WatchNode) void {
-            if (!node.target_pending or node.cancel_pending) return;
+            if (node.cancel_submitted or node.cancel_pending or !node.target_pending) return;
             node.lifecycle_depth += 1;
             self.startCancel(io, node);
             node.lifecycle_depth -= 1;
@@ -411,6 +427,60 @@ test "watchdog target before cancel keeps the callback until cancel returns" {
     io.completeCancel(.{ .cancel = error.OperationNotFound });
     try testing.expectEqual(@as(usize, 1), seen.count);
     try testing.expectError(error.DiskIoTimeout, seen.readAt(0));
+}
+
+test "watchdog timeout hook cancelWatch inline completes only one cancel" {
+    const Watchdog = WatchdogOf(FakeIO);
+    const Host = struct {
+        dog: *Watchdog,
+        io: *FakeIO,
+        watch: *Watch,
+        timeouts: usize = 0,
+
+        fn onTimeout(ud: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ud.?));
+            self.timeouts += 1;
+            self.dog.cancelWatch(self.io, self.watch);
+        }
+    };
+    var io: FakeIO = .{ .cancel_mode = .inline_cb };
+    var dog: Watchdog = .{ .timeout_ms = 1000 };
+    var target: io_interface.Completion = .{};
+    target.op = .{ .read = .{ .fd = 1, .buf = &.{}, .offset = 0 } };
+    var watch: Watch = .{};
+    var seen: Observed = .{};
+    var host: Host = .{ .dog = &dog, .io = &io, .watch = &watch };
+    dog.watch(&watch, &target, &seen, Observed.onDone, &host, Host.onTimeout, 0);
+
+    dog.expire(&io, 1_000);
+    try testing.expectEqual(@as(usize, 1), host.timeouts);
+    try testing.expectEqual(@as(u32, 1), io.cancels);
+    try testing.expectEqual(@as(usize, 0), seen.count);
+    try testing.expectEqual(@as(usize, 1), dog.expired_pending);
+    try testing.expect(watch.cancel_submitted);
+    try testing.expect(!watch.cancel_pending);
+
+    _ = Watchdog.onTargetDone(&watch, &target, .{ .read = @as(anyerror!usize, 7) });
+    try testing.expectEqual(@as(usize, 1), seen.count);
+    try testing.expectError(error.DiskIoTimeout, seen.readAt(0));
+    try testing.expectEqual(@as(usize, 0), dog.expired_pending);
+}
+
+test "watchdog rollbackSubmit unlinks a failed submission" {
+    const Watchdog = WatchdogOf(FakeIO);
+    var dog: Watchdog = .{ .timeout_ms = 1000 };
+    var target: io_interface.Completion = .{};
+    target.op = .{ .read = .{ .fd = 1, .buf = &.{}, .offset = 0 } };
+    var watch: Watch = .{};
+    var seen: Observed = .{};
+    dog.watch(&watch, &target, &seen, Observed.onDone, &seen, Observed.onTimeout, 0);
+    try testing.expectEqual(@as(usize, 1), dog.active_count);
+    dog.rollbackSubmit(&watch);
+    try testing.expectEqual(@as(usize, 0), dog.active_count);
+    try testing.expectEqual(@as(?i64, null), dog.nextDeadlineMs());
+    try testing.expect(!watch.target_pending);
+    try testing.expect(!watch.in_queue);
+    try testing.expectEqual(@as(usize, 0), seen.count);
 }
 
 test "watchdog handles an inline cancel callback" {

@@ -236,7 +236,7 @@ disk-device-propagates-file-not-found	src.root	io.disk_failure.test.only whole-d
 disk-timeout-accepts-late-success	src.root	io.disk_deadline.test.watchdog cancel submission failure keeps the target quarantined
 disk-timeout-releases-on-cancel-cqe	src.root	io.disk_deadline.test.watchdog waits for both target and cancel after expiration
 disk-timeout-reuses-before-cancel-returns	src.root	io.disk_deadline.test.watchdog target before cancel keeps the callback until cancel returns
-disk-timeout-sync-publishes-durable	tests.all	disk_failure_test.test.pieces covered by a failed fsync are not trusted after resume
+disk-timeout-sync-publishes-durable	tests.all	torrent_sync_test.test.periodic sync watchdog timeout never publishes durable pieces
 disk-write-error-ignored	tests.all	disk_failure_test.test.a full disk stops the torrent without retries
 distributed-copies-stale-after-add	src.root	torrent.piece_tracker.test.distributedCopies reports complete copies plus partial copy fraction
 distributed-copies-stale-after-disconnect	src.root	torrent.piece_tracker.test.distributedCopies reports complete copies plus partial copy fraction

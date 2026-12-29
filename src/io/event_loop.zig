@@ -612,6 +612,9 @@ pub fn EventLoopOf(comptime IO: type) type {
         open_rechecks: u32 = 0,
         /// Destroyed rechecks that still have physical reads in flight.
         ending_rechecks: std.ArrayList(*AsyncRecheck) = .empty,
+        /// Destroyed rechecks that could not be recorded in `ending_rechecks`.
+        /// While non-zero, store retirement fails closed.
+        untracked_ending_rechecks: usize = 0,
         /// Torrents with an in-flight periodic `submitTorrentSync` sweep.
         syncing_torrents: std.ArrayList(TorrentId) = .empty,
         /// Files of removed torrents, see `closeStore`.
@@ -1418,6 +1421,7 @@ pub fn EventLoopOf(comptime IO: type) type {
         }
 
         fn storeHasPendingDiskOps(self: *Self, store: *const PieceStore) bool {
+            if (self.untracked_ending_rechecks > 0) return true;
             if (store.pool_keys.len > 0 and self.data_files.hasPendingOpsFor(store.pool_keys)) return true;
             if (store.owner_torrent_id) |tid| {
                 var writes = self.pending_writes.valueIterator();
@@ -3643,9 +3647,16 @@ pub fn EventLoopOf(comptime IO: type) type {
         fn resumeLastSync(self: *Self, torrent_id: TorrentId, earlier_error: ?anyerror) void {
             for (self.last_syncs.items) |last| {
                 if (last.torrent_id != torrent_id or !last.waiting) continue;
-                // A sweep that never reached the disk took no error from it.
+                // A fatal error from the earlier sweep (including a timed-out
+                // hung disk) must not submit a second fsync onto that disk.
                 if (earlier_error) |err| if (disk_failure.classify(err) != .busy) {
                     last.failed = true;
+                    last.waiting = false;
+                    const slot = std.mem.findScalar(*LastSync, self.last_syncs.items, last).?;
+                    _ = self.last_syncs.swapRemove(slot);
+                    self.syncs_in_flight -= 1;
+                    last.destroy();
+                    return;
                 };
                 return last.submit();
             }
@@ -3797,6 +3808,12 @@ pub fn EventLoopOf(comptime IO: type) type {
                 on_complete,
                 caller_ctx,
             );
+            // Reserve the tracker slot now so destroyRecheck cannot fail open
+            // on OOM after reads are in flight.
+            self.ending_rechecks.ensureUnusedCapacity(self.allocator, 1) catch |err| {
+                rc.destroy();
+                return err;
+            };
             rc.file_devices = file_devices;
             // Rechecks at startup run before the torrent has an id, so hash
             // results are routed by this one.
@@ -3851,16 +3868,31 @@ pub fn EventLoopOf(comptime IO: type) type {
         }
 
         fn destroyRecheck(self: *Self, rc: *AsyncRecheck) void {
+            if (rc.destroy_requested) {
+                rc.destroy();
+                return;
+            }
             rc.destroy_notify = recheckDestroyed;
             rc.destroy_notify_ctx = self;
-            self.ending_rechecks.append(self.allocator, rc) catch {};
+            if (self.ending_rechecks.items.len < self.ending_rechecks.capacity) {
+                self.ending_rechecks.appendAssumeCapacity(rc);
+                rc.ending_in_list = true;
+            } else {
+                self.untracked_ending_rechecks += 1;
+                rc.ending_in_list = false;
+            }
             rc.destroy();
         }
 
         fn recheckDestroyed(context: ?*anyopaque, rc: *AsyncRecheck) void {
             const self: *Self = @ptrCast(@alignCast(context.?));
-            if (std.mem.findScalar(*AsyncRecheck, self.ending_rechecks.items, rc)) |slot| {
+            if (rc.ending_in_list) {
+                const slot = std.mem.findScalar(*AsyncRecheck, self.ending_rechecks.items, rc).?;
                 _ = self.ending_rechecks.swapRemove(slot);
+                rc.ending_in_list = false;
+            } else {
+                std.debug.assert(self.untracked_ending_rechecks > 0);
+                self.untracked_ending_rechecks -= 1;
             }
         }
 

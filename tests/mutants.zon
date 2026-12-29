@@ -4320,8 +4320,8 @@
     .{
         .name = "pooled-eviction-skips-sync",
         .file = "src/io/data_files.zig",
-        .old = "if (h.dirty and slot_entry.failed == null) {",
-        .new = "if (false and h.dirty and slot_entry.failed == null) {",
+        .old = "const flush = h.dirty and slot_entry.failed == null;",
+        .new = "const flush = false and h.dirty and slot_entry.failed == null;",
     },
     .{
         .name = "pooled-sync-leaves-dirty",
@@ -5946,7 +5946,13 @@
     .{
         .name = "disk-timeout-sync-publishes-durable",
         .file = "src/io/event_loop.zig",
-        .old = "                disk_io.failTorrent(self, ctx.torrent_id, .{\n                    .operation = .sync,\n                    .err = err,\n                    .file_index = ctx.failed_file,\n                });\n                return;\n            }",
-        .new = "                disk_io.failTorrent(self, ctx.torrent_id, .{\n                    .operation = .sync,\n                    .err = err,\n                    .file_index = ctx.failed_file,\n                });\n            }",
+        .old = "            if (ctx.timed_out) {\n                disk_io.failTorrent(self, ctx.torrent_id, .{",
+        .new = "            if (false) {\n                disk_io.failTorrent(self, ctx.torrent_id, .{",
+    },
+    .{
+        .name = "disk-timeout-sync-publishes-durable",
+        .file = "src/io/event_loop.zig",
+        .old = "                disk_io.failTorrent(self, ctx.torrent_id, .{\n                    .operation = .sync,\n                    .err = err,\n                    .file_index = ctx.failed_file,\n                });\n                return;",
+        .new = "                disk_io.failTorrent(self, ctx.torrent_id, .{\n                    .operation = .sync,\n                    .err = err,\n                    .file_index = ctx.failed_file,\n                });\n                if (err != error.DiskIoTimeout) return;",
     },
 }

@@ -140,6 +140,7 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
         event_loop: ?*EventLoopOf(IO) = null,
         destroy_notify: ?*const fn (?*anyopaque, *Self) void = null,
         destroy_notify_ctx: ?*anyopaque = null,
+        ending_in_list: bool = false,
         /// Shared with the other rechecks. It outlives this.
         budget: ?*Budget = null,
         data_files: ?*@import("data_files.zig").Pool(IO) = null,
@@ -239,6 +240,8 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
             watch: disk_deadline.Watch = .{},
             parent: *Self,
             slot_idx: u16,
+            /// Device identity snapshotted at submission while the session is alive.
+            device: ?u64 = null,
             file_index: u32,
             fd: posix.fd_t,
             /// `buf` and `offset` advance as the span is read.
@@ -255,6 +258,8 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
         fn submitRead(op: *ReadOp) !void {
             op.completion = .{};
             const parent = op.parent;
+            // Snapshot before a queued pool request can outlive the session slices.
+            op.device = parent.deviceOfFile(op.file_index);
             if (parent.watchdog) |watchdog| {
                 const el = parent.event_loop orelse return error.NoEventLoop;
                 if (parent.data_files) |pool| {
@@ -275,12 +280,6 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
                         &el.clock,
                     );
                 }
-                try parent.io.read(
-                    .{ .fd = op.fd, .buf = op.buf, .offset = op.offset },
-                    &op.completion,
-                    &op.watch,
-                    disk_deadline.WatchdogOf(IO).onTargetDone,
-                );
                 watchdog.watch(
                     &op.watch,
                     &op.completion,
@@ -289,6 +288,13 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
                     op,
                     onReadTimeout,
                     el.clock.monotonicMs(),
+                );
+                errdefer watchdog.rollbackSubmit(&op.watch);
+                try parent.io.read(
+                    .{ .fd = op.fd, .buf = op.buf, .offset = op.offset },
+                    &op.completion,
+                    &op.watch,
+                    disk_deadline.WatchdogOf(IO).onTargetDone,
                 );
                 return;
             }
@@ -311,6 +317,8 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
         }
 
         fn handleReadTimeout(self: *Self, op: *const ReadOp) void {
+            self.enterLifecycle();
+            defer self.leaveLifecycle();
             const failure: disk_failure.Failure = .{
                 .operation = .read,
                 .err = error.DiskIoTimeout,
@@ -319,7 +327,7 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
                 .retries = op.retries,
             };
             self.stopWith(failure);
-            if (self.deviceOfFile(op.file_index)) |device| {
+            if (op.device) |device| {
                 if (!self.failure_propagated) {
                     self.failure_propagated = true;
                     if (self.event_loop) |el| disk_io.failDevice(el, device, failure, null);
