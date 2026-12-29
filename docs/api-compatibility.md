@@ -36,7 +36,8 @@ The list is in `src/automation/api_compat.zig`. Any other difference fails the c
 
 ### Not in the check
 
-- One `torrents/add` request adds its torrents a few at a time. It adds all of them, also when the client leaves early.
+- One `torrents/add` request handles every torrent before it replies, so the qBittorrent 5.3.2 status and counts cover the whole request. A request with more than 16 files or 64 KiB no longer starts answering `200` before the last batch is known.
+- A successful `torrents/add` returns `200` with `application/json` and `{"added_torrent_ids":[...],"failure_count":N,"pending_count":N,"success_count":N}`. An HTTP(S) `.torrent` URL that is still downloading makes it `202` with `pending_count`. A request that adds nothing (all duplicates included) returns `409` with the plain text `Conflict`.
 - After a start, a `POST` that changes a torrent of the last run waits until that torrent is restored, and one for `all` until all are.
 - `contentLayout` and `autoTMM` of `torrents/add` are ignored. `forced` sets `force_start` and bypasses queue limits when the torrent is not added stopped (`stopped=true` ignores it). `cookie` is sent only when fetching a remote HTTP(S) `.torrent` URL, validated against header injection and the 512-byte request limit, and dropped on cross-server redirects. `stopCondition` accepts `None`, `MetadataReceived`, and `FilesChecked` case-sensitively; unknown values mean `None`, `MetadataReceived` stops a magnet right after metadata is saved (or a `.torrent` immediately), and `FilesChecked` stops after the first startup check. `stopped=true` still stops immediately. The one-shot condition is not persisted across a daemon restart.
 - `torrents/add` supports `downloadPath` and `useDownloadPath`. An explicit false disables staging. Existing data at the destination takes precedence. With [incomplete storage](../progress-reports/2026-12-25-incomplete-downloads.md), `save_path` is the final directory, while `content_path` and `root_path` reflect where the files are now. After the selected pieces complete, the ordinary move checks apply.
@@ -46,12 +47,16 @@ The list is in `src/automation/api_compat.zig`. Any other difference fails the c
 - `seeding_time` counts running seconds with all selected pieces complete, including idle seeds. Pauses, queue waits, checks and daemon downtime are excluded. Automatic share-limit actions skip forced torrents. Inactive seeding time counts monotonic running seconds while seeding without payload uploads; any upload resets it to zero, returning to downloading clears it, and stopped/paused/queued/checking/moving/errored/offline time does not advance it. Global `max_inactive_seeding_time_*` preferences, per-torrent `inactive_seeding_time_limit`, and `shareLimitAction` (`Default`, `Stop`, `Remove`, `RemoveWithContent`, `EnableSuperSeeding`) are supported. `max_ratio_act` keeps all four qBittorrent codes (0 stop, 1 remove, 2 enable super-seeding, 3 remove with content); `RemoveWithContent` uses the cross-seed-safe deletion path. Schema v8 adds the inactive counter and per-torrent fields. `time_active` and `time_elapsed` count monotonic seconds while running (checking, fetching metadata, downloading or seeding) and exclude stopped, queued, errored and offline time; the database keeps the active time across restarts, with existing seeding time as its lower bound after the schema migration. `downloaded` and `uploaded` count payload bytes transferred over the wire, not bytes already on disk, while `completed` counts wanted verified bytes. `downloaded_session` and `uploaded_session` (and the `total_*_session` properties) count bytes transferred during the current daemon run, starting at zero after a restart and accumulating across pause/resume. `ratio` and `share_ratio` use qBittorrent's verified-size fallback when downloaded is under 1% of the verified bytes; `global_ratio` is a two-decimal string and `-` when either side is zero. See [transfer accounting](../progress-reports/2026-12-28-transfer-accounting.md) and [share limits](../progress-reports/2026-12-28-share-limits.md).
 - `deleteFiles=true` removes only files with no remaining torrent owner. The daemon logs how many files it kept. A scan for directory aliases can delay removal. Distinct hard-link names count separately. See [cross-seeding](../progress-reports/2026-12-25-cross-seed-file-ownership.md).
 - The first start of an added torrent looks for its files. If some are there, all of the torrent is checked before it downloads or seeds.
-- `skip_checking=true` in `torrents/add` skips that check, as in qBittorrent. The torrent is complete at once, and each piece is checked before the first part of it is sent. A wrong piece is never sent: all of the torrent is then checked, and what is missing is downloaded. If a file is missing or too short, the usual check runs instead. Magnet links ignore the parameter, and so do v2 torrents without the hashes of their pieces.
+- `skip_checking=true` and qBittorrent 5.3.2's `seedMode` in `torrents/add` both skip that check; either one is enough. The torrent is complete at once, and each piece is checked before the first part of it is sent. A wrong piece is never sent: all of the torrent is then checked, and what is missing is downloaded. If a file is missing or too short, the usual check runs instead. Magnet links ignore the parameter, and so do v2 torrents without the hashes of their pieces.
 - `torrents/delete` gives 409 while the files of the torrent are moving.
 - A saved torrent that this version cannot load is in the `error` state, and `error_msg` says why. A request to start, check or change it gives 409 `TorrentUnloadable`, except with `hashes=all`, which skips it. Only `torrents/delete` and the queue take it. `deleteFiles` leaves its files if varuna does not know for sure which they are.
 - `torrents/add` works at once after a `torrents/delete` with `deleteFiles`. The new torrent has the state `checkingDL` until the old files are gone, and only then uses the disk. It also waits if it is another torrent with files in the same folder. qBittorrent does not wait.
 - A magnet link that fetches its metadata. `zig build test-magnets` downloads from magnet links, also from and to qBittorrent.
-- qBittorrent 5.3.2 returns `204` for successful login and tracker edits, `401` for wrong credentials, and `409` when an add request adds nothing. Varuna follows these response forms while its clients continue to accept legacy `200`/`Ok.` and `200`/`Fails.` replies.
+- qBittorrent 5.3.2 returns `204` for successful login, tracker edits, `addTrackers`, `removeTrackers` and `setTags`, `401` for wrong credentials, and `409` when an add request adds nothing. Varuna follows these response forms while its clients continue to accept legacy `200`/`Ok.` and `200`/`Fails.` replies.
+- `addTrackers` and `removeTrackers` accept qBittorrent's `hash` with several hashes separated by `|`, plus `all` and `*`; varuna also takes `hashes`. `setTags` takes `hashes` with the same selection forms.
+- `num_seeds`, `num_leechs`, properties `seeds` and `peers`, and sorting by them use connected peers: a connected peer with every piece (or an upload-only peer) is a seed, the rest are leechers. `num_complete`/`seeds_total` and `num_incomplete`/`peers_total` stay the tracker scrape's swarm numbers.
+- `torrents/info?sort=share_limits_mode` is accepted; every torrent reports `Default`.
+- Category objects include the 5.3.2 `download_path` (`null` when unset), `ratio_limit`, `seeding_time_limit`, `inactive_seeding_time_limit`, `share_limit_action` and `share_limits_mode` fields. `createCategory` and `editCategory` accept those snake_case options in memory; persistence is not part of schema v8. `savePath` is optional on `editCategory` and keeps the current path when it is left out. Category names may not be `.`, `..`, a path component that is either, or contain NUL or ASCII control characters.
 - Per-torrent `share_limit_action` is serialized in torrent info, properties, and sync deltas; it participates in the sync revision. `share_limits_mode` is reported as `Default`, because Varuna does not model alternative per-torrent modes.
 
 ## Implemented Endpoints
@@ -71,6 +76,8 @@ The list is in `src/automation/api_compat.zig`. Any other difference fails the c
 | `GET /api/v2/app/preferences` | Partial. Reports effective paths, interface, port, connection limits, encryption, DHT and transport settings. Unsupported fields can still be placeholders. |
 | `POST /api/v2/app/setPreferences` | Partial (form + JSON). See `Update` in `src/daemon/preferences.zig` for supported fields. |
 | `GET /api/v2/app/defaultSavePath` | Full |
+| `GET /api/v2/app/processInfo` | Full (`{"launch_time": <unix seconds>}` from the daemon start time) |
+| `GET /api/v2/app/getFreeSpaceAtPath` | Full (plain decimal bytes for `path`; `-1` for an empty or unreadable path; 400 without `path`) |
 | `POST /api/v2/app/shutdown` | Full (optional `timeout` param) |
 
 ### Log
@@ -123,7 +130,7 @@ See [implementation and test notes](../progress-reports/2026-12-25-webapi-status
 | `POST /api/v2/torrents/stop`, `pause` | Full |
 | `POST /api/v2/torrents/start`, `resume` | Full; also retries a torrent in the `error` state |
 | `GET /api/v2/torrents/count` | Full |
-| `GET /api/v2/torrents/properties` | Full (scrape-based peers/seeds totals, v2 info-hash, creation_date, qBittorrent-style derived stats) |
+| `GET /api/v2/torrents/properties` | Full (connected peers and seeds, scrape-based swarm totals, v2 info-hash, creation_date, qBittorrent-style derived stats) |
 | `GET /api/v2/torrents/files` | Full (index, availability, piece_range) |
 | `GET /api/v2/torrents/trackers` | Public and private [tracker rows](../progress-reports/2026-12-25-tracker-reporting.md) report per-URL tiers, outcomes, messages and counts. Also available with `torrents/info?includeTrackers=true`. |
 | `POST /api/v2/torrents/filePrio` | Full |
@@ -139,9 +146,9 @@ See [implementation and test notes](../progress-reports/2026-12-25-webapi-status
 | `POST /api/v2/torrents/recheck` | Full |
 | `POST /api/v2/torrents/setLocation` | Starts a move, or changes the planned destination of an incomplete download. A known shared path can give 409. Check torrent status for later conflicts. See [Varuna Extensions](#varuna-extensions). |
 | `POST /api/v2/torrents/setSuperSeeding` | Full |
-| `POST /api/v2/torrents/addTrackers` | Full |
-| `POST /api/v2/torrents/removeTrackers` | Full |
-| `POST /api/v2/torrents/editTracker` | Full |
+| `POST /api/v2/torrents/addTrackers` | Full. `204`; `hash` (or `hashes`) takes `h1\|h2`, `all` or `*` |
+| `POST /api/v2/torrents/removeTrackers` | Full. `204`; same multi-hash selection |
+| `POST /api/v2/torrents/editTracker` | Full (`204`) |
 | `GET /api/v2/torrents/connDiagnostics` | Full (Varuna extension) |
 | `POST /api/v2/torrents/rename` | Full |
 | `POST /api/v2/torrents/toggleSequentialDownload` | Full |
@@ -169,9 +176,9 @@ either path affect the same underlying file.
 ### Categories & Tags
 | Endpoint | Status |
 |---|---|
-| `GET /api/v2/torrents/categories` | Full |
-| `POST /api/v2/torrents/createCategory` | Full |
-| `POST /api/v2/torrents/editCategory` | Full |
+| `GET /api/v2/torrents/categories` | Full. Each entry has `name`, `savePath`, `download_path`, `ratio_limit`, `seeding_time_limit`, `inactive_seeding_time_limit`, `share_limit_action` and `share_limits_mode` |
+| `POST /api/v2/torrents/createCategory` | Full. Accepts `savePath` and the 5.3.2 snake_case options |
+| `POST /api/v2/torrents/editCategory` | Full. `savePath` is optional and preserved when omitted |
 | `POST /api/v2/torrents/removeCategories` | Full |
 | `POST /api/v2/torrents/setCategory` | Full |
 | `GET /api/v2/torrents/tags` | Full |
@@ -179,7 +186,7 @@ either path affect the same underlying file.
 | `POST /api/v2/torrents/deleteTags` | Full |
 | `POST /api/v2/torrents/addTags` | Full |
 | `POST /api/v2/torrents/removeTags` | Full |
-| `POST /api/v2/torrents/setTags` | Full |
+| `POST /api/v2/torrents/setTags` | Full (`204`; `hashes` takes `h1\|h2`, `all` or `*`) |
 
 Selective-download completion uses qBittorrent/libtorrent-compatible
 accounting. When all wanted pieces are complete but some unwanted pieces
