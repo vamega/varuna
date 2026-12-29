@@ -446,6 +446,179 @@ pub fn main() !void {
     try benchUtpInOrder(stdout);
     try benchTcpPendingSends(stdout);
     try benchSeedInterleaved(stdout);
+    try benchUtpOwnerLookup(stdout);
+    try benchPeerMaintSameSecond(stdout);
+    try benchUtpWindow256(stdout);
+    try benchBitfieldWords20k(stdout);
+    try benchRc416k(stdout);
+}
+
+fn benchUtpOwnerLookup(stdout: *std.Io.Writer) !void {
+    const SimIO = varuna.io.sim_io.SimIO;
+    const EL = varuna.io.event_loop.EventLoopOf(SimIO);
+    const utp_handler = varuna.io.utp_handler;
+    const utp_mgr = varuna.net.utp_manager;
+    const net = @import("net_compat");
+    const allocator = std.heap.page_allocator;
+
+    var el = try EL.initBareWithIOCapacity(allocator, try SimIO.init(allocator, .{}), 0, 3001);
+    defer el.deinit();
+    const mgr = try allocator.create(utp_mgr.UtpManager);
+    mgr.* = .initWithSettingsNoPrealloc(allocator, .{ .packet_pool_initial_bytes = 8192, .packet_pool_max_bytes = 8192 });
+    el.utp_manager = mgr;
+    const remote = net.Address.initIp4(.{ 10, 0, 0, 1 }, 6881);
+    const utp_slot = (try mgr.connect(&el.random, remote, 0)).slot;
+
+    const peer_slot: u16 = 3000;
+    el.peers[peer_slot] = .{
+        .fd = -1,
+        .state = .active_recv_header,
+        .mode = .outbound,
+        .transport = .utp,
+        .utp_slot = utp_slot,
+        .address = remote,
+    };
+    el.peer_count = 1;
+    if (@hasDecl(EL, "attachUtpPeerOwner")) el.attachUtpPeerOwner(utp_slot, peer_slot);
+
+    const iterations: usize = 200_000;
+    var checksum: u64 = 0;
+    var timer = try BenchTimer.start();
+    for (0..iterations) |_| {
+        const found = utp_handler.findPeerByUtpSlot(&el, utp_slot) orelse return error.MissingPeer;
+        std.mem.doNotOptimizeAway(found);
+        checksum +%= found;
+    }
+    try printResult(stdout, "utp_owner_lookup_3k", iterations, timer.read(), null, checksum);
+}
+
+fn benchPeerMaintSameSecond(stdout: *std.Io.Writer) !void {
+    const SimIO = varuna.io.sim_io.SimIO;
+    const EL = varuna.io.event_loop.EventLoopOf(SimIO);
+    const peer_policy = varuna.io.peer_policy;
+    const allocator = std.heap.page_allocator;
+
+    const n_peers: u16 = 1000;
+    var el = try EL.initBareWithIOCapacity(allocator, try SimIO.init(allocator, .{}), 0, n_peers);
+    defer el.deinit();
+    el.clock = .simAtSecs(500);
+
+    for (0..n_peers) |i| {
+        const slot: u16 = @intCast(i);
+        el.peers[slot].state = .active_recv_header;
+        el.peers[slot].mode = .outbound;
+        el.peers[slot].last_speed_check = 500;
+        el.peer_times[slot].last_activity = 499;
+        el.peer_count += 1;
+        el.markActivePeer(slot);
+    }
+    defer for (0..n_peers) |i| {
+        el.peers[i].state = .free;
+    };
+
+    const iterations: usize = 5_000;
+    var checksum: u64 = 0;
+    var timer = try BenchTimer.start();
+    for (0..iterations) |_| {
+        peer_policy.checkPeerTimeouts(&el);
+        peer_policy.sendKeepAlives(&el);
+        peer_policy.updateSpeedCounters(&el);
+        checksum +%= el.peer_count;
+    }
+    try printResult(stdout, "peer_maint_same_sec_1k", iterations, timer.read(), null, checksum);
+}
+
+fn benchUtpWindow256(stdout: *std.Io.Writer) !void {
+    const utp = varuna.net.utp;
+    const allocator = std.heap.page_allocator;
+    var pool = try utp.UtpPacketPool.init(allocator, .{
+        .initial_bytes = 2 * 1024 * 1024,
+        .max_bytes = 4 * 1024 * 1024,
+        .mtu_slot_bytes = utp.max_datagram,
+    });
+    defer pool.deinit();
+    var sock = utp.UtpSocket{};
+    sock.allocator = allocator;
+    sock.packet_pool = &pool;
+    sock.state = .connected;
+    sock.send_id = 10;
+    sock.peer_wnd_size = 4 * 1024 * 1024;
+    sock.ledbat.cwnd = 4 * 1024 * 1024;
+    defer sock.deinit();
+
+    var hdr_buf: [utp.Header.size]u8 = @splat(0);
+    var body: [utp.max_payload]u8 = @splat(0xab);
+    for (0..256) |i| {
+        _ = try sock.bufferData(@intCast(i + 1), &hdr_buf, &body, utp.max_payload, 1000);
+    }
+
+    const iterations: usize = 200_000;
+    var checksum: u64 = 0;
+    var timer = try BenchTimer.start();
+    for (0..iterations) |i| {
+        const pkt = sock.prepareDataPacket(utp.max_payload, @truncate(2000 + i)).?;
+        std.mem.doNotOptimizeAway(pkt);
+        checksum +%= pkt.payload_len;
+    }
+    try printResult(stdout, "utp_window_256", iterations, timer.read(), null, checksum);
+}
+
+fn benchBitfieldWords20k(stdout: *std.Io.Writer) !void {
+    const Bitfield = varuna.bitfield.Bitfield;
+    const PieceTracker = varuna.torrent.piece_tracker.PieceTracker;
+    const allocator = std.heap.page_allocator;
+    const piece_count: u32 = 20_000;
+
+    var initial = try Bitfield.init(allocator, piece_count);
+    defer initial.deinit(allocator);
+    var wanted = try Bitfield.init(allocator, piece_count);
+    var peer = try Bitfield.init(allocator, piece_count);
+    defer peer.deinit(allocator);
+    var rng = std.Random.DefaultPrng.init(77);
+    for (0..piece_count) |i| {
+        if (rng.random().uintLessThan(u8, 100) < 50) try initial.set(@intCast(i));
+        if (rng.random().uintLessThan(u8, 100) < 50) try wanted.set(@intCast(i));
+        if (rng.random().uintLessThan(u8, 100) < 80) try peer.set(@intCast(i));
+    }
+
+    var tracker = try PieceTracker.init(allocator, piece_count, 16384, piece_count * 16384, &initial, @as(u64, initial.count) * 16384);
+    defer tracker.deinit(allocator);
+    tracker.setWanted(wanted);
+    tracker.setSequential(true);
+
+    const iterations: usize = 5_000;
+    var checksum: u64 = 0;
+    var timer = try BenchTimer.start();
+    for (0..iterations) |i| {
+        const start: u32 = @intCast((i * 13) % 5000);
+        checksum +%= tracker.countCompleteInRange(start, start + 15000);
+    }
+    try printResult(stdout, "bitfield_range_20k", iterations, timer.read(), null, checksum);
+
+    const claim_iters: usize = 2_000;
+    checksum = 0;
+    timer = try BenchTimer.start();
+    for (0..claim_iters) |_| {
+        if (tracker.claimPiece(&peer)) |p| {
+            checksum +%= p;
+            tracker.releasePiece(p);
+        }
+    }
+    try printResult(stdout, "piece_picker_seq_20k", claim_iters, timer.read(), null, checksum);
+}
+
+fn benchRc416k(stdout: *std.Io.Writer) !void {
+    const Rc4 = varuna.crypto.rc4.Rc4;
+    var enc = Rc4.initDiscardBep6("0123456789abcdef0123");
+    var buf: [16 * 1024]u8 = @splat(0x42);
+    const iterations: usize = 20_000;
+    var checksum: u64 = 0;
+    var timer = try BenchTimer.start();
+    for (0..iterations) |_| {
+        enc.process(&buf, &buf);
+        checksum +%= buf[0] +% buf[buf.len - 1];
+    }
+    try printResult(stdout, "rc4_16k_inplace", iterations, timer.read(), iterations * buf.len, checksum);
 }
 
 fn benchDhtFindClosest(stdout: *std.Io.Writer) !void {
