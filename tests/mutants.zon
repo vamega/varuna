@@ -816,14 +816,14 @@
     .{
         .name = "serve-past-piece-end",
         .file = "src/io/seed_handler.zig",
-        .old = "if (start + len > piece_buffer.buf.len) return error.InvalidBlockRange;",
-        .new = "if (start + len > 1 << 40) return error.InvalidBlockRange;",
+        .old = "if (piece_buffer.sliceFor(block_offset, block_length) == null) return error.InvalidBlockRange;",
+        .new = "if (block_offset > 1 << 30) return error.InvalidBlockRange;",
     },
     .{
         .name = "serve-past-piece-end",
         .file = "src/io/seed_handler.zig",
-        .old = "if (start + len > piece_buffer.buf.len) return;",
-        .new = "if (start + len > 1 << 40) return;",
+        .old = "if (piece_buffer.sliceFor(block_offset, block_length) == null) return;",
+        .new = "if (block_offset > 1 << 30) return;",
     },
     .{
         .name = "oversized-peer-frame-accepted",
@@ -2682,8 +2682,8 @@
     .{
         .name = "piece-read-for-each-request",
         .file = "src/io/seed_handler.zig",
-        .old = "        if (pending.torrent_id != peer.torrent_id or pending.piece_index != piece_index) continue;",
-        .new = "        if (pending.piece_index == piece_index or pending.piece_index != piece_index) continue;",
+        .old = "        if (!pendingReadMatches(tc, pending, peer.torrent_id, piece_index, piece_size, block_offset, block_length)) continue;",
+        .new = "        if (piece_index == piece_index) continue;",
     },
     .{
         .name = "followers-of-read-forgotten",
@@ -5786,5 +5786,23 @@
         .file = "src/io/peer_candidates.zig",
         .old = "                    const slot = self.index.getPtr(moved_key) orelse unreachable;\n                    slot.* = @intCast(evict_idx);",
         .new = "                    const slot = self.index.getPtr(moved_key) orelse unreachable;\n                    _ = slot;",
+    },
+    .{
+        .name = "seed-window-always-full-piece",
+        .file = "src/io/seed_handler.zig",
+        .old = "const window_threshold: u32 = 2 * 1024 * 1024;",
+        .new = "const window_threshold: u32 = std.math.maxInt(u32);",
+    },
+    .{
+        .name = "drop-piece-leaves-other-windows",
+        .file = "src/io/seed_handler.zig",
+        .old = "    pub fn dropPiece(self: *SeedPieceCache, el: anytype, key: DownloadingPieceKey) void {\n        var i: usize = 0;\n        while (i < self.slotCount()) {\n            if (self.entries[i].key.torrent_id == key.torrent_id and self.entries[i].key.piece_index == key.piece_index) {\n                self.evictIndex(el, i);\n            } else {",
+        .new = "    pub fn dropPiece(self: *SeedPieceCache, el: anytype, key: DownloadingPieceKey) void {\n        var i: usize = 0;\n        while (i < self.slotCount()) {\n            if (self.entries[i].key.torrent_id == key.torrent_id and self.entries[i].key.piece_index == key.piece_index) {\n                self.evictIndex(el, i);\n                return;\n            } else {",
+    },
+    .{
+        .name = "seed-slice-ignores-piece-base",
+        .file = "src/io/buffer_pools.zig",
+        .old = "        const rel: usize = @intCast(offset - self.piece_base);",
+        .new = "        const rel: usize = @intCast(offset);",
     },
 }

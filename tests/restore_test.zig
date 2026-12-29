@@ -3729,7 +3729,7 @@ fn isSent(daemon: *Daemon, content: *const Content, piece: u32) !bool {
     std.mem.writeInt(u32, request[8..12], piece_size, .big);
     varuna.io.seed_handler.servePieceRequest(el, 0, &request);
     while (el.pending_reads.items.len > 0) try daemon.pass();
-    return el.seed_cache.has(.{ .torrent_id = el.peers[0].torrent_id, .piece_index = piece });
+    return el.seed_cache.hasAnyWindow(.{ .torrent_id = el.peers[0].torrent_id, .piece_index = piece });
 }
 
 fn spoilPiece(world: *World, content: *const Content, piece: usize) !void {

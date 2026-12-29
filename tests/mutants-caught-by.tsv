@@ -259,6 +259,7 @@ download-forgets-who-has-utp	tests.all	magnet_test.test.a peer that gave the met
 download-keeps-cold-capacity	src.root	io.downloading_piece.test.download pool trims only capacity unused over a full interval
 download-metadata-never-reused	src.root	io.downloading_piece.test.download pool reuses only detached metadata and clears peer state
 download-metadata-retain-odd-size	src.root	io.downloading_piece.test.download pool keeps one metadata allocation per supported block count
+drop-piece-leaves-other-windows	src.root	io.seed_handler.test.dropPiece evicts every cached window of a piece and keeps unrelated pieces
 early-call-forgotten	tests.all	restore_test.test.a change of a torrent that is not restored yet waits for it
 edit-without-goodbye	tests.all	magnet_test.test.an edited tracker hears stopped, the new one started, and the others nothing
 editCategory-wipes-savePath-when-left-out	tests.all	api_categories_test.test.editCategory keeps savePath when it is left out
@@ -556,7 +557,7 @@ piece-claimed-without-its-hash	src.root	io.hash_messages.test.no piece is asked 
 piece-layer-checked-per-file	src.root	torrent.metainfo.test.the piece layer of many files with one root is checked once
 piece-length-unlimited	src.root	torrent.metainfo.test.a piece has at most as many blocks as a u16 counts
 piece-metadata-starts-claimed	src.root	io.downloading_piece.test.a block is asked of two peers at most, and stays requested until both are gone
-piece-read-for-each-request	tests.all	peer_rules_test.test.a piece is read once for all requests that wait for it
+piece-read-for-each-request	src.root	io.seed_handler.test.same-window followers share one read and another window starts a second
 piece-row-not-read-first	src.root	storage.piece_sets.test.pieces come back from any row, in any order
 piece-written-before-it-leaves-the-registry	src.root	io.peer_policy.test.a piece that cannot be stored is free again, also without hasher threads
 plaintext-though-forced	src.root	io.utp_handler.test.a uTP peer that starts with an MSE handshake gets an encrypted answer
@@ -662,6 +663,8 @@ scrape-with-trackers-off	src.root	daemon.session_manager.test.torrents that are 
 scrape-word-in-the-query	src.root	tracker.scrape.test.a slash in the query does not hide the word to replace
 second-copy-of-piece-is-used	src.root	torrent.piece_tracker.test.a claimed piece is not claimed again
 seed-announces-completed	tests.all	restore_test.test.a seed that comes back tells its tracker that it started, not that it completed
+seed-slice-ignores-piece-base	src.root	io.seed_handler.test.checked large pieces serve only a 256 KiB window for a small block
+seed-window-always-full-piece	src.root	io.seed_handler.test.checked large pieces serve only a 256 KiB window for a small block
 seeding-time-includes-stops	tests.all	restore_test.test.seeding time excludes pauses, checks and downtime when enforcing a limit
 send-has-too-many-parts	src.root	io.seed_handler.test.one send has no more parts than the kernel takes
 sequential-skips-for-good	src.root	torrent.piece_tracker.test.sequential claim matches the scalar reference with masks, peers, and hints

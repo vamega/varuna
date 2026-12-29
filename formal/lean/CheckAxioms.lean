@@ -26,6 +26,7 @@ import Varuna
 #print axioms Varuna.Instances.SeedCache.evict_unreferenced_loop_reaches_room
 #print axioms Varuna.Instances.SeedCache.cache_only_pressure_reaches_room
 #print axioms Varuna.Instances.SeedCache.bug_remove_torrent_forgets_buffer_causes_deadlock
+#print axioms Varuna.Instances.SeedCache.window_base_distinguishes_cache_keys
 
 #print axioms Varuna.Instances.UtpSharedPacket.utp_step_preserves_inv
 #print axioms Varuna.Instances.UtpSharedPacket.utp_in_place_retransmit_no_concurrent_mutation

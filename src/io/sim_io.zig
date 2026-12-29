@@ -785,6 +785,9 @@ pub const SimIO = struct {
     /// Wall-time-in-nanoseconds of the simulated clock. The driver
     /// (`Simulator.step`) advances this; `tick` delivers everything due.
     now_ns: u64 = 0,
+    /// Disk read operations and requested bytes seen by this backend (tests).
+    disk_read_ops: u64 = 0,
+    disk_read_bytes: u64 = 0,
 
     /// Strictly-increasing submission counter. Combined with the PRNG it
     /// becomes the heap tiebreaker.
@@ -2443,6 +2446,8 @@ pub const SimIO = struct {
     }
 
     fn doRead(self: *SimIO, op: ifc.ReadOp) anyerror!usize {
+        self.disk_read_ops +|= 1;
+        self.disk_read_bytes +|= op.buf.len;
         if (self.takeFdFault(op.fd, "read")) |err| return err;
         const r = self.rng.random();
         // Fault injection is the higher-priority signal: when both a
