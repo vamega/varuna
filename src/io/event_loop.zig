@@ -1745,7 +1745,7 @@ pub fn EventLoopOf(comptime IO: type) type {
         pub fn dropPrivateTrackerPeers(self: *Self, torrent_id: TorrentId) void {
             const tc = self.getTorrentContext(torrent_id) orelse return;
             std.debug.assert(tc.is_private);
-            tc.peer_candidates.entries.clearRetainingCapacity();
+            tc.peer_candidates.clear();
             _ = self.dialing_torrents.swapRemove(torrent_id);
             while (tc.peer_slots.items.len > 0) self.removePeer(tc.peer_slots.items[tc.peer_slots.items.len - 1]);
         }

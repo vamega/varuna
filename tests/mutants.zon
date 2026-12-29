@@ -5775,4 +5775,10 @@
         .old = "                self.saved_doubt_pending_gen == pending_gen and\n",
         .new = "",
     },
+    .{
+        .name = "candidate-index-moved-entry-not-reindexed",
+        .file = "src/io/peer_candidates.zig",
+        .old = "                    const slot = self.index.getPtr(moved_key) orelse unreachable;\n                    slot.* = @intCast(evict_idx);",
+        .new = "                    const slot = self.index.getPtr(moved_key) orelse unreachable;\n                    _ = slot;",
+    },
 }
