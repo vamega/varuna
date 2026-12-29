@@ -983,15 +983,18 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
         }
 
         /// Count disk spans per resolved domain for `piece_index` without
-        /// allocating. Does not admit or consume `next_piece`.
+        /// allocating. Does not admit or consume `next_piece`. Returns the
+        /// planned non-padding read span count, including spans whose device
+        /// is unresolved (`domain == 0`), matching `slot.taken_reads`.
         fn buildPieceCharges(
             self: *Self,
             piece_index: u32,
             now_ms: i64,
             set: *disk_scheduler.ChargeSet,
-        ) !void {
-            const scheduler = self.scheduler orelse return;
+        ) !u32 {
+            const scheduler = self.scheduler orelse return 1;
             const layout = self.session.layout;
+            var total_spans: u32 = 0;
             var scratch: [8]Layout.Span = undefined;
             const mapped = layout.mapPiece(piece_index, &scratch) catch |err| switch (err) {
                 error.SpanBufferTooSmall => {
@@ -1003,16 +1006,22 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
                         const file = layout.files[idx];
                         if (file.torrent_offset >= piece_end) break;
                         if (file.length == 0) continue;
+                        if (comptime @hasField(@TypeOf(file), "is_padding")) {
+                            if (file.is_padding) continue;
+                        }
                         const lo = @max(piece_start, file.torrent_offset);
                         const hi = @min(piece_end, file.torrent_offset + file.length);
                         if (lo >= hi) continue;
+                        total_spans +|= 1;
                         try self.addFileCharge(scheduler, idx, hi - lo, now_ms, set);
                     }
-                    return;
+                    return @max(@as(u32, 1), total_spans);
                 },
                 else => return err,
             };
+            total_spans +|= @intCast(mapped.len);
             for (mapped) |span| try self.addFileCharge(scheduler, span.file_index, span.length, now_ms, set);
+            return @max(@as(u32, 1), total_spans);
         }
 
         /// Global recheck isolation: when other domains are active, cap any
@@ -1024,12 +1033,12 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
             scheduler: *const disk_scheduler.Scheduler,
             budget: *const Budget,
             charges: *const disk_scheduler.ChargeSet,
+            planned_reads: u32,
             piece_size: u64,
         ) bool {
             if (charges.isEmpty()) return true;
             const active_domains = scheduler.activeDomainCount();
-            const total_reads = charges.totalSpans();
-            const after_reads = budget.reads +| total_reads;
+            const after_reads = budget.reads +| planned_reads;
             const after_bytes = budget.bytes +| piece_size;
             const reserve_reads = @max(@as(u32, 1), @as(u32, @intCast((@as(u64, budget.max_reads) * 7) / 8)));
             const reserve_bytes = @max(
@@ -1104,13 +1113,13 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
             var charges: disk_scheduler.ChargeSet = .{};
             if (self.scheduler) |scheduler| {
                 const now_ms = self.schedulerNowMs();
-                self.buildPieceCharges(piece_index, now_ms, &charges) catch {
+                const planned_reads = self.buildPieceCharges(piece_index, now_ms, &charges) catch {
                     log.warn("failed to charge recheck piece", .{ .piece = piece_index });
                     charges.discard(self.allocator);
                     return false;
                 };
                 if (self.budget) |budget| {
-                    if (!self.recheckReserveAllows(scheduler, budget, &charges, piece_size)) {
+                    if (!self.recheckReserveAllows(scheduler, budget, &charges, planned_reads, piece_size)) {
                         charges.discard(self.allocator);
                         return false;
                     }

@@ -89,6 +89,15 @@ Follow-up review fixed seven safety, classifier, and test issues:
   cache eviction before reserve deferral, and recheck bytes surviving through
   hashing.
 
+Follow-up surgical fixes: `StorageDomain.hasLiveWork()` includes live
+`write_bytes`/`recheck_bytes`/`seed_read_bytes` so hashing-only domains count in
+`activeDomainCount()` and are never recycled. `buildPieceCharges` returns the
+planned non-padding span count (including unresolved `domain == 0` spans) so
+the 7/8 global recheck read reserve cannot be slipped past by mixed
+known/unknown-device pieces. Recheck reserve tests now unmask the 7/8 global
+reserve and the independent 50% per-domain cap, plus regressions for
+hashing-only domain retention and unresolved-device read budgeting.
+
 ## What was learned
 
 - Classifying a window from its individual clipped file spans is necessary for

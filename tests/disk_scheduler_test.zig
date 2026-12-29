@@ -2005,7 +2005,7 @@ test "disk scheduler phase2: slow reads cannot consume the 12.5% seed buffer res
     try testing.expectEqual(@as(u32, 0), slow_d.totalOutstanding());
 }
 
-test "disk scheduler phase2: slow rechecks leave global reserve and domain share for fast disks" {
+test "disk scheduler phase2: slow rechecks leave the 7/8 global read reserve for fast disks" {
     const allocator = testing.allocator;
     const piece_len: u32 = 64 * 1024;
     const piece_count: u32 = 8;
@@ -2016,10 +2016,7 @@ test "disk scheduler phase2: slow rechecks leave global reserve and domain share
     const slow1 = try buildRecheckSession(allocator, piece_count, piece_len);
     defer slow1.session.deinit(allocator);
     defer allocator.free(slow1.data);
-    const slow3 = try buildRecheckSession(allocator, 1, piece_len);
-    defer slow3.session.deinit(allocator);
-    defer allocator.free(slow3.data);
-    const nvme = try buildRecheckSession(allocator, 1, piece_len);
+    const nvme = try buildRecheckSession(allocator, piece_count, piece_len);
     defer nvme.session.deinit(allocator);
     defer allocator.free(nvme.data);
 
@@ -2042,8 +2039,8 @@ test "disk scheduler phase2: slow rechecks leave global reserve and domain share
     el.disk_scheduler.setProfile(nvme_id, .nonrotational);
     const slow_d = el.disk_scheduler.domain(slow_id);
     const nvme_d = el.disk_scheduler.domain(nvme_id);
-    // Keep the ordinary read window well above both halves/reserves so it
-    // cannot mask the recheck domain cap or global reserve.
+    // Keep the ordinary read window well above the reserve so it cannot mask
+    // the 7/8 global read reserve.
     slow_d.cwnd = 128;
     nvme_d.cwnd = 128;
 
@@ -2052,32 +2049,31 @@ test "disk scheduler phase2: slow rechecks leave global reserve and domain share
     const Done = struct {
         fn cb(_: *EL.AsyncRecheck) void {}
     };
-    // 14 rechecks × 4 slots = 56 reads = 7/8 of the 64-read budget.
-    for (0..14) |_| {
+    // 15 slow rechecks can ask for 60 reads; only 56 = 7/8 of the budget fit.
+    for (0..15) |_| {
         try el.startRecheckOf(&slow1.session, &slow_fds, &slow_devs, 0, null, null, Done.cb, null);
     }
     try testing.expectEqual(@as(u32, 56), el.recheck_budget.reads);
     try testing.expectEqual(@as(u32, 56), slow_d.outstanding[@backingInt(ds.Lane.recheck)]);
     try testing.expectEqual(@as(u32, 1), el.disk_scheduler.activeDomainCount());
     try testing.expectEqual(@as(usize, 56 * piece_len), slow_d.recheck_bytes);
-
-    // The fast NVMe recheck immediately claims the reserved eighth.
-    try el.startRecheckOf(&nvme.session, &nvme_fds, &nvme_devs, 0, null, null, Done.cb, null);
-    try testing.expectEqual(@as(u32, 57), el.recheck_budget.reads);
-    try testing.expectEqual(@as(u32, 1), nvme_d.outstanding[@backingInt(ds.Lane.recheck)]);
-    try testing.expectEqual(@as(u32, 56), slow_d.outstanding[@backingInt(ds.Lane.recheck)]);
-    try testing.expectEqual(@as(u32, 2), el.disk_scheduler.activeDomainCount());
-    try testing.expectEqual(@as(usize, piece_len), nvme_d.recheck_bytes);
-
-    // With two active domains, a single domain may not exceed half the budget.
-    try el.startRecheckOf(&slow3.session, &slow_fds, &slow_devs, 0, null, null, Done.cb, null);
-    try testing.expectEqual(@as(u32, 57), el.recheck_budget.reads);
-    try testing.expectEqual(@as(u32, 56), slow_d.outstanding[@backingInt(ds.Lane.recheck)]);
-    try testing.expectEqual(@as(usize, 16), el.rechecks.items.len);
+    try testing.expectEqual(@as(usize, 15), el.rechecks.items.len);
     try testing.expectEqual(
         @as(u32, 0),
-        el.rechecks.items[15].in_flight_reads + el.rechecks.items[15].in_flight_hashes,
+        el.rechecks.items[14].in_flight_reads + el.rechecks.items[14].in_flight_hashes,
     );
+
+    // Fast NVMe rechecks admit into the remaining 8 reserved reads (4 slots
+    // each, two rechecks), even with the slow domain still at 56.
+    try el.startRecheckOf(&nvme.session, &nvme_fds, &nvme_devs, 0, null, null, Done.cb, null);
+    try testing.expectEqual(@as(u32, 60), el.recheck_budget.reads);
+    try testing.expectEqual(@as(u32, 4), nvme_d.outstanding[@backingInt(ds.Lane.recheck)]);
+    try el.startRecheckOf(&nvme.session, &nvme_fds, &nvme_devs, 0, null, null, Done.cb, null);
+    try testing.expectEqual(@as(u32, 64), el.recheck_budget.reads);
+    try testing.expectEqual(@as(u32, 8), nvme_d.outstanding[@backingInt(ds.Lane.recheck)]);
+    try testing.expectEqual(@as(u32, 56), slow_d.outstanding[@backingInt(ds.Lane.recheck)]);
+    try testing.expectEqual(@as(u32, 2), el.disk_scheduler.activeDomainCount());
+    try testing.expectEqual(@as(usize, 8 * piece_len), nvme_d.recheck_bytes);
 
     el.cancelAllRechecks();
     try pump(&el, 300 * ns_per_ms, 5 * ns_per_ms);
@@ -2087,6 +2083,162 @@ test "disk scheduler phase2: slow rechecks leave global reserve and domain share
     try testing.expectEqual(@as(usize, 0), nvme_d.recheck_bytes);
     try testing.expectEqual(@as(u32, 0), slow_d.totalOutstanding());
     try testing.expectEqual(@as(u32, 0), nvme_d.totalOutstanding());
+}
+
+test "disk scheduler phase2: recheck 50% per-domain cap applies below the 7/8 global reserve" {
+    const allocator = testing.allocator;
+    const piece_len: u32 = 64 * 1024;
+    const fd_a: posix.fd_t = 245;
+    const fd_b: posix.fd_t = 246;
+    const dev_a = StorageDevice{ .backing = 0x341, .mount = 0x341 };
+    const dev_b = StorageDevice{ .backing = 0x342, .mount = 0x342 };
+    const sess_a = try buildRecheckSession(allocator, 8, piece_len);
+    defer sess_a.session.deinit(allocator);
+    defer allocator.free(sess_a.data);
+    const sess_b = try buildRecheckSession(allocator, 1, piece_len);
+    defer sess_b.session.deinit(allocator);
+    defer allocator.free(sess_b.data);
+    var el = try initLoop(allocator, .{ .hostility = .none, .pending_capacity = 4096 });
+    defer el.deinit();
+    try el.io.setDiskQueue(1, 16);
+    try el.io.setFileDiskProfile(fd_a, .{ .queue_id = 1, .read_ns = 1 * ns_per_ms });
+    try el.io.setFileDiskProfile(fd_b, .{ .queue_id = 1, .read_ns = 1 * ns_per_ms });
+    try el.io.setFileBytes(fd_a, sess_a.data);
+    try el.io.setFileBytes(fd_b, sess_b.data);
+    const fds_a = [_]posix.fd_t{fd_a};
+    const devs_a = [_]?StorageDevice{dev_a};
+    const fds_b = [_]posix.fd_t{fd_b};
+    const devs_b = [_]?StorageDevice{dev_b};
+    const now_ms = el.clock.monotonicMs();
+    const id_a = el.disk_scheduler.resolve(dev_a, now_ms);
+    const id_b = el.disk_scheduler.resolve(dev_b, now_ms);
+    el.disk_scheduler.setProfile(id_a, .nonrotational);
+    el.disk_scheduler.setProfile(id_b, .nonrotational);
+    const d_a = el.disk_scheduler.domain(id_a);
+    const d_b = el.disk_scheduler.domain(id_b);
+    d_a.cwnd = 128;
+    d_b.cwnd = 128;
+    el.recheck_budget.max_reads = 64;
+    el.recheck_budget.max_bytes = 64 * 1024 * 1024;
+    const Done = struct {
+        fn cb(_: *EL.AsyncRecheck) void {}
+    };
+    // 8 fast rechecks on A fill half the global budget: 32 reads, well below
+    // the 56-read 7/8 reserve.
+    for (0..8) |_| {
+        try el.startRecheckOf(&sess_a.session, &fds_a, &devs_a, 0, null, null, Done.cb, null);
+    }
+    try testing.expectEqual(@as(u32, 32), el.recheck_budget.reads);
+    try testing.expectEqual(@as(u32, 32), d_a.outstanding[@backingInt(ds.Lane.recheck)]);
+    // One read on B makes activeDomainCount() == 2 (budget.reads = 33 < 56).
+    try el.startRecheckOf(&sess_b.session, &fds_b, &devs_b, 0, null, null, Done.cb, null);
+    try testing.expectEqual(@as(u32, 33), el.recheck_budget.reads);
+    try testing.expectEqual(@as(u32, 2), el.disk_scheduler.activeDomainCount());
+    // A 33rd read on A exceeds half the budget; B's second read still admits.
+    try el.startRecheckOf(&sess_a.session, &fds_a, &devs_a, 0, null, null, Done.cb, null);
+    try testing.expectEqual(@as(u32, 33), el.recheck_budget.reads);
+    try testing.expectEqual(@as(u32, 32), d_a.outstanding[@backingInt(ds.Lane.recheck)]);
+    try testing.expectEqual(@as(usize, 10), el.rechecks.items.len);
+    try testing.expectEqual(
+        @as(u32, 0),
+        el.rechecks.items[9].in_flight_reads + el.rechecks.items[9].in_flight_hashes,
+    );
+    try el.startRecheckOf(&sess_b.session, &fds_b, &devs_b, 0, null, null, Done.cb, null);
+    try testing.expectEqual(@as(u32, 34), el.recheck_budget.reads);
+    try testing.expectEqual(@as(u32, 2), d_b.outstanding[@backingInt(ds.Lane.recheck)]);
+    el.cancelAllRechecks();
+    try pump(&el, 300 * ns_per_ms, 5 * ns_per_ms);
+    try testing.expectEqual(@as(u32, 0), el.recheck_budget.reads);
+    try testing.expectEqual(@as(u64, 0), el.recheck_budget.bytes);
+    try testing.expectEqual(@as(usize, 0), d_a.recheck_bytes);
+    try testing.expectEqual(@as(usize, 0), d_b.recheck_bytes);
+    try testing.expectEqual(@as(u32, 0), d_a.totalOutstanding());
+    try testing.expectEqual(@as(u32, 0), d_b.totalOutstanding());
+}
+
+test "disk scheduler phase2: recheck global reserve counts spans with unresolved devices" {
+    const allocator = testing.allocator;
+    const piece_len: u32 = 64 * 1024;
+    const slow_fd: posix.fd_t = 247;
+    const unknown_fd: posix.fd_t = 248;
+    const dev_slow = StorageDevice{ .backing = 0x351, .mount = 0x351 };
+    const initial = try buildRecheckSession(allocator, 2, piece_len);
+    defer initial.session.deinit(allocator);
+    defer allocator.free(initial.data);
+    const mixed_torrent = try buildMultiFileTorrent(allocator, "mix", 2, piece_len, 2 * piece_len, 1);
+    defer allocator.free(mixed_torrent);
+    const mixed = try Session.load(allocator, mixed_torrent, "/tmp");
+    defer mixed.deinit(allocator);
+    var el = try initLoop(allocator, .{ .hostility = .none, .pending_capacity = 4096 });
+    defer el.deinit();
+    try el.io.setDiskQueue(1, 8);
+    try el.io.setFileDiskProfile(slow_fd, .{ .queue_id = 1, .read_ns = 10 * ns_per_ms });
+    try el.io.setFileBytes(slow_fd, initial.data);
+    const slow_fds = [_]posix.fd_t{slow_fd};
+    const slow_devs = [_]?StorageDevice{dev_slow};
+    const mixed_fds = [_]posix.fd_t{ slow_fd, unknown_fd };
+    const mixed_devs = [_]?StorageDevice{ dev_slow, null };
+    const id = el.disk_scheduler.resolve(dev_slow, el.clock.monotonicMs());
+    el.disk_scheduler.setProfile(id, .rotational);
+    const d = el.disk_scheduler.domain(id);
+    d.cwnd = 128;
+    el.recheck_budget.max_reads = 4;
+    el.recheck_budget.max_bytes = 64 * 1024 * 1024;
+    const Done = struct {
+        fn cb(_: *EL.AsyncRecheck) void {}
+    };
+    try el.startRecheckOf(&initial.session, &slow_fds, &slow_devs, 0, null, null, Done.cb, null);
+    try testing.expectEqual(@as(u32, 2), el.recheck_budget.reads);
+    // The mixed piece has one slow span and one unresolved (domain 0) span:
+    // planned_reads = 2 takes the slow domain to 4 > 7/8 of 4 (=3).
+    try el.startRecheckOf(&mixed, &mixed_fds, &mixed_devs, 0, null, null, Done.cb, null);
+    try testing.expectEqual(@as(u32, 2), el.recheck_budget.reads);
+    try testing.expectEqual(@as(u32, 2), d.outstanding[@backingInt(ds.Lane.recheck)]);
+    try testing.expectEqual(
+        @as(u32, 0),
+        el.rechecks.items[1].in_flight_reads + el.rechecks.items[1].in_flight_hashes,
+    );
+    el.cancelAllRechecks();
+    try pump(&el, 200 * ns_per_ms, 5 * ns_per_ms);
+    try testing.expectEqual(@as(u32, 0), el.recheck_budget.reads);
+}
+
+test "disk scheduler phase2: hashing-only domain counts active and is not recycled" {
+    var sched: ds.Scheduler = .{};
+    const dev_a = StorageDevice{ .backing = 0x601, .mount = 0x601 };
+    const id_a = sched.resolve(dev_a, 1_000);
+    try testing.expect(id_a != 0);
+    const gen = sched.domain(id_a).generation;
+    const charge = ds.Charge{ .domain = id_a, .generation = gen, .spans = 1, .bytes = 4096 };
+    sched.admitChargeUnconditional(charge, .recheck, 1_000);
+    sched.releaseChargedSpans(charge, .recheck);
+    const da = sched.domain(id_a);
+    try testing.expectEqual(@as(u32, 0), da.totalOutstanding());
+    try testing.expectEqual(@as(u32, 0), da.totalPhysical());
+    try testing.expectEqual(@as(usize, 4096), da.recheck_bytes);
+    try testing.expectEqual(@as(usize, 4096), da.totalLiveBytes());
+    try testing.expect(da.hasLiveWork());
+    try testing.expectEqual(@as(u32, 1), sched.activeDomainCount());
+
+    var i: u32 = 1;
+    while (i < ds.reserved_domain_count) : (i += 1) {
+        const dev = StorageDevice{ .backing = 0x700 + i, .mount = 0x700 + i };
+        const id = sched.resolve(dev, 2_000);
+        try testing.expect(id != 0 and id != id_a);
+        try testing.expect(sched.tryAdmit(id, .write, 1, 2_000));
+    }
+    try testing.expectEqual(@as(u32, 64), sched.activeDomainCount());
+    // All slots are filled; the hashing-only domain must not be recycled even
+    // after 60 s idle, so the new device overflows to domain 0.
+    const overflow = sched.resolve(.{ .backing = 0x999, .mount = 0x999 }, 120_000);
+    try testing.expectEqual(@as(ds.DomainId, 0), overflow);
+    try testing.expectEqual(@as(u64, 1), sched.overflow_count);
+    try testing.expectEqual(@as(?u64, 0x601), sched.domain(id_a).backing);
+    try testing.expectEqual(@as(usize, 4096), sched.domain(id_a).recheck_bytes);
+
+    sched.releaseChargedBytes(charge, .recheck);
+    try testing.expectEqual(@as(usize, 0), sched.domain(id_a).recheck_bytes);
+    try testing.expectEqual(@as(u32, 63), sched.activeDomainCount());
 }
 
 fn appendV2TreeFile(

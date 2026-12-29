@@ -549,6 +549,14 @@ pub const StorageDomain = struct {
             (self.physical[2] +| self.physical[3]);
     }
 
+    pub fn totalLiveBytes(self: *const StorageDomain) usize {
+        return self.write_bytes +| self.recheck_bytes +| self.seed_read_bytes;
+    }
+
+    pub fn hasLiveWork(self: *const StorageDomain) bool {
+        return self.totalOutstanding() != 0 or self.totalPhysical() != 0 or self.totalLiveBytes() != 0;
+    }
+
     pub fn readLimit(self: *const StorageDomain) u32 {
         const window = @as(u32, self.cwnd);
         const write_reserve = @max(1, (window + 7) / 8);
@@ -744,12 +752,12 @@ pub const Scheduler = struct {
         h.last_sample_ms = now_ms;
     }
 
-    /// Number of domains with logical or physical I/O currently active.
+    /// Number of domains with logical/physical I/O or live byte charges.
     pub fn activeDomainCount(self: *const Scheduler) u32 {
         var count: u32 = 0;
         for (1..domain_slots) |i| {
             const d = &self.domains[i];
-            if (d.backing != null and (d.totalOutstanding() != 0 or d.totalPhysical() != 0)) count += 1;
+            if (d.backing != null and d.hasLiveWork()) count += 1;
         }
         return count;
     }
@@ -811,7 +819,7 @@ pub const Scheduler = struct {
 
     /// Resolve the domain for `device` at `now_ms`. Unknown devices and table
     /// overflow map to domain 0 (unthrottled). Idle domains unused for 60 s
-    /// with no logical or physical operations may be recycled.
+    /// with no logical/physical operations or live byte charges may be recycled.
     pub fn resolve(self: *Scheduler, device: ?disk_failure.StorageDevice, now_ms: i64) DomainId {
         const dev = device orelse return 0;
         const backing = dev.backing;
@@ -842,7 +850,7 @@ pub const Scheduler = struct {
             var oldest_active: i64 = std.math.maxInt(i64);
             for (1..domain_slots) |i| {
                 const d = &self.domains[i];
-                if (d.totalOutstanding() != 0 or d.totalPhysical() != 0) continue;
+                if (d.hasLiveWork()) continue;
                 if (d.last_active_ms <= now_ms and now_ms -| d.last_active_ms >= 60_000) {
                     if (d.last_active_ms <= oldest_active) {
                         oldest_active = d.last_active_ms;

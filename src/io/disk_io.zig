@@ -346,6 +346,9 @@ pub fn canAcceptDownloadPiece(
                     const file = layout.files[idx];
                     if (file.torrent_offset >= piece_end) break;
                     if (file.length == 0) continue;
+                    if (comptime @hasField(@TypeOf(file), "is_padding")) {
+                        if (file.is_padding) continue;
+                    }
                     const lo = @max(piece_start, file.torrent_offset);
                     const hi = @min(piece_end, file.torrent_offset + file.length);
                     if (lo >= hi) continue;
