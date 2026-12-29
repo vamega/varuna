@@ -196,7 +196,8 @@ test "reads calls with their targets and stacks" {
 }
 
 /// Traces a seeder and two leechers, one over TCP and one over uTP, from start to
-/// stop: check of the data, announces, transfer, pause, move and delete.
+/// stop: check of the data, announces, transfer, pause, move and delete. Then a
+/// v2 transfer whose seeder must read its file to answer a hash request.
 pub fn run(shell: *Shell, args: []const []const u8) !void {
     if (args.len != 0) return error.InvalidArgument;
     if (try harness.findExecutable(shell, "strace") == null) {
@@ -227,6 +228,184 @@ pub fn check(shell: *Shell, trace_dir: []const u8) !void {
         try parseThread(arena, text, &calls);
     }
     try judge(arena, calls.items);
+}
+
+/// The payload of the v2 transfer: one file of four pieces, so that its Merkle
+/// tree does not fit in its root and a peer must ask for the hashes.
+const v2 = struct {
+    const name = "v2.bin";
+    const piece_length: u32 = 32 * 1024;
+    const size: u64 = 4 * piece_length;
+    const block_size: u32 = 16 * 1024;
+    const seed: u64 = 23;
+};
+
+const Sha256 = std.crypto.hash.sha2.Sha256;
+
+fn sha256(data: []const u8) [32]u8 {
+    var digest: [32]u8 = undefined;
+    Sha256.hash(data, &digest, .{});
+    return digest;
+}
+
+fn hashPair(left: [32]u8, right: [32]u8) [32]u8 {
+    var hasher = Sha256.init(.{});
+    hasher.update(&left);
+    hasher.update(&right);
+    var digest: [32]u8 = undefined;
+    hasher.final(&digest);
+    return digest;
+}
+
+/// The root over a power-of-two layer of hashes.
+fn layerRoot(allocator: std.mem.Allocator, hashes: []const [32]u8) ![32]u8 {
+    std.debug.assert(std.math.isPowerOfTwo(hashes.len));
+    const current = try allocator.dupe([32]u8, hashes);
+    defer allocator.free(current);
+    var len = current.len;
+    while (len > 1) {
+        for (0..len / 2) |i| current[i] = hashPair(current[2 * i], current[2 * i + 1]);
+        len /= 2;
+    }
+    return current[0];
+}
+
+/// The hashes of the pieces of one file, as BEP 52 builds them: blocks of 16
+/// KiB, and each piece a tree over the blocks of the piece, with zero hashes
+/// for the blocks past the end of the file.
+fn pieceHashes(allocator: std.mem.Allocator, data: []const u8, piece_length: u32) ![]([32]u8) {
+    std.debug.assert(piece_length >= v2.block_size and std.math.isPowerOfTwo(piece_length));
+    const piece_count: usize = @intCast(std.math.divCeil(u64, data.len, piece_length) catch unreachable);
+    if (piece_count == 0) return error.EmptyFile;
+    const length: u32 = @intCast(@min(piece_length, data.len));
+    const leaf_count: usize = std.math.ceilPowerOfTwoAssert(usize, (length + v2.block_size - 1) / v2.block_size);
+
+    const hashes = try allocator.alloc([32]u8, piece_count);
+    errdefer allocator.free(hashes);
+    const leaves = try allocator.alloc([32]u8, leaf_count);
+    defer allocator.free(leaves);
+    for (hashes, 0..) |*hash, i| {
+        const start = i * piece_length;
+        const piece = data[start..@min(start + piece_length, data.len)];
+        for (leaves, 0..) |*leaf, b| {
+            const block_start = @min(b * v2.block_size, piece.len);
+            const block = piece[block_start..@min(block_start + v2.block_size, piece.len)];
+            leaf.* = if (block.len > 0) sha256(block) else @splat(0);
+        }
+        hash.* = try layerRoot(allocator, leaves);
+    }
+    return hashes;
+}
+
+/// The `pieces root` of one file: the Merkle tree over its pieces, padded to a
+/// power of two with the hash of a piece past the end.
+fn fileRoot(allocator: std.mem.Allocator, hashes: []const [32]u8, piece_length: u32) ![32]u8 {
+    const padded_count = std.math.ceilPowerOfTwoAssert(usize, hashes.len);
+    const padded = try allocator.alloc([32]u8, padded_count);
+    defer allocator.free(padded);
+    @memcpy(padded[0..hashes.len], hashes);
+    if (hashes.len < padded_count) {
+        const leaves_per_piece = std.math.ceilPowerOfTwoAssert(usize, (piece_length + v2.block_size - 1) / v2.block_size);
+        const empty_leaves = try allocator.alloc([32]u8, leaves_per_piece);
+        defer allocator.free(empty_leaves);
+        @memset(empty_leaves, @splat(0));
+        const empty_piece = try layerRoot(allocator, empty_leaves);
+        @memset(padded[hashes.len..], empty_piece);
+    }
+    return try layerRoot(allocator, padded);
+}
+
+/// Writes a single-file pure v2 torrent without `piece layers`. A seeder of it
+/// has to read the file to build the tree that a BEP 52 peer asks for; a
+/// torrent with the layers answers from memory. The returned Fixture carries
+/// only the fields that `Node` uses, and its payload is this one file.
+fn createV2Fixture(shell: *Shell, dir: []const u8, tracker_url: []const u8) !Fixture {
+    const allocator = shell.arena.allocator();
+    const root = try shell.path(&.{ dir, "source" });
+    try shell.makePath(root);
+    const file = try shell.path(&.{ root, v2.name });
+    try harness.writeRandomFile(file, v2.size, v2.seed);
+
+    const data = try fs.cwd().readFileAlloc(allocator, file, v2.size + 1);
+    const hashes = try pieceHashes(allocator, data, v2.piece_length);
+    const root_hash = try fileRoot(allocator, hashes, v2.piece_length);
+
+    var output: std.ArrayList(u8) = .empty;
+    try output.print(allocator, "d8:announce{d}:{s}4:infod9:file treed6:{s}d0:d6:lengthi{d}e11:pieces root32:", .{
+        tracker_url.len, tracker_url, v2.name, v2.size,
+    });
+    try output.appendSlice(allocator, &root_hash);
+    try output.print(allocator, "eee12:meta versioni2e4:name{d}:{s}12:piece lengthi{d}eee", .{
+        v2.name.len, v2.name, v2.piece_length,
+    });
+
+    const torrent = try shell.path(&.{ dir, "payload.torrent" });
+    try shell.writeFile(torrent, output.items);
+    return .{
+        .root = root,
+        .torrent = torrent,
+        .info_hash = try harness.torrentInfoHash(shell, torrent),
+    };
+}
+
+test "the v2 file tree is BEP 52's" {
+    const allocator = std.testing.allocator;
+    // The same file and torrent that the hash message tests use, whose tree
+    // follows from the BEP 52 text alone.
+    const size = 4 * 32768 + 20000;
+    const data = try allocator.alloc(u8, size);
+    defer allocator.free(data);
+    for (data, 0..) |*byte, i| byte.* = @intCast(i % 251);
+
+    var expected_root: [32]u8 = undefined;
+    _ = std.fmt.hexToBytes(&expected_root, "1cb0f8e8dd90f3dcffd5d87879d4021ac7d03bdf446c84e0e5fe074c8bb62ded") catch unreachable;
+    var expected_layer: [160]u8 = undefined;
+    _ = std.fmt.hexToBytes(&expected_layer, "d9e13d0b676ad681164ef0b7b5910d1328ea83a047cad57e619d76bbe3a08525e28097eaaa55956702cf8195d1a551dbabb63e3d679b294cf33d506a6b5ef479" ++
+        "c652249676984ba0be8db1d26efa9e0c67cd14299b02eaab326419a0f91a1aecac13964b51d3110275d8500b340b92fd2ac4bab61bd18eef21651b1e26ec4a78" ++
+        "63e5db4c752b68f813772b7a2803ca2113e6275032304636e433870dba122068") catch unreachable;
+
+    const hashes = try pieceHashes(allocator, data, v2.piece_length);
+    defer allocator.free(hashes);
+    try std.testing.expectEqual(@as(usize, 5), hashes.len);
+    try std.testing.expectEqualSlices(u8, &expected_layer, std.mem.sliceAsBytes(hashes));
+    const root_hash = try fileRoot(allocator, hashes, v2.piece_length);
+    try std.testing.expectEqualSlices(u8, &expected_root, &root_hash);
+}
+
+/// Starts two daemons under strace that move a v2 torrent without `piece
+/// layers`, so that the seeder must read its file to answer the leecher's
+/// request for the Merkle hashes.
+fn v2Transfer(shell: *Shell, dir: []const u8, trace_dir: []const u8) !void {
+    const v2_dir = try shell.path(&.{ dir, "v2" });
+    try shell.makePath(v2_dir);
+    const tracker_port = try shell.portOrFree(null);
+    const fixture = try createV2Fixture(shell, v2_dir, try shell.fmt("http://127.0.0.1:{d}/announce", .{tracker_port}));
+    var tracker = try harness.startTracker(shell, v2_dir, tracker_port, fixture.info_hash);
+    defer tracker.stop();
+
+    var seeder: Node = try .create(shell, dir, "v2-seeder", fixture, .{ .transport = "tcp_only" });
+    defer seeder.stop();
+    var leecher: Node = try .create(shell, dir, "v2-leecher", fixture, .{ .transport = "tcp_only" });
+    defer leecher.stop();
+    try shell.exec(&.{
+        "cp",
+        try shell.path(&.{ fixture.root, v2.name }),
+        try shell.path(&.{ seeder.data_dir, v2.name }),
+    }, .{});
+
+    for ([_]*Node{ &seeder, &leecher }) |node| {
+        const trace = try straceArgv(shell, trace_dir, node.name);
+        node.prefix = try std.mem.concat(shell.arena.allocator(), []const u8, &.{ trace, &.{ "-E", "MALLOC_ARENA_MAX=1" } });
+        try node.start();
+    }
+    try seeder.addAndCheck(fixture, 1);
+    try leecher.add(fixture);
+    try leecher.waitForProgress(1, 120);
+    try shell.exec(&.{
+        "cmp",
+        try shell.path(&.{ fixture.root, v2.name }),
+        try shell.path(&.{ leecher.data_dir, v2.name }),
+    }, .{});
 }
 
 fn work(shell: *Shell, dir: []const u8, trace_dir: []const u8) !void {
@@ -275,6 +454,7 @@ fn work(shell: *Shell, dir: []const u8, trace_dir: []const u8) !void {
     @import("thread_compat").sleep(2 * std.time.ns_per_s);
     try over_utp.post("/api/v2/torrents/delete", try shell.fmt("hashes={s}&deleteFiles=true", .{hash}));
     @import("thread_compat").sleep(2 * std.time.ns_per_s);
+    try v2Transfer(shell, dir, trace_dir);
 }
 
 /// The ring wakes the loop, so it has little to read by itself. A read in every
