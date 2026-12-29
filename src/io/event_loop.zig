@@ -461,8 +461,7 @@ pub fn EventLoopOf(comptime IO: type) type {
         next_seed_read_id: u32 = 1,
 
         // Piece read cache for seed mode (avoid re-reading from disk per block)
-        cached_piece: ?DownloadingPieceKey = null,
-        cached_piece_buffer: ?*PieceBuffer = null,
+        seed_cache: seed_handler.SeedPieceCache = .{},
 
         // Huge page piece cache buffer pool (optional, configured at init time).
         // When allocated, piece read buffers are served from this pool instead
@@ -1010,7 +1009,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             // Now that the kernel has completed all pending operations,
             // it is safe to free the buffers they referenced.
             // Free piece cache (only if not from huge page pool)
-            seed_handler.dropCachedPiece(self);
+            self.seed_cache.dropAll(self);
             seed_handler.dropQueuedResponses(self);
             // Free huge page cache pool
             {
@@ -1480,9 +1479,7 @@ pub fn EventLoopOf(comptime IO: type) type {
                 tc.peer_candidates = .{};
                 self.unregisterTorrentHashes(tc.info_hash, tc.info_hash_v2);
             }
-            if (self.cached_piece) |cached| {
-                if (cached.torrent_id == torrent_id) seed_handler.dropCachedPiece(self);
-            }
+            self.seed_cache.dropForTorrent(self, torrent_id);
             if (self.getTorrentContext(torrent_id) == null) return;
             self.torrents.items[torrentIndex(torrent_id)] = null;
             self.removeActiveTorrentId(torrent_id);
