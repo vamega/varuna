@@ -560,28 +560,13 @@ fn missingOfIo(io: anytype, fd: posix.fd_t, length: u64) ?disk_space.Missing {
     return disk_space.missing(fd, length);
 }
 
-const StatxWait = struct {
-    completion: io_interface.Completion = .{},
-    pending: usize = 1,
-    result: ?anyerror = null,
-
-    fn done(userdata: ?*anyopaque, _: *io_interface.Completion, result: io_interface.Result) io_interface.CallbackAction {
-        const self: *StatxWait = @ptrCast(@alignCast(userdata.?));
-        self.result = if (result.statx) |_| null else |err| err;
-        self.pending -= 1;
-        return .disarm;
-    }
-};
-
 /// Identify a descriptor through the IO backend when no host syscall may be
-/// made on it (the whole-daemon simulator).
+/// made on it (the whole-daemon simulator). `confinement.run` drains the
+/// operation before either borrowed stack buffer leaves this frame.
 fn fileIdentityViaIo(io: anytype, fd: posix.fd_t) !Identity {
     if (comptime !@hasDecl(@TypeOf(io.*), "statx")) return error.OperationNotSupported;
     var info: linux.Statx = undefined;
-    var wait: StatxWait = .{};
-    try io.statx(.{ .dir_fd = fd, .path = "", .flags = linux.AT.EMPTY_PATH, .buf = &info }, &wait.completion, &wait, StatxWait.done);
-    if (drain(io, &wait.pending)) |err| return err;
-    if (wait.result) |err| return err;
+    try confinement.run(.{}, io, .{ .statx = .{ .dir_fd = fd, .path = "", .flags = linux.AT.EMPTY_PATH, .buf = &info } });
     return identityFromStat(info);
 }
 

@@ -623,8 +623,8 @@ const RecheckMutation = struct {
     session: *const varuna.torrent.session.Session,
     fds: []const posix.fd_t,
     replacement_devices: []const ?u64,
-    earlier_ctx: ?*anyopaque = null,
-    replacement_ctx: ?*anyopaque = null,
+    earlier_ctxs: [2]?*anyopaque = .{ null, null },
+    replacement_ctxs: [2]?*anyopaque = .{ null, null },
     completed: usize = 0,
     mutated: bool = false,
     replacement_started: bool = false,
@@ -643,20 +643,22 @@ const RecheckMutation = struct {
         if (self.mutated) return;
         self.mutated = true;
         const before = self.el.rechecks.items.len;
-        _ = self.el.cancelRechecksOf(self.earlier_ctx.?);
-        self.el.startRecheckOf(
-            self.session,
-            self.fds,
-            self.replacement_devices,
-            4,
-            null,
-            null,
-            null,
-            self.replacement_ctx.?,
-        ) catch {
-            self.failed = true;
-            return;
-        };
+        for (self.earlier_ctxs) |ctx_ptr| _ = self.el.cancelRechecksOf(ctx_ptr.?);
+        for (self.replacement_ctxs) |ctx_ptr| {
+            self.el.startRecheckOf(
+                self.session,
+                self.fds,
+                self.replacement_devices,
+                4,
+                null,
+                null,
+                null,
+                ctx_ptr.?,
+            ) catch {
+                self.failed = true;
+                return;
+            };
+        }
         self.replacement_started = true;
         self.len_preserved = self.el.rechecks.items.len == before;
     }
@@ -946,34 +948,38 @@ test "device failure wakes marked rechecks when a completion mutates the recheck
         .fds = t.session.shared_fds.?,
         .replacement_devices = &replacement_devices,
     };
-    var ctx_earlier = RecheckMutation.Ctx{ .state = &state };
+    var ctx_earlier1 = RecheckMutation.Ctx{ .state = &state };
+    var ctx_earlier2 = RecheckMutation.Ctx{ .state = &state };
     var ctx_middle = RecheckMutation.Ctx{ .state = &state };
     var ctx_later = RecheckMutation.Ctx{ .state = &state };
-    var ctx_replacement = RecheckMutation.Ctx{ .state = &state };
-    const replacement_ctx: ?*anyopaque = &ctx_replacement;
-    state.earlier_ctx = &ctx_earlier;
-    state.replacement_ctx = replacement_ctx;
+    var ctx_replacement1 = RecheckMutation.Ctx{ .state = &state };
+    var ctx_replacement2 = RecheckMutation.Ctx{ .state = &state };
+    const replacement1_ctx: ?*anyopaque = &ctx_replacement1;
+    const replacement2_ctx: ?*anyopaque = &ctx_replacement2;
+    state.earlier_ctxs = .{ &ctx_earlier1, &ctx_earlier2 };
+    state.replacement_ctxs = .{ replacement1_ctx, replacement2_ctx };
 
-    try w.el.startRecheckOf(&t.session.session.?, t.session.shared_fds.?, t.session.shared_file_devices.?, 1, null, null, RecheckMutation.count, &ctx_earlier);
-    try w.el.startRecheckOf(&t.session.session.?, t.session.shared_fds.?, t.session.shared_file_devices.?, 2, null, null, RecheckMutation.middle, &ctx_middle);
-    try w.el.startRecheckOf(&t.session.session.?, t.session.shared_fds.?, t.session.shared_file_devices.?, 3, null, null, RecheckMutation.count, &ctx_later);
-    try testing.expectEqual(@as(usize, 3), w.el.rechecks.items.len);
+    try w.el.startRecheckOf(&t.session.session.?, t.session.shared_fds.?, t.session.shared_file_devices.?, 1, null, null, RecheckMutation.count, &ctx_earlier1);
+    try w.el.startRecheckOf(&t.session.session.?, t.session.shared_fds.?, t.session.shared_file_devices.?, 2, null, null, RecheckMutation.count, &ctx_earlier2);
+    try w.el.startRecheckOf(&t.session.session.?, t.session.shared_fds.?, t.session.shared_file_devices.?, 3, null, null, RecheckMutation.middle, &ctx_middle);
+    try w.el.startRecheckOf(&t.session.session.?, t.session.shared_fds.?, t.session.shared_file_devices.?, 4, null, null, RecheckMutation.count, &ctx_later);
+    try testing.expectEqual(@as(usize, 4), w.el.rechecks.items.len);
 
     disk_io.failDevice(&w.el, 1, .{ .operation = .read, .err = error.NoDevice, .file_index = 0 }, null);
-    try testing.expectEqual(@as(usize, 3), state.completed);
+    try testing.expectEqual(@as(usize, 4), state.completed);
     try testing.expect(state.mutated);
     try testing.expect(state.replacement_started);
     try testing.expect(!state.failed);
     try testing.expect(state.len_preserved);
 
-    var replacement_found = false;
+    var replacements_found: usize = 0;
     for (w.el.rechecks.items) |rc| {
-        if (rc.caller_ctx == replacement_ctx) {
-            replacement_found = true;
+        if (rc.caller_ctx == replacement1_ctx or rc.caller_ctx == replacement2_ctx) {
+            replacements_found += 1;
             try testing.expectEqual(@as(?disk_failure.Failure, null), rc.failure);
         }
     }
-    try testing.expect(replacement_found);
+    try testing.expectEqual(@as(usize, 2), replacements_found);
     w.el.cancelAllRechecks();
 }
 
