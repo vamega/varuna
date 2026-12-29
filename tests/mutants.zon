@@ -215,8 +215,8 @@
     .{
         .name = "recheck-start-during-shutdown",
         .file = "src/io/event_loop.zig",
-        .old = "if (self.is_deiniting) return error.Canceled;\n            const h = self.hasher",
-        .new = "const h = self.hasher",
+        .old = "if (self.is_deiniting) return error.Canceled;\n            self.wireDiskWatchdog();\n            const h = self.hasher",
+        .new = "self.wireDiskWatchdog();\n            const h = self.hasher",
     },
     .{
         .name = "utp-cancel-loses-packet",
@@ -1344,7 +1344,7 @@
     .{
         .name = "space-files-closed-too-early",
         .file = "src/io/event_loop.zig",
-        .old = "if (self.file_space.current) |file| if (self.getTorrentContext(file.torrent_id) == null) return true;",
+        .old = "if (self.file_space.current) |file| if (file.torrent_id == tid) return true;",
         .new = "",
     },
     .{
@@ -4320,14 +4320,14 @@
     .{
         .name = "pooled-eviction-skips-sync",
         .file = "src/io/data_files.zig",
-        .old = "if (h.dirty) {",
-        .new = "if (false and h.dirty) {",
+        .old = "if (h.dirty and slot_entry.failed == null) {",
+        .new = "if (false and h.dirty and slot_entry.failed == null) {",
     },
     .{
         .name = "pooled-sync-leaves-dirty",
         .file = "src/io/data_files.zig",
-        .old = "if (r.generation == e.resident.?.write_generation) e.resident.?.dirty = false;",
-        .new = "if (r.generation == e.resident.?.write_generation) e.resident.?.dirty = true;",
+        .old = "if (!timed_out and r.generation == e.resident.?.write_generation) e.resident.?.dirty = false;",
+        .new = "if (!timed_out and r.generation == e.resident.?.write_generation) e.resident.?.dirty = true;",
     },
     .{
         .name = "pooled-storage-leaks-batches",
@@ -5924,5 +5924,29 @@
         .file = "src/daemon/session_manager.zig",
         .old = "self.step_scan.period_ms = if (total <= SessionScan.per_pass_max) 0 else std.time.ms_per_s;",
         .new = "self.step_scan.period_ms = if (total <= SessionScan.part_size) 0 else std.time.ms_per_s;",
+    },
+    .{
+        .name = "disk-timeout-releases-on-cancel-cqe",
+        .file = "src/io/disk_deadline.zig",
+        .old = "            node.cancel_pending = false;\n            std.debug.assert(self.cancels_in_flight > 0);",
+        .new = "            node.cancel_pending = false;\n            node.target_pending = false;\n            std.debug.assert(self.cancels_in_flight > 0);",
+    },
+    .{
+        .name = "disk-timeout-accepts-late-success",
+        .file = "src/io/disk_deadline.zig",
+        .old = "            const result = if (node.expired)\n                io_interface.failedResult(node.target.op, error.DiskIoTimeout)\n            else\n                node.target_result orelse io_interface.failedResult(node.target.op, error.OperationCanceled);",
+        .new = "            const result = if (node.expired and node.target_result == null)\n                io_interface.failedResult(node.target.op, error.DiskIoTimeout)\n            else\n                node.target_result orelse io_interface.failedResult(node.target.op, error.OperationCanceled);",
+    },
+    .{
+        .name = "disk-timeout-reuses-before-cancel-returns",
+        .file = "src/io/disk_deadline.zig",
+        .old = "            if (node.target_pending or node.cancel_pending) return;",
+        .new = "            if (node.target_pending) return;",
+    },
+    .{
+        .name = "disk-timeout-sync-publishes-durable",
+        .file = "src/io/event_loop.zig",
+        .old = "                disk_io.failTorrent(self, ctx.torrent_id, .{\n                    .operation = .sync,\n                    .err = err,\n                    .file_index = ctx.failed_file,\n                });\n                return;\n            }",
+        .new = "                disk_io.failTorrent(self, ctx.torrent_id, .{\n                    .operation = .sync,\n                    .err = err,\n                    .file_index = ctx.failed_file,\n                });\n            }",
     },
 }

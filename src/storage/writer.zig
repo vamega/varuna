@@ -75,6 +75,9 @@ pub fn PieceStoreOf(comptime IO: type) type {
         /// files are open. Null where the backend cannot tell.
         file_devices: []?u64 = &.{},
         pool_keys: []posix.fd_t = &.{},
+        /// Torrent id that last owned this store, used to retire it only
+        /// after that torrent's own disk work has drained.
+        owner_torrent_id: ?u32 = null,
         /// Shared descriptor owner created lazily when an async `sync` is
         /// abandoned on a failing backend, so descriptors close once both the
         /// store and all in-flight operations have finished with them.

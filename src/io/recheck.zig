@@ -12,7 +12,10 @@ const types = @import("types.zig");
 const backend = @import("backend.zig");
 const RealIO = backend.RealIO;
 const io_interface = @import("io_interface.zig");
+const disk_deadline = @import("disk_deadline.zig");
 const disk_failure = @import("disk_failure.zig");
+const disk_io = @import("disk_io.zig");
+const EventLoopOf = @import("event_loop.zig").EventLoopOf;
 
 /// What the rechecks of all torrents may have in flight together. Without it
 /// thousands of added torrents fill the queue of the disk, and then the kernel
@@ -129,8 +132,14 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
 
         // Completion
         done: bool = false,
+        failure_notified: bool = false,
         destroy_requested: bool = false,
         lifecycle_depth: u32 = 0,
+        /// Watchdog and event loop hooks set by `EventLoop.startRecheckOf`.
+        watchdog: ?*disk_deadline.WatchdogOf(IO) = null,
+        event_loop: ?*EventLoopOf(IO) = null,
+        destroy_notify: ?*const fn (?*anyopaque, *Self) void = null,
+        destroy_notify_ctx: ?*anyopaque = null,
         /// Shared with the other rechecks. It outlives this.
         budget: ?*Budget = null,
         data_files: ?*@import("data_files.zig").Pool(IO) = null,
@@ -227,6 +236,7 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
         const ReadOp = struct {
             completion: io_interface.Completion = .{},
             cancel_completion: io_interface.Completion = .{},
+            watch: disk_deadline.Watch = .{},
             parent: *Self,
             slot_idx: u16,
             file_index: u32,
@@ -238,11 +248,50 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
             /// Also set while the op waits for a retry.
             read_in_flight: bool = false,
             cancel_in_flight: bool = false,
+            cancel_via_watchdog: bool = false,
             attached: bool = false,
         };
 
         fn submitRead(op: *ReadOp) !void {
             op.completion = .{};
+            const parent = op.parent;
+            if (parent.watchdog) |watchdog| {
+                const el = parent.event_loop orelse return error.NoEventLoop;
+                if (parent.data_files) |pool| {
+                    return pool.submitWatched(
+                        parent.io,
+                        .{ .read = .{
+                            .fd = op.fd,
+                            .buf = op.buf,
+                            .offset = op.offset,
+                        } },
+                        &op.completion,
+                        op,
+                        recheckReadComplete,
+                        &op.watch,
+                        watchdog,
+                        op,
+                        onReadTimeout,
+                        &el.clock,
+                    );
+                }
+                try parent.io.read(
+                    .{ .fd = op.fd, .buf = op.buf, .offset = op.offset },
+                    &op.completion,
+                    &op.watch,
+                    disk_deadline.WatchdogOf(IO).onTargetDone,
+                );
+                watchdog.watch(
+                    &op.watch,
+                    &op.completion,
+                    op,
+                    recheckReadComplete,
+                    op,
+                    onReadTimeout,
+                    el.clock.monotonicMs(),
+                );
+                return;
+            }
             if (op.parent.data_files) |pool| return pool.submit(op.parent.io, .{ .read = .{
                 .fd = op.fd,
                 .buf = op.buf,
@@ -254,6 +303,39 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
                 op,
                 recheckReadComplete,
             );
+        }
+
+        fn onReadTimeout(userdata: ?*anyopaque) void {
+            const op: *ReadOp = @ptrCast(@alignCast(userdata.?));
+            op.parent.handleReadTimeout(op);
+        }
+
+        fn handleReadTimeout(self: *Self, op: *const ReadOp) void {
+            const failure: disk_failure.Failure = .{
+                .operation = .read,
+                .err = error.DiskIoTimeout,
+                .file_index = op.file_index,
+                .piece_index = self.slots[op.slot_idx].piece_index,
+                .retries = op.retries,
+            };
+            self.stopWith(failure);
+            if (self.deviceOfFile(op.file_index)) |device| {
+                if (!self.failure_propagated) {
+                    self.failure_propagated = true;
+                    if (self.event_loop) |el| disk_io.failDevice(el, device, failure, null);
+                }
+            }
+            self.notifyFailureNow();
+        }
+
+        /// Notify the owner as soon as a deadline expires, without waiting for
+        /// permanently stuck reads to drain. `destroy` keeps this object and
+        /// its slot buffers alive until their physical callbacks finish.
+        fn notifyFailureNow(self: *Self) void {
+            if (self.failure_notified or self.done or self.destroy_requested) return;
+            self.failure_notified = true;
+            self.done = true;
+            if (self.on_complete) |cb| cb(self);
         }
 
         /// Callback for `ReadOp.completion`, which carries both the reads and
@@ -272,6 +354,10 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
             const slot_idx = op.slot_idx;
 
             if (parent.destroy_requested) {
+                if (op.cancel_via_watchdog) {
+                    op.cancel_via_watchdog = false;
+                    op.cancel_in_flight = false;
+                }
                 if (parent.in_flight_reads > 0) parent.in_flight_reads -= 1;
                 parent.finishReadOp(op);
                 parent.tryCompleteClosingSlot(slot_idx);
@@ -404,6 +490,7 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
             defer parent.leaveLifecycle();
 
             op.cancel_in_flight = false;
+            op.cancel_via_watchdog = false;
             const slot_idx = op.slot_idx;
             parent.finishReadOp(op);
             parent.tryCompleteClosingSlot(slot_idx);
@@ -667,6 +754,9 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
             self.complete_pieces.deinit(self.allocator);
             self.written.deinit(self.allocator);
             if (self.open_count) |n| n.* -= 1;
+            const notify = self.destroy_notify;
+            const notify_ctx = self.destroy_notify_ctx;
+            if (notify) |cb| cb(notify_ctx, self);
             self.allocator.destroy(self);
         }
 
@@ -745,6 +835,17 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
             // A cache miss waits for an open, with no read to cancel yet.
             // The ordinary completion releases the closing slot.
             if (op.completion.op == .none) return;
+            if (self.watchdog) |watchdog| {
+                if (op.watch.target_pending) {
+                    op.cancel_in_flight = true;
+                    op.cancel_via_watchdog = true;
+                    // Route through the same cancel completion the watchdog
+                    // uses on expiration. The watchdog invokes the original
+                    // read callback only after both target and cancel return.
+                    watchdog.cancelWatch(self.io, &op.watch);
+                    return;
+                }
+            }
             op.cancel_in_flight = true;
             self.io.cancel(
                 .{ .target = &op.completion },

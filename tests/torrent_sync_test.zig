@@ -505,3 +505,88 @@ test "the last sync of a removed torrent reports its pieces only if no sync fail
     try std.testing.expectEqual(0, try countLastSynced(.{ .last_fails = true }));
     try std.testing.expectEqual(0, try countLastSynced(.{ .cancel = true }));
 }
+
+test "periodic sync timeout never publishes durable pieces" {
+    const allocator = std.testing.allocator;
+    var el = try buildEventLoop(allocator);
+    defer el.deinit();
+    const session = try Session.load(allocator, single_piece_torrent, "/unused");
+    defer session.deinit(allocator);
+    var no_pieces = try Bitfield.init(allocator, session.pieceCount());
+    defer no_pieces.deinit(allocator);
+    var pt = try PieceTracker.init(allocator, session.pieceCount(), session.layout.piece_length, session.totalSize(), &no_pieces, 0);
+    defer pt.deinit(allocator);
+    const tid = try registerTorrent(&el, &session, &pt, &.{42});
+    const tc = el.getTorrentContext(tid).?;
+    tc.dirty_writes_since_sync = 1;
+    try el.markPieceAwaitingDurability(tid, 0);
+
+    el.io.config.hostility = .none;
+    el.io.config.faults.fsync_latency_ns = 10 * std.time.ns_per_s;
+    el.io.config.faults.uncancellable_disk = true;
+    el.clock = event_loop_mod.Clock.simAtMs(1_000);
+    el.disk_watchdog.timeout_ms = 1_000;
+
+    el.submitTorrentSync(tid, false);
+    try std.testing.expect(tc.sync_in_flight);
+    try std.testing.expectEqual(@as(usize, 1), el.disk_watchdog.active_count);
+
+    el.clock.advanceNs(1_000 * std.time.ns_per_ms);
+    try el.tick();
+    try std.testing.expectEqual(error.DiskIoTimeout, tc.disk.failure.?.err);
+    // Physical completion is still pending, so the sync and its context stay.
+    try std.testing.expect(tc.sync_in_flight);
+    try std.testing.expectEqual(@as(usize, 1), el.disk_watchdog.expired_pending);
+
+    var durable = std.ArrayList(u32).empty;
+    defer durable.deinit(allocator);
+    try el.drainDurableResumePieces(tid, allocator, &durable);
+    try std.testing.expectEqual(@as(usize, 0), durable.items.len);
+
+    // The late fsync success must end with DiskIoTimeout and publish nothing.
+    try el.io.advance(10 * std.time.ns_per_s);
+    try std.testing.expect(!tc.sync_in_flight);
+    try std.testing.expectEqual(@as(usize, 0), el.disk_watchdog.expired_pending);
+    try std.testing.expectEqual(@as(usize, 0), el.disk_watchdog.cancels_in_flight);
+    try el.drainDurableResumePieces(tid, allocator, &durable);
+    try std.testing.expectEqual(@as(usize, 0), durable.items.len);
+    try std.testing.expectEqual(@as(usize, 1), tc.pending_resume_durability.items.len);
+}
+
+test "detached last sync timeout never reports its pieces" {
+    const allocator = std.testing.allocator;
+    var el = try buildEventLoop(allocator);
+    defer el.deinit();
+    const session = try Session.load(allocator, single_piece_torrent, "/unused");
+    defer session.deinit(allocator);
+    var no_pieces = try Bitfield.init(allocator, session.pieceCount());
+    defer no_pieces.deinit(allocator);
+    var pt = try PieceTracker.init(allocator, session.pieceCount(), session.layout.piece_length, session.totalSize(), &no_pieces, 0);
+    defer pt.deinit(allocator);
+    const tid = try registerTorrent(&el, &session, &pt, &.{42});
+    try el.markPieceAwaitingDurability(tid, 0);
+
+    el.io.config.hostility = .none;
+    el.io.config.faults.fsync_latency_ns = 10 * std.time.ns_per_s;
+    el.io.config.faults.uncancellable_disk = true;
+    el.clock = event_loop_mod.Clock.simAtMs(1_000);
+    el.disk_watchdog.timeout_ms = 1_000;
+
+    var synced: SyncedPieces = .{};
+    try el.startLastSync(tid, &synced, SyncedPieces.onSynced);
+    el.removeTorrent(tid);
+    try std.testing.expect(el.anySyncInFlight());
+
+    el.clock.advanceNs(1_000 * std.time.ns_per_ms);
+    try el.tick();
+    try std.testing.expectEqual(@as(usize, 0), synced.count);
+    // The target is still lent to the backend.
+    try std.testing.expect(el.anySyncInFlight());
+    try std.testing.expectEqual(@as(usize, 1), el.disk_watchdog.expired_pending);
+
+    try el.io.advance(10 * std.time.ns_per_s);
+    try std.testing.expect(!el.anySyncInFlight());
+    try std.testing.expectEqual(@as(usize, 0), synced.count);
+    try std.testing.expectEqual(@as(usize, 0), el.last_syncs.items.len);
+    try std.testing.expectEqual(@as(usize, 0), el.disk_watchdog.expired_pending);
+}

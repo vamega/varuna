@@ -1005,3 +1005,146 @@ test "a torrent can be removed while it is rechecked" {
     try testing.expectEqual(0, w.el.open_rechecks);
     try testing.expectEqual(0, w.el.retired_stores.items.len);
 }
+
+test "a disk deadline timeout stops same-device siblings and leaves another device serving" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const a = try w.add("a.bin");
+    const b = try w.add("b.bin");
+    const c = try w.add("c.bin");
+    try w.setDevice(a, 1);
+    try w.setDevice(b, 1);
+    try w.setDevice(c, 2);
+    _ = try w.connectSeeder(c);
+    try w.pump(20);
+    try testing.expectEqual(.seeding, c.stats().state);
+
+    w.el.io.config.hostility = .none;
+    w.el.io.config.faults.write_latency_ns = 10 * std.time.ns_per_s;
+    w.el.io.config.faults.uncancellable_disk = true;
+    w.el.disk_watchdog.timeout_ms = 1_000;
+    _ = try w.connectSeeder(a);
+    _ = try w.connectSeeder(b);
+    try w.pump(8);
+    // The session notices on its next pass and detaches the failed torrent.
+    try testing.expectEqual(.@"error", a.stats().state);
+    try testing.expectEqual(.@"error", b.stats().state);
+    try w.expectStopped(a, "storage unavailable", "DiskIoTimeout");
+    try w.expectStopped(b, "storage unavailable", "DiskIoTimeout");
+    try testing.expectEqual(.seeding, c.stats().state);
+    try testing.expectEqual(@as(?[]const u8, null), c.stats().error_msg);
+    try testing.expectEqual(@as(usize, 0), w.el.pending_writes.count());
+}
+
+test "a hung seeding read times out and keeps its buffer until the late completion" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const bad = try w.add("bad.bin");
+    const good = try w.add("good.bin");
+    const bad_slot = try w.connectSeeder(bad);
+    _ = try w.connectSeeder(good);
+    try w.pump(20);
+    try testing.expectEqual(.seeding, bad.stats().state);
+    try testing.expectEqual(.seeding, good.stats().state);
+
+    w.el.io.config.hostility = .none;
+    w.el.io.config.faults.read_latency_ns = 10 * std.time.ns_per_s;
+    w.el.io.config.faults.uncancellable_disk = true;
+    w.el.disk_watchdog.timeout_ms = 1_000;
+
+    const request = [_]u8{ 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, piece_size };
+    varuna.io.seed_handler.servePieceRequest(&w.el, bad_slot, &request);
+    try w.pump(1);
+    try testing.expectEqual(@as(usize, 1), w.el.pending_reads.items.len);
+
+    try w.pump(10);
+    try testing.expectEqual(0, bad.stats().total_uploaded);
+    const msg = bad.stats().error_msg orelse return error.NoReason;
+    try testing.expect(std.mem.indexOf(u8, msg, "DiskIoTimeout") != null);
+    try testing.expect(std.mem.indexOf(u8, msg, "could not read") != null);
+    // The logical failure happened, but the physical read still owns its buffer.
+    try testing.expectEqual(@as(usize, 1), w.el.pending_reads.items.len);
+    try testing.expectEqual(@as(usize, 1), w.el.disk_watchdog.expired_pending);
+
+    try w.pump(40);
+    try testing.expectEqual(@as(usize, 0), w.el.pending_reads.items.len);
+    try testing.expectEqual(@as(usize, 0), w.el.disk_watchdog.expired_pending);
+    try testing.expectEqual(.seeding, good.stats().state);
+    // Nothing was served from the timed-out torrent.
+    try testing.expectEqual(0, bad.stats().total_uploaded);
+}
+
+test "a startup recheck timeout stops that session immediately without touching torrent id zero elsewhere" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const unrelated = try w.add("other.bin");
+    try w.setDevice(unrelated, 2);
+    try testing.expectEqual(@as(TorrentId, 0), unrelated.session.torrent_id_in_shared.?);
+    try testing.expect(unrelated.session.store != null);
+
+    const t = try w.create("startup.bin", .file);
+    t.session.startup_recheck_requested = true;
+    t.session.start();
+    try World.waitForStartWorker(&t.session);
+    try w.keepDiskContents(t);
+
+    w.el.io.config.hostility = .none;
+    w.el.io.config.faults.read_latency_ns = 10 * std.time.ns_per_s;
+    w.el.io.config.faults.uncancellable_disk = true;
+    w.el.disk_watchdog.timeout_ms = 1_000;
+    try testing.expect(t.session.integrateIntoEventLoop());
+    try testing.expectEqual(@as(usize, 1), w.el.rechecks.items.len);
+    try testing.expectEqual(@as(u32, 0), w.el.rechecks.items[0].torrent_id);
+    // Assign the startup torrent's files to device 1 after the recheck began.
+    @memset(t.session.shared_file_devices.?, @as(?u64, 1));
+    try testing.expectEqual(@as(?disk_failure.Failure, null), w.el.getTorrentContext(0).?.disk.failure);
+
+    w.el.clock.advanceMs(1_000);
+    try w.el.tick();
+    // The owner is notified immediately, while the read remains physically stuck.
+    try testing.expectEqual(.@"error", t.session.state);
+    const msg = t.session.error_message orelse return error.NoReason;
+    try testing.expect(std.mem.indexOf(u8, msg, "DiskIoTimeout") != null);
+    try testing.expectEqual(@as(usize, 0), w.el.rechecks.items.len);
+    try testing.expectEqual(@as(usize, 4), w.el.disk_watchdog.expired_pending);
+    try testing.expectEqual(@as(?disk_failure.Failure, null), w.el.getTorrentContext(0).?.disk.failure);
+    try testing.expect(unrelated.stats().state != .@"error");
+    try testing.expectEqual(@as(?[]const u8, null), unrelated.stats().error_msg);
+
+    // Let the physical reads complete and release the pinned recheck.
+    try w.el.io.advance(10 * std.time.ns_per_s);
+    try w.el.tick();
+    try testing.expectEqual(@as(u32, 0), w.el.open_rechecks);
+    try testing.expectEqual(@as(usize, 0), w.el.disk_watchdog.expired_pending);
+    t.session.stop();
+    unrelated.session.stop();
+    try w.pump(5);
+}
+
+test "a hung write on one retired store does not keep another retired store open" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    w.el.io.config.hostility = .none;
+    w.el.io.config.faults.write_latency_ns = 10 * std.time.ns_per_s;
+    const held = try w.add("held.bin");
+    _ = try w.connectSeeder(held);
+    try w.pump(5);
+    try testing.expect(w.el.pending_writes.count() > 0);
+    held.session.stop();
+    try testing.expectEqual(@as(usize, 1), w.el.retired_stores.items.len);
+
+    const fresh = try w.add("fresh.bin");
+    try testing.expectEqual(@as(usize, 1), w.el.retired_stores.items.len);
+    fresh.session.stop();
+    // The fresh store has no disk work of its own, so it retires at once even
+    // though the held torrent still has a write out.
+    try testing.expectEqual(@as(usize, 1), w.el.retired_stores.items.len);
+
+    try w.pump(50);
+    try testing.expectEqual(@as(usize, 0), w.el.retired_stores.items.len);
+    try testing.expectEqual(@as(usize, 0), w.el.pending_writes.count());
+}

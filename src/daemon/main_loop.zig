@@ -55,14 +55,19 @@ pub fn MainLoopOf(comptime IO: type) type {
             // Also tick when the DHT/uTP UDP socket is open so DHT bootstrap
             // messages and incoming datagrams are processed even without TCP peers.
             // Always tick during drain so the drain timeout and completion checks run.
-            const has_io = self.event_loop.draining or self.session_manager.hasActiveMoveJobs() or self.session_manager.hasActiveDeleteJobs() or self.event_loop.peer_count > 0 or self.event_loop.listen_fd >= 0 or self.event_loop.udp_fd >= 0 or self.event_loop.rechecks.items.len > 0 or self.event_loop.merkle_jobs_running > 0 or self.event_loop.retired_stores.items.len > 0 or !self.event_loop.file_space.isIdle() or self.event_loop.metadata_fetches.items.len > 0 or self.event_loop.timer_pending;
+            const has_io = self.event_loop.draining or self.session_manager.hasActiveMoveJobs() or self.session_manager.hasActiveDeleteJobs() or self.event_loop.peer_count > 0 or self.event_loop.listen_fd >= 0 or self.event_loop.udp_fd >= 0 or self.event_loop.rechecks.items.len > 0 or self.event_loop.merkle_jobs_running > 0 or self.event_loop.retired_stores.items.len > 0 or !self.event_loop.file_space.isIdle() or self.event_loop.metadata_fetches.items.len > 0 or self.event_loop.timer_pending or self.event_loop.disk_watchdog.hasWatches() or self.event_loop.disk_watchdog.pendingOps() > 0;
             // The ring's periodic wakeup must drive journal retries even
             // when no torrent listener or peer is active.
             if (has_io or self.event_loop.log_output != null) {
                 self.session_manager.tickMoveJobs();
                 self.session_manager.tickDeleteJobs();
                 // Torrents that come back wait for this loop, not for I/O.
-                const timeout_ms: u64 = if (self.session_manager.isBusyStarting()) @min(5, self.idle_timeout_ms) else self.idle_timeout_ms;
+                var timeout_ms: u64 = if (self.session_manager.isBusyStarting()) @min(5, self.idle_timeout_ms) else self.idle_timeout_ms;
+                if (self.event_loop.disk_watchdog.nextDeadlineMs()) |deadline_ms| {
+                    const now_ms = self.event_loop.clock.monotonicMs();
+                    const remaining_ms = deadline_ms -| now_ms;
+                    timeout_ms = @min(timeout_ms, @as(u64, @intCast(@max(0, remaining_ms))));
+                }
                 self.event_loop.submitTimeout(timeout_ms * std.time.ns_per_ms) catch {};
                 self.event_loop.tick() catch {};
             } else {

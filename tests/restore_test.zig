@@ -783,6 +783,7 @@ test "seeding time excludes pauses, checks and downtime when enforcing a limit" 
     const start = varuna.runtime.Clock.realClock().now();
     var daemon = try Daemon.start(&world);
     daemon.el.clock = .simAtSecs(start);
+    daemon.el.disk_watchdog.timeout_ms = 7 * 24 * 3600_000;
     try daemon.addSeed(&world, content, "data", .{ .seeding_time_limit = 1 });
     daemon.el.clock.advanceMs(12_500);
     try daemon.sm.pauseTorrent(hash);
@@ -801,6 +802,7 @@ test "seeding time excludes pauses, checks and downtime when enforcing a limit" 
     daemon = try Daemon.start(&world);
     defer daemon.stop();
     daemon.el.clock = .simAtSecs(start + 86400);
+    daemon.el.disk_watchdog.timeout_ms = 7 * 24 * 3600_000;
     try daemon.settle();
     const restored = try daemon.sm.getStats(hash);
     try testing.expectEqual(start, restored.completion_on);
@@ -841,6 +843,7 @@ test "inactive seeding time resets on upload and excludes pauses, checks and dow
     const start = varuna.runtime.Clock.realClock().now();
     var daemon = try Daemon.start(&world);
     daemon.el.clock = .simAtSecs(start);
+    daemon.el.disk_watchdog.timeout_ms = 7 * 24 * 3600_000;
     try daemon.addSeed(&world, content, "data", .{});
 
     daemon.el.clock.advanceMs(12_500);
@@ -878,6 +881,7 @@ test "inactive seeding time resets on upload and excludes pauses, checks and dow
     daemon = try Daemon.start(&world);
     defer daemon.stop();
     daemon.el.clock = .simAtSecs(start + 86400);
+    daemon.el.disk_watchdog.timeout_ms = 7 * 24 * 3600_000;
     try daemon.settle();
     const restored = try daemon.sm.getStats(hash);
     try testing.expectEqual(5, restored.inactive_seeding_time);

@@ -6,6 +6,8 @@ const std = @import("std");
 const posix = @import("posix_compat");
 const linux = std.os.linux;
 const ifc = @import("io_interface.zig");
+const disk_deadline = @import("disk_deadline.zig");
+const Clock = @import("clock.zig").Clock;
 const log = @import("logging").scoped(.data_files);
 const Key = posix.fd_t;
 const Allocator = std.mem.Allocator;
@@ -49,6 +51,7 @@ pub const Waiter = struct {
 pub fn Pool(comptime IO: type) type {
     return struct {
         const Self = @This();
+        const Watchdog = disk_deadline.WatchdogOf(IO);
         // Leave room for transfers and the control plane on a busy ring.
         const max_changes = 16;
         const Entry = struct {
@@ -71,6 +74,7 @@ pub fn Pool(comptime IO: type) type {
             write_generation: u64 = 0,
             node: std.DoublyLinkedList.Node = .{},
             c: ifc.Completion = .{},
+            watch: disk_deadline.Watch = .{},
             info: linux.Statx = undefined,
         };
 
@@ -93,6 +97,12 @@ pub fn Pool(comptime IO: type) type {
         idle: std.DoublyLinkedList = .{},
         pumping: bool = false,
         requests: @import("completion_pool.zig").DiskPool(Request) = .{},
+        /// Set by the event loop so physical pool submissions and evictions
+        /// can be watched against the shared watchdog.
+        watchdog: ?*Watchdog = null,
+        clock: ?*const Clock = null,
+        device_timeout_context: ?*anyopaque = null,
+        on_device_timeout: ?*const fn (?*anyopaque, u64) void = null,
 
         pub fn init(allocator: Allocator, io: *IO, limit: usize) Self {
             return .{ .allocator = allocator, .io = io, .limit = limit };
@@ -237,16 +247,50 @@ pub fn Pool(comptime IO: type) type {
         fn evict(self: *Self, h: *Handle) !void {
             std.debug.assert(h.phase == .ready and h.pins == 0);
             h.c = .{};
-            if (h.dirty) {
-                try self.io.fsync(.{ .fd = h.fd, .datasync = true }, &h.c, h, onChange);
+            const slot_entry = self.entry(h.key);
+            if (h.dirty and slot_entry.failed == null) {
+                if (self.watchdog) |watchdog| {
+                    const clock = self.clock orelse @panic("data_files watchdog without clock");
+                    try self.io.fsync(.{ .fd = h.fd, .datasync = true }, &h.c, &h.watch, Watchdog.onTargetDone);
+                    watchdog.watch(&h.watch, &h.c, h, onChange, h, evictTimeout, clock.monotonicMs());
+                } else {
+                    try self.io.fsync(.{ .fd = h.fd, .datasync = true }, &h.c, h, onChange);
+                }
                 h.phase = .flushing;
             } else {
                 try self.io.close(.{ .fd = h.fd }, &h.c, h, onChange);
                 h.phase = .closing;
             }
             self.idle.remove(&h.node);
-            if (!self.entry(h.key).retiring) self.evictions += 1;
+            if (!slot_entry.retiring) self.evictions += 1;
             self.changes += 1;
+        }
+
+        fn evictTimeout(userdata: ?*anyopaque) void {
+            const h: *Handle = @ptrCast(@alignCast(userdata.?));
+            const self = h.pool;
+            const slot_entry = self.entry(h.key);
+            slot_entry.failed = error.DiskIoTimeout;
+            log.warn("data file eviction sync timed out", .{ .path = slot_entry.path });
+            if (self.on_device_timeout) |cb| cb(self.device_timeout_context, slot_entry.identity.device);
+        }
+
+        /// Whether any descriptor of `keys` is pinned, waiting, or has a
+        /// physical request or eviction in flight.
+        pub fn hasPendingOpsFor(self: *const Self, keys: []const Key) bool {
+            for (keys) |key| {
+                if (key >= -1) continue;
+                if (self.entryConst(key).waiters != null) return true;
+                if (self.entryConst(key).resident) |h| {
+                    if (h.pins > 0 or h.phase != .ready) return true;
+                }
+            }
+            return false;
+        }
+
+        fn entryConst(self: *const Self, key: Key) *const Entry {
+            std.debug.assert(key < -1);
+            return &self.slots.items[@intCast(-2 - key)];
         }
 
         /// Files waiting in the queue for a free open handle.
@@ -293,11 +337,15 @@ pub fn Pool(comptime IO: type) type {
         }
 
         fn discard(self: *Self, h: *Handle, err: ?anyerror) void {
+            self.discardEx(h, err, false);
+        }
+
+        fn discardEx(self: *Self, h: *Handle, err: ?anyerror, keep_dirty: bool) void {
             if (err) |reason| {
                 self.entry(h.key).failed = reason;
                 log.warn("data file unavailable", .{ .path = self.entry(h.key).path, .reason = reason });
             }
-            h.dirty = false;
+            if (!keep_dirty) h.dirty = false;
             h.phase = .ready;
             self.idle.prepend(&h.node);
             self.evict(h) catch {};
@@ -340,6 +388,11 @@ pub fn Pool(comptime IO: type) type {
                 },
                 .flushing => {
                     result.fsync catch |err| {
+                        if (err == error.DiskIoTimeout) {
+                            self.entry(key).failed = err;
+                            self.discardEx(h, err, true);
+                            return .disarm;
+                        }
                         self.discard(h, err);
                         return .disarm;
                     };
@@ -381,14 +434,32 @@ pub fn Pool(comptime IO: type) type {
             callback: ifc.Callback,
             wait: Waiter = undefined,
             generation: u64 = 0,
+            watch: ?*disk_deadline.Watch = null,
+            watchdog: ?*Watchdog = null,
+            timeout_ud: ?*anyopaque = null,
+            timeout_cb: ?*const fn (?*anyopaque) void = null,
+            clock: ?*const Clock = null,
 
             fn start(r: *Request, fd: Key) !void {
-                if (r.op == .fsync) r.generation = r.pool.entry(r.key).resident.?.write_generation;
+                if (r.op == .fsync and r.key < -1) r.generation = r.pool.entry(r.key).resident.?.write_generation;
                 switch (r.op) {
                     inline else => |args, tag| {
                         var real = args;
                         real.fd = fd;
-                        try @field(IO, @tagName(tag))(r.pool.io, real, r.completion, r, done);
+                        if (r.watchdog) |watchdog| {
+                            try @field(IO, @tagName(tag))(r.pool.io, real, r.completion, r.watch.?, Watchdog.onTargetDone);
+                            watchdog.watch(
+                                r.watch.?,
+                                r.completion,
+                                r,
+                                done,
+                                r.timeout_ud,
+                                r.timeout_cb.?,
+                                r.clock.?.monotonicMs(),
+                            );
+                        } else {
+                            try @field(IO, @tagName(tag))(r.pool.io, real, r.completion, r, done);
+                        }
                     },
                 }
             }
@@ -411,23 +482,36 @@ pub fn Pool(comptime IO: type) type {
 
             fn done(ud: ?*anyopaque, _: *ifc.Completion, result: ifc.Result) ifc.CallbackAction {
                 const r: *Request = @ptrCast(@alignCast(ud.?));
-                const e = r.pool.entry(r.key);
-                switch (result) {
+                const pooled = r.key < -1;
+                const e = if (pooled) r.pool.entry(r.key) else undefined;
+                const timed_out = isDiskTimeoutResult(result) or (if (r.watch) |watch| watch.expired else false);
+                if (pooled) switch (result) {
                     .write, .fallocate => {
                         e.resident.?.dirty = true;
                         e.resident.?.write_generation +%= 1;
                     },
                     .fsync => |outcome| if (outcome) |_| {
                         // A write completed after submission needs its own barrier.
-                        if (r.generation == e.resident.?.write_generation) e.resident.?.dirty = false;
+                        // A timed-out barrier must never clear the dirty flag.
+                        if (!timed_out and r.generation == e.resident.?.write_generation) e.resident.?.dirty = false;
                     } else |err| {
                         if (@import("disk_failure.zig").classify(err) != .busy) e.failed = err;
                     },
                     else => {},
-                }
+                };
                 r.pool.release(r.key);
                 r.finish(result);
                 return .disarm;
+            }
+
+            fn isDiskTimeoutResult(result: ifc.Result) bool {
+                return switch (result) {
+                    .read => |r| if (r) |_| false else |err| err == error.DiskIoTimeout,
+                    .write => |r| if (r) |_| false else |err| err == error.DiskIoTimeout,
+                    .fsync => |r| if (r) |_| false else |err| err == error.DiskIoTimeout,
+                    .fallocate => |r| if (r) |_| false else |err| err == error.DiskIoTimeout,
+                    else => false,
+                };
             }
 
             fn finish(r: *Request, result: ifc.Result) void {
@@ -450,6 +534,54 @@ pub fn Pool(comptime IO: type) type {
             const r = try self.requests.acquire(self.allocator);
             errdefer self.requests.release(self.allocator, r);
             r.* = .{ .pool = self, .key = key, .op = op, .completion = c, .userdata = ud, .callback = cb };
+            const fd = try self.pin(key, &r.wait, r, Request.acquired) orelse return;
+            errdefer self.release(key);
+            try r.start(fd);
+        }
+
+        /// Submit through the watchdog at the actual physical boundary. A
+        /// pooled request waiting for an open is watched only once `Request.start`
+        /// hands it to the backend; direct descriptors are watched immediately.
+        pub fn submitWatched(
+            self: *Self,
+            io: *IO,
+            op: Op,
+            c: *ifc.Completion,
+            ud: ?*anyopaque,
+            cb: ifc.Callback,
+            watch: *disk_deadline.Watch,
+            watchdog: *Watchdog,
+            timeout_ud: ?*anyopaque,
+            timeout_cb: *const fn (?*anyopaque) void,
+            clock: *const Clock,
+        ) !void {
+            const key = switch (op) {
+                inline else => |args| args.fd,
+            };
+            if (key >= -1) {
+                switch (op) {
+                    inline else => |args, tag| {
+                        try @field(IO, @tagName(tag))(io, args, c, watch, Watchdog.onTargetDone);
+                        watchdog.watch(watch, c, ud, cb, timeout_ud, timeout_cb, clock.monotonicMs());
+                    },
+                }
+                return;
+            }
+            const r = try self.requests.acquire(self.allocator);
+            errdefer self.requests.release(self.allocator, r);
+            r.* = .{
+                .pool = self,
+                .key = key,
+                .op = op,
+                .completion = c,
+                .userdata = ud,
+                .callback = cb,
+                .watch = watch,
+                .watchdog = watchdog,
+                .timeout_ud = timeout_ud,
+                .timeout_cb = timeout_cb,
+                .clock = clock,
+            };
             const fd = try self.pin(key, &r.wait, r, Request.acquired) orelse return;
             errdefer self.release(key);
             try r.start(fd);
@@ -675,6 +807,69 @@ test "SimIO statx reports the configured device for path and raw descriptors" {
     try testing.expect(raw.mask.TYPE);
     try testing.expectEqual(@as(u16, linux.S.IFREG), raw.mode & linux.S.IFMT);
     try testing.expectEqual(@as(u64, 3), raw.size);
+}
+
+test "data file pool eviction fsync timeout fails the device and keeps dirty state" {
+    const DeviceSeen = struct {
+        value: ?u64 = null,
+        fn note(ctx: ?*anyopaque, device: u64) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.value = device;
+        }
+    };
+    var seen: DeviceSeen = .{};
+    var io = try SimIO.init(testing.allocator, .{
+        .hostility = .none,
+        .faults = .{
+            .fsync_latency_ns = 10 * std.time.ns_per_s,
+            .uncancellable_disk = true,
+        },
+    });
+    defer io.deinit();
+    var pool = Pool(SimIO).init(testing.allocator, &io, 1);
+    const a = try pool.add("/a", try Trial.make(&io, "/a"));
+    const b = try pool.add("/b", try Trial.make(&io, "/b"));
+
+    var clock = @import("clock.zig").Clock.simAtMs(1_000);
+    var watchdog: disk_deadline.WatchdogOf(SimIO) = .{ .timeout_ms = 1_000 };
+    pool.watchdog = &watchdog;
+    pool.clock = &clock;
+    pool.device_timeout_context = &seen;
+    pool.on_device_timeout = DeviceSeen.note;
+
+    var first: Trial = .{};
+    try pool.submit(&io, .{ .write = .{ .fd = a, .offset = 0, .buf = "a" } }, &first.completion, &first, Trial.done);
+    try testing.expectEqual(1, try (try first.wait(&io)).write);
+    try testing.expect(pool.entry(a).resident.?.dirty);
+
+    var reader: Trial = .{};
+    var buf: [1]u8 = undefined;
+    try pool.submit(&io, .{ .read = .{ .fd = b, .offset = 0, .buf = &buf } }, &reader.completion, &reader, Trial.done);
+    try testing.expectEqual(@as(usize, 1), watchdog.active_count);
+
+    watchdog.expire(&io, 2_000);
+    try testing.expectEqual(@as(?u64, 0), seen.value);
+    try testing.expectEqual(@as(?anyerror, error.DiskIoTimeout), pool.entry(a).failed);
+    try testing.expect(pool.entry(a).resident.?.dirty);
+    try testing.expect(pool.needsSync(a));
+    try testing.expectEqual(@as(usize, 1), watchdog.expired_pending);
+
+    // The cancel arrives first; the target still owns the handle.
+    try io.tick(0);
+    try testing.expect(pool.entry(a).resident.?.phase == .flushing);
+    try testing.expectEqual(@as(usize, 1), watchdog.expired_pending);
+
+    // A late fsync success ends with DiskIoTimeout and closes the handle
+    // without clearing the failed dirty state.
+    try io.advance(10 * std.time.ns_per_s);
+    try testing.expectEqual(@as(usize, 0), watchdog.expired_pending);
+    try testing.expect(pool.needsSync(a));
+    if (pool.entry(a).resident) |handle| {
+        try testing.expect(handle.phase != .flushing);
+    }
+
+    try testing.expectEqual(0, try (try reader.wait(&io)).read);
+    try Trial.finish(&pool, &.{ a, b });
 }
 
 test "data file callback can reuse its request and a failed pin gives it back" {

@@ -8,6 +8,7 @@ const log = @import("logging").scoped(.disk_io);
 const storage = @import("../storage/root.zig");
 const LayoutSpan = @import("../torrent/layout.zig").Layout.Span;
 const io_interface = @import("io_interface.zig");
+const disk_deadline = @import("disk_deadline.zig");
 const disk_failure = @import("disk_failure.zig");
 const Failure = disk_failure.Failure;
 const file_space = @import("file_space.zig");
@@ -24,6 +25,7 @@ pub fn DiskOpOf(comptime EL: type) type {
         pub const Data = union(enum) { read: []u8, write: []const u8 };
 
         completion: io_interface.Completion = .{},
+        watch: disk_deadline.Watch = .{},
         el: *EL,
         torrent_id: TorrentId,
         piece_index: u32,
@@ -42,7 +44,41 @@ pub fn DiskOpOf(comptime EL: type) type {
         retries: u8 = 0,
 
         pub fn submit(self: *Self) void {
-            // A failed submission can leave the completion marked in flight.
+            if (comptime @hasField(@TypeOf(self.el.*), "disk_watchdog")) {
+                if (@hasDecl(@TypeOf(self.el.*), "wireDiskWatchdog")) self.el.wireDiskWatchdog();
+                // A failed submission can leave the completion marked in flight.
+                self.completion = .{};
+                const watchdog = &self.el.disk_watchdog;
+                const clock = &self.el.clock;
+                const result = switch (self.data) {
+                    .read => |buf| self.el.data_files.submitWatched(
+                        &self.el.io,
+                        .{ .read = .{ .fd = self.fd, .buf = buf, .offset = self.offset } },
+                        &self.completion,
+                        self,
+                        onCompletion,
+                        &self.watch,
+                        watchdog,
+                        self,
+                        onTimeout,
+                        clock,
+                    ),
+                    .write => |buf| self.el.data_files.submitWatched(
+                        &self.el.io,
+                        .{ .write = .{ .fd = self.fd, .buf = buf, .offset = self.offset, .may_lack_space = self.may_lack_space } },
+                        &self.completion,
+                        self,
+                        onCompletion,
+                        &self.watch,
+                        watchdog,
+                        self,
+                        onTimeout,
+                        clock,
+                    ),
+                };
+                result catch |err| self.onError(err);
+                return;
+            }
             self.completion = .{};
             const result = switch (self.data) {
                 .read => |buf| self.el.data_files.submit(
@@ -63,6 +99,20 @@ pub fn DiskOpOf(comptime EL: type) type {
             result catch |err| self.onError(err);
         }
 
+        fn onTimeout(userdata: ?*anyopaque) void {
+            const self: *Self = @ptrCast(@alignCast(userdata.?));
+            failTorrent(self.el, self.torrent_id, .{
+                .operation = switch (self.data) {
+                    .read => .read,
+                    .write => .write,
+                },
+                .err = error.DiskIoTimeout,
+                .file_index = self.file_index,
+                .piece_index = self.piece_index,
+                .retries = self.retries,
+            });
+        }
+
         fn onCompletion(
             userdata: ?*anyopaque,
             _: *io_interface.Completion,
@@ -71,7 +121,25 @@ pub fn DiskOpOf(comptime EL: type) type {
             const self: *Self = @ptrCast(@alignCast(userdata.?));
             switch (result) {
                 .timeout => if (self.mayRetry()) self.submit() else self.finish(false),
-                .read, .write => |r| if (r) |n| self.onTransferred(n) else |err| self.onError(err),
+                .read, .write => |r| if (r) |n| {
+                    if (self.isWanted()) self.onTransferred(n) else self.finish(false);
+                } else |err| {
+                    if (err == error.DiskIoTimeout) {
+                        failTorrent(self.el, self.torrent_id, .{
+                            .operation = switch (self.data) {
+                                .read => .read,
+                                .write => .write,
+                            },
+                            .err = err,
+                            .file_index = self.file_index,
+                            .piece_index = self.piece_index,
+                            .retries = self.retries,
+                        });
+                        self.finish(false);
+                    } else {
+                        self.onError(err);
+                    }
+                },
                 else => unreachable,
             }
             return .disarm;
@@ -366,12 +434,13 @@ fn finishWriteSpan(el: anytype, write_id: u32, ok: bool) void {
     const done = el.removePendingWriteById(write_id).?;
     // The final span has completed. Nothing below reads the payload.
     const tc = el.getTorrentContext(done.torrent_id) orelse return el.allocator.free(done.buf);
-    if (done.write_failed or peer_policy.isWebSeedSentinelSlot(done.slot))
+    const failed = done.write_failed or tc.disk.failure != null;
+    if (failed or peer_policy.isWebSeedSentinelSlot(done.slot))
         el.allocator.free(done.buf)
     else
         el.download_pool.releasePayload(el.allocator, done.buf);
 
-    if (done.write_failed) return peer_policy.releaseArrived(el, done.torrent_id, done.piece_index);
+    if (failed) return peer_policy.releaseArrived(el, done.torrent_id, done.piece_index);
 
     // Drop any cached copy of this specific piece and mark any in-flight seed
     // read of this specific piece stale without disturbing other pieces.

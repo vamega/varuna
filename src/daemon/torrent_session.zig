@@ -1710,6 +1710,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 self.is_private,
             ) catch return false;
             self.torrent_id_in_shared = tid;
+            if (self.store) |*stored| stored.owner_torrent_id = tid;
             sel.setUncheckedPieces(tid, if (self.unchecked) |*unchecked| unchecked else null);
 
             // Set complete_pieces immediately so peers see the bitfield
@@ -3128,6 +3129,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                     self.is_private,
                 ) catch return false;
                 self.torrent_id_in_shared = tid;
+                if (self.store) |*stored| stored.owner_torrent_id = tid;
                 sel.setUncheckedPieces(tid, if (self.unchecked) |*unchecked| unchecked else null);
 
                 // Apply per-torrent speed limits to the event loop context
@@ -4738,6 +4740,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             // They read from fds and a session that the caller may free.
             _ = sel.cancelRechecksOf(self);
             if (self.torrent_id_in_shared) |tid| {
+                if (self.store) |*stored| stored.owner_torrent_id = tid;
                 self.persistNewCompletions();
                 self.flushResume();
                 self.saveHashes(.what_is_known);

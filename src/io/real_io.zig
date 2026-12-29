@@ -1186,10 +1186,14 @@ pub const RealIO = struct {
         _ = sqe;
     }
 
-    /// Cancel an in-flight operation by completion pointer. The cancel
-    /// completion `c` itself receives a `.cancel` result; the cancelled
-    /// op's callback fires with `error.OperationCanceled` on the next
-    /// tick that drains its CQE.
+    /// Best-effort cancellation of an in-flight operation by completion
+    /// pointer. The cancel completion `c` itself receives a `.cancel` result;
+    /// when cancellation succeeds the target's callback ends with
+    /// `error.OperationCanceled`. The target may already have completed
+    /// (`error.AlreadyCompleted`) or the request may no longer be found
+    /// (`error.OperationNotFound`), in which case the target still ends
+    /// through its own callback. Callers must keep the target completion and
+    /// its buffers alive until both callbacks arrive.
     pub fn cancel(self: *RealIO, op: ifc.CancelOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
         try self.armCompletion(c, .{ .cancel = op }, ud, cb);
         if (isBlockingPoolOp(op.target.op) and self.pool.tryCancelPending(op.target)) {

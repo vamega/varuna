@@ -203,10 +203,14 @@ pub const SeedPieceCache = struct {
 };
 
 fn nextSeedReadId(self: anytype) u32 {
-    const read_id = self.next_seed_read_id;
-    self.next_seed_read_id +%= 1;
-    if (self.next_seed_read_id == 0) self.next_seed_read_id = 1;
-    return read_id;
+    var attempts: usize = 0;
+    while (attempts < std.math.maxInt(u32)) : (attempts += 1) {
+        const read_id = self.next_seed_read_id;
+        self.next_seed_read_id +%= 1;
+        if (self.next_seed_read_id == 0) self.next_seed_read_id = 1;
+        if (findPendingSeedReadIndex(self.pending_reads.items, read_id) == null) return read_id;
+    }
+    unreachable;
 }
 
 fn findPendingSeedReadIndex(items: anytype, read_id: u32) ?usize {
@@ -665,11 +669,12 @@ fn ReadSpanDone(comptime EL: type) type {
 fn finishReadSpan(self: anytype, read_id: u32, ok: bool) void {
     const idx = findPendingSeedReadIndex(self.pending_reads.items, read_id) orelse return;
     const entry = &self.pending_reads.items[idx];
-    if (!ok) entry.read_failed = true;
+    const maybe_tc = self.getTorrentContext(entry.torrent_id);
+    if (!ok or maybe_tc == null or maybe_tc.?.disk.failure != null) entry.read_failed = true;
     entry.spans_remaining -= 1;
     if (entry.spans_remaining > 0) return;
 
-    const tc = self.getTorrentContext(entry.torrent_id) orelse return dropRead(self, read_id);
+    const tc = maybe_tc orelse return dropRead(self, read_id);
     if (entry.read_failed) return dropRead(self, read_id);
     if (!entry.stale and tc.seed_cache_generation == entry.cache_generation) {
         if (tc.unchecked) |unchecked| {
