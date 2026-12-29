@@ -5,6 +5,7 @@ const storage = @import("../storage/root.zig");
 const EventLoop = @import("event_loop.zig").EventLoop;
 const buffer_pools = @import("buffer_pools.zig");
 const disk_io = @import("disk_io.zig");
+const disk_scheduler = @import("disk_scheduler.zig");
 const PieceBuffer = buffer_pools.PieceBuffer;
 const VectoredSendState = buffer_pools.VectoredSendState;
 const BlockRequest = @import("types.zig").BlockRequest;
@@ -410,6 +411,97 @@ fn pendingReadMatches(
     return true;
 }
 
+fn seedSchedulerNowMs(self: anytype) i64 {
+    if (comptime @hasField(@TypeOf(self.*), "clock")) {
+        if (comptime @hasDecl(@TypeOf(self.clock), "monotonicMs")) return self.clock.monotonicMs();
+    }
+    return 0;
+}
+
+fn releasePendingReadCharges(self: anytype, pending: anytype) void {
+    if (comptime @hasField(@TypeOf(self.*), "disk_scheduler")) {
+        pending.sched_charges.releaseAll(&self.disk_scheduler, .fast_read, self.allocator);
+    } else {
+        var copy = pending;
+        copy.sched_charges = .{};
+    }
+}
+
+/// Count clipped disk spans per resolved scheduler domain for the seed window
+/// of `piece_index`, without allocating.
+fn clippedSpanCounts(
+    self: anytype,
+    tc: *const TorrentContext,
+    piece_index: u32,
+    window: SeedWindow,
+    now_ms: i64,
+    counts: *[disk_scheduler.domain_slots]u32,
+) void {
+    if (comptime !@hasField(@TypeOf(self.*), "disk_scheduler")) return;
+    const sess = tc.session orelse return;
+    const layout = &sess.layout;
+    const window_end: u64 = @as(u64, window.base) + window.len;
+
+    const addFile = struct {
+        fn call(
+            ctx_self: @TypeOf(self),
+            ctx_tc: *const TorrentContext,
+            ctx_now: i64,
+            ctx_counts: *[disk_scheduler.domain_slots]u32,
+            file_index: u32,
+        ) void {
+            const id = ctx_self.disk_scheduler.resolve(
+                disk_io.deviceForFile(ctx_self, ctx_tc, file_index),
+                ctx_now,
+            );
+            if (id != 0 and id < disk_scheduler.domain_slots) ctx_counts[id] +|= 1;
+        }
+    }.call;
+
+    if (layout.version == .v2) {
+        const file_index = layout.v2FileOf(piece_index) catch return;
+        const piece_size: u64 = layout.pieceSize(piece_index) catch return;
+        const lo = @max(@as(u64, 0), @as(u64, window.base));
+        const hi = @min(piece_size, window_end);
+        if (lo < hi) addFile(self, tc, now_ms, counts, @intCast(file_index));
+        return;
+    }
+
+    const piece_size: u64 = layout.pieceSize(piece_index) catch return;
+    const piece_start = @as(u64, piece_index) * layout.piece_length;
+    const piece_end = piece_start + piece_size;
+    var idx = layout.firstFile(piece_index);
+    while (idx < layout.files.len) : (idx += 1) {
+        const file = layout.files[idx];
+        if (file.torrent_offset >= piece_end) break;
+        if (file.length == 0) continue;
+        const lo_abs = @max(piece_start, file.torrent_offset);
+        const hi_abs = @min(piece_end, file.torrent_offset + file.length);
+        if (lo_abs >= hi_abs) continue;
+        const span_start = lo_abs - piece_start;
+        const span_end = hi_abs - piece_start;
+        const lo = @max(span_start, @as(u64, window.base));
+        const hi = @min(span_end, window_end);
+        if (lo >= hi) continue;
+        addFile(self, tc, now_ms, counts, @intCast(idx));
+    }
+}
+
+fn probeClippedSpans(self: anytype, tc: *const TorrentContext, piece_index: u32, window: SeedWindow) bool {
+    if (comptime !@hasField(@TypeOf(self.*), "disk_scheduler")) return true;
+    const scheduler = &self.disk_scheduler;
+    if (!scheduler.enabled) return true;
+    const now_ms = seedSchedulerNowMs(self);
+    var counts: [disk_scheduler.domain_slots]u32 = @splat(0);
+    clippedSpanCounts(self, tc, piece_index, window, now_ms, &counts);
+    var ok = true;
+    for (1..disk_scheduler.domain_slots) |i| {
+        if (counts[i] == 0) continue;
+        if (!scheduler.probeAdmit(@intCast(i), .fast_read, counts[i], now_ms)) ok = false;
+    }
+    return ok;
+}
+
 /// Defer new reads under pressure. A cached or pending piece costs no
 /// extra buffer. Unreferenced cached buffers are evicted to make room, so the
 /// cache alone can never deadlock uploads.
@@ -435,6 +527,24 @@ fn hasUploadRoom(self: anytype, slot: u16, request: BlockRequest) bool {
         } else 0;
         for (self.pending_reads.items) |pending| {
             if (pendingReadMatches(tc, pending, peer.torrent_id, request.piece_index, piece_size, request.block_offset, request.block_length)) return true;
+        }
+        if (comptime @hasField(@TypeOf(self.*), "disk_scheduler")) {
+            if (tc.disk.failure == null) {
+                if (tc.session) |sess| {
+                    if (sess.layout.pieceSize(request.piece_index)) |ps| {
+                        if (request.block_length != 0 and request.block_length <= 128 * 1024) {
+                            const served_size: u32 = if (sess.layout.version == .v2)
+                                @min(std.mem.alignForward(u32, ps, 16 * 1024), sess.layout.piece_length)
+                            else
+                                ps;
+                            if (@as(u64, request.block_offset) + @as(u64, request.block_length) <= served_size) {
+                                const window = seedWindowFor(tc, request.piece_index, ps, served_size, request.block_offset, request.block_length);
+                                if (!probeClippedSpans(self, tc, request.piece_index, window)) return false;
+                            }
+                        }
+                    } else |_| {}
+                }
+            }
         }
     } else if (self.seed_cache.hasCovering(key, request.block_offset, request.block_length)) return true;
     const pool = &self.piece_buffer_pool;
@@ -596,10 +706,29 @@ fn serveBlockWithCharge(self: anytype, slot: u16, request: BlockRequest, charge_
     }
     const clipped_spans = clipped_storage[0..clipped_len];
 
+    var charges: disk_scheduler.ChargeSet = .{};
+    if (comptime @hasField(@TypeOf(self.*), "disk_scheduler")) {
+        const now_ms = seedSchedulerNowMs(self);
+        disk_io.addSpanCharges(self, tc, clipped_spans, now_ms, &charges) catch {
+            charges.discard(self.allocator);
+            log.warn("cannot charge seed read", .{ .piece = piece_index });
+            return;
+        };
+        if (!charges.tryAdmitAll(&self.disk_scheduler, .fast_read, now_ms)) {
+            charges.discard(self.allocator);
+            return;
+        }
+    }
+
     const piece_buffer = self.createPieceBuffer(window.len) catch |err| {
         // Buffer pool exhausted / OOM: log so this isn't invisible during
         // a seed-side stall investigation. Still recoverable (peer will
         // re-REQUEST); don't drop the connection for a transient pool miss.
+        if (comptime @hasField(@TypeOf(self.*), "disk_scheduler")) {
+            charges.releaseAll(&self.disk_scheduler, .fast_read, self.allocator);
+        } else {
+            charges.discard(self.allocator);
+        }
         log.warn("cannot create piece buffer", .{ .piece = piece_index, .bytes = window.len, .reason = err });
         return;
     };
@@ -620,11 +749,18 @@ fn serveBlockWithCharge(self: anytype, slot: u16, request: BlockRequest, charge_
         .spans_remaining = 1,
         .slot_generation = self.slot_generations[slot],
         .cache_generation = tc.seed_cache_generation,
+        .sched_charges = charges,
     }) catch |err| {
+        if (comptime @hasField(@TypeOf(self.*), "disk_scheduler")) {
+            charges.releaseAll(&self.disk_scheduler, .fast_read, self.allocator);
+        } else {
+            charges.discard(self.allocator);
+        }
         log.warn("cannot queue pending read, releasing buffer", .{ .reason = err });
         self.releasePieceBuffer(piece_buffer);
         return;
     };
+    charges = .{};
 
     var ok = true;
     for (clipped_spans) |span| {
@@ -675,6 +811,7 @@ fn finishReadSpan(self: anytype, read_id: u32, ok: bool) void {
     if (!ok or maybe_tc == null or maybe_tc.?.disk.failure != null) entry.read_failed = true;
     entry.spans_remaining -= 1;
     if (entry.spans_remaining > 0) return;
+    releasePendingReadCharges(self, entry);
 
     const tc = maybe_tc orelse return dropRead(self, read_id);
     if (entry.read_failed) return dropRead(self, read_id);
@@ -752,7 +889,9 @@ fn removeReadFollowers(self: anytype, read_id: u32) void {
 
 fn dropRead(self: anytype, read_id: u32) void {
     const idx = findPendingSeedReadIndex(self.pending_reads.items, read_id) orelse return;
-    self.releasePieceBuffer(self.pending_reads.swapRemove(idx).piece_buffer);
+    var pending = self.pending_reads.swapRemove(idx);
+    releasePendingReadCharges(self, &pending);
+    self.releasePieceBuffer(pending.piece_buffer);
     removeReadFollowers(self, read_id);
 }
 
@@ -774,7 +913,8 @@ fn retryStaleReadRequest(self: anytype, slot: u16, slot_generation: u16, torrent
 
 fn answerRead(self: anytype, read_id: u32) void {
     const idx = findPendingSeedReadIndex(self.pending_reads.items, read_id) orelse return;
-    const pending = self.pending_reads.swapRemove(idx);
+    var pending = self.pending_reads.swapRemove(idx);
+    releasePendingReadCharges(self, &pending);
 
     const tc = self.getTorrentContext(pending.torrent_id);
     const disk_ok = if (tc) |ctx| ctx.disk.failure == null else false;

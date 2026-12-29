@@ -5973,4 +5973,40 @@
         .old = "                if (!disk_failure.confirmMultiDeviceTimeout(\n                    &el.timeout_confirmations,\n                    &el.timeout_confirmation_next,\n                    device.backing,\n                    origin_key,\n                    now_ms,\n                )) return;",
         .new = "                if (false and !disk_failure.confirmMultiDeviceTimeout(\n                    &el.timeout_confirmations,\n                    &el.timeout_confirmation_next,\n                    device.backing,\n                    origin_key,\n                    now_ms,\n                )) return;",
     },
+    .{
+        .name = "disk-domain-collapse",
+        .file = "src/io/disk_scheduler.zig",
+        .old = "        self.last_device = backing;\n        self.last_id = id;\n        return id;\n    }\n\n    pub fn setProfile",
+        .new = "        self.last_device = backing;\n        self.last_id = id;\n        return 0;\n    }\n\n    pub fn setProfile",
+    },
+    .{
+        .name = "disk-domain-use-mount",
+        .file = "src/io/disk_scheduler.zig",
+        .old = "        const backing = dev.backing;",
+        .new = "        const backing = dev.mount;",
+    },
+    .{
+        .name = "disk-recheck-skip-denied-piece",
+        .file = "src/io/recheck.zig",
+        .old = "                if (!charges.tryAdmitAll(scheduler, .recheck, now_ms)) {\n                    charges.discard(self.allocator);\n                    return false;\n                }",
+        .new = "                if (!charges.tryAdmitAll(scheduler, .recheck, now_ms)) {\n                    self.next_piece += 1;\n                    charges.discard(self.allocator);\n                    return false;\n                }",
+    },
+    .{
+        .name = "disk-cwnd-no-decrease",
+        .file = "src/io/disk_scheduler.zig",
+        .old = "        if (queue_delay > 2 * target) {\n            cwnd.* = @max(min_cwnd, @as(u16, @intCast((@as(u32, cwnd.*) * 3) / 4)));",
+        .new = "        if (queue_delay > 2 * target) {\n            cwnd.* = @max(min_cwnd, cwnd.*);",
+    },
+    .{
+        .name = "disk-cwnd-no-increase",
+        .file = "src/io/disk_scheduler.zig",
+        .old = "                    if (cwnd.* < 64) {\n                        const delta: u32 = @max(1, @as(u32, cwnd.*) / 8);\n                        const raised = @min(@as(u32, cwnd.*) + delta, 64);\n                        cwnd.* = @intCast(@min(@as(u32, max_cwnd), raised));\n                    } else if (cwnd.* < max_cwnd) {\n                        cwnd.* += 1;\n                    }",
+        .new = "                    if (cwnd.* < 64) {\n                        cwnd.* = @min(cwnd.*, max_cwnd);\n                    } else if (cwnd.* < max_cwnd) {\n                        cwnd.* = @min(cwnd.*, max_cwnd);\n                    }",
+    },
+    .{
+        .name = "disk-charge-leak-rollback",
+        .file = "src/io/disk_deadline.zig",
+        .old = "            if (node.scheduler) |scheduler| {\n                scheduler.onPhysicalRollback(node.sample);\n                node.sample = .{};\n            }",
+        .new = "            if (node.scheduler) |_| {\n                node.sample = .{};\n            }",
+    },
 }

@@ -129,7 +129,7 @@ pub const Layout = struct {
     /// The first file ending after this piece starts. Pure v2 aligns
     /// pieces per file. In v1 and hybrid layouts an empty file can have a
     /// smaller end piece than its predecessor, but byte ends never decrease.
-    fn firstFile(self: Layout, piece_index: u32) usize {
+    pub fn firstFile(self: Layout, piece_index: u32) usize {
         const start = @as(u64, piece_index) * self.piece_length;
         var lo: usize = 0;
         var hi = self.files.len;

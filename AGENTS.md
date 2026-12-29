@@ -275,6 +275,7 @@ When adding daemon I/O, use the ring or event loop and run `zig build test-sysca
 See [docs/io_uring_static_violation_analysis.md](docs/io_uring_static_violation_analysis.md) for the static analysis of current and historical violations.
 
 ## Key Docs
+- [Adaptive per-domain disk scheduler (Phase 1)](progress-reports/2026-12-29-adaptive-disk-scheduler-phase1.md) - fixed-state per-backing-domain read-delay controller, write/read/recheck admission, watchdog physical accounting, SimIO service queues, and `disk_sched_lookup_admit` benchmark
 - [Disk deadline watchdog (Phase 6B)](progress-reports/2026-12-29-disk-deadline-watchdog.md) - 60 s physical deadline queue, best-effort cancellation with target/cancel quiescence, logical `DiskIoTimeout` propagation, hung-disk `SimIO` faults, and per-store retirement isolation
 - [Disk device grouping (Phase 6A)](progress-reports/2026-12-29-disk-device-grouping.md) - explicit device-wide fault policy, startup `st_dev` snapshots per file, sibling file-index remapping, recheck propagation, and `SimIO` virtual devices
 - [Disk topology safety (WT26)](progress-reports/2026-12-29-disk-topology-safety.md) - `StorageDevice` backing/mount/pool metadata, startup mergerfs and bcachefs/Btrfs/ZFS detection, mount-scoped FUSE faults, pure-seed survival on `ENOSPC`, and conservative multi-device-pool timeout confirmation

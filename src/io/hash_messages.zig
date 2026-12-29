@@ -23,6 +23,8 @@ const policy = @import("peer_policy.zig");
 const protocol = @import("protocol.zig");
 const Waiter = @import("data_files.zig").Waiter;
 const hasher_mod = @import("hasher.zig");
+const disk_io = @import("disk_io.zig");
+const disk_scheduler = @import("disk_scheduler.zig");
 
 const log = @import("logging").scoped(.hash_messages);
 
@@ -271,6 +273,12 @@ pub fn MerkleReadJob(comptime EL: type) type {
         chunk_offset: u64 = 0,
         chunk_want: usize = 0,
         chunk_got: usize = 0,
+        /// Logical scheduler admission held by this reader until finalize.
+        sched_domain: disk_scheduler.DomainId = 0,
+        sched_generation: u32 = 0,
+        sched_spans: u32 = 0,
+        /// Scalar physical-operation ticket around one in-flight chunk read.
+        physical_sample: disk_scheduler.Sample = .{},
 
         fn enterLifecycle(self: *Self) void {
             self.lifecycle_depth += 1;
@@ -302,6 +310,16 @@ pub fn MerkleReadJob(comptime EL: type) type {
             }
             el.merkle_jobs_running -= 1;
             el.merkle_reader_bytes -= self.memoryBytes();
+            if (self.sched_spans != 0) {
+                if (comptime @hasField(@TypeOf(el.*), "disk_scheduler")) {
+                    el.disk_scheduler.releaseCharged(.{
+                        .domain = self.sched_domain,
+                        .generation = self.sched_generation,
+                        .spans = self.sched_spans,
+                    }, .fast_read);
+                }
+                self.sched_spans = 0;
+            }
             if (self.pinned) {
                 self.pinned = false;
                 el.data_files.release(self.file_key);
@@ -403,6 +421,11 @@ pub fn MerkleReadJob(comptime EL: type) type {
             std.debug.assert(self.chunk_got < self.chunk_want);
             self.completion = .{};
             self.read_in_flight = true;
+            self.physical_sample = .{};
+            if (comptime @hasField(@TypeOf(self.el.*), "disk_scheduler")) {
+                const now_us = loopNowUs(self.el);
+                self.physical_sample = self.el.disk_scheduler.onPhysicalStart(self.sched_domain, .fast_read, now_us);
+            }
             self.el.data_files.submit(
                 &self.el.io,
                 .{ .read = .{
@@ -414,6 +437,10 @@ pub fn MerkleReadJob(comptime EL: type) type {
                 self,
                 onReadComplete,
             ) catch {
+                if (comptime @hasField(@TypeOf(self.el.*), "disk_scheduler")) {
+                    self.el.disk_scheduler.onPhysicalRollback(self.physical_sample);
+                }
+                self.physical_sample = .{};
                 self.read_in_flight = false;
                 self.failAndRetire();
             };
@@ -430,8 +457,20 @@ pub fn MerkleReadJob(comptime EL: type) type {
 
             self.read_in_flight = false;
             const el = self.el;
+            const canceled = self.canceled or el.draining or el.getTorrentContext(self.torrent_id) == null;
+            if (comptime @hasField(@TypeOf(el.*), "disk_scheduler")) {
+                const sample = self.physical_sample;
+                self.physical_sample = .{};
+                var success = switch (result) {
+                    .read => |r| if (r) |n| n > 0 else |_| false,
+                    else => false,
+                };
+                if (canceled) success = false;
+                const now_us = if (comptime @hasField(@TypeOf(el.*), "clock")) loopNowUs(el) else sample.started_us;
+                el.disk_scheduler.onPhysicalComplete(sample, now_us, success);
+            }
 
-            if (self.canceled or el.draining or el.getTorrentContext(self.torrent_id) == null) {
+            if (canceled) {
                 self.canceled = true;
                 self.notifyFailureIfNeeded();
                 return .disarm;
@@ -595,17 +634,52 @@ fn submitJob(self: anytype, tc: *TorrentContext, slot: u16, request: Request, jo
     const piece_length = layout.piece_length;
     const sizing = try readerSizing(file_length, piece_length, job);
 
-    // Coalescing onto an already-running reader allocates zero new reader bytes.
-    // New readers are bounded by both count and combined buffer/hash memory.
-    if (!cache.hasPendingJob(job)) {
+    const new_reader = !cache.hasPendingJob(job);
+    var admitted_domain: disk_scheduler.DomainId = 0;
+    var admitted_generation: u32 = 0;
+    // Coalescing onto an already-running reader allocates zero new reader bytes
+    // and bypasses admission. New readers are bounded by both count, combined
+    // buffer/hash memory, and per-domain fast-read admission.
+    if (new_reader) {
         if (self.merkle_readers.items.len >= max_merkle_readers or
             self.merkle_reader_bytes +| sizing.total_bytes > self.merkle_reader_bytes_limit)
         {
             return error.TooManyMerkleReaders;
         }
+        if (comptime @hasField(@TypeOf(self.*), "disk_scheduler")) {
+            const now_ms = loopNowMs(self);
+            const domain = self.disk_scheduler.resolve(disk_io.deviceForFile(self, tc, job.file_index), now_ms);
+            if (!self.disk_scheduler.tryAdmit(domain, .fast_read, 1, now_ms)) return error.DiskReadDeferred;
+            if (domain != 0) {
+                admitted_domain = domain;
+                admitted_generation = self.disk_scheduler.domains[domain].generation;
+            }
+        }
     }
+    errdefer if (admitted_domain != 0) {
+        if (comptime @hasField(@TypeOf(self.*), "disk_scheduler")) {
+            self.disk_scheduler.releaseCharged(.{
+                .domain = admitted_domain,
+                .generation = admitted_generation,
+                .spans = 1,
+            }, .fast_read);
+        }
+    };
 
-    if (!try cache.addPendingRequest(slot, request, job)) return;
+    const added = try cache.addPendingRequest(slot, request, job);
+    if (!added) {
+        if (admitted_domain != 0) {
+            if (comptime @hasField(@TypeOf(self.*), "disk_scheduler")) {
+                self.disk_scheduler.releaseCharged(.{
+                    .domain = admitted_domain,
+                    .generation = admitted_generation,
+                    .spans = 1,
+                }, .fast_read);
+            }
+            admitted_domain = 0;
+        }
+        return;
+    }
 
     const reader = createReader(
         self,
@@ -615,12 +689,33 @@ fn submitJob(self: anytype, tc: *TorrentContext, slot: u16, request: Request, jo
         piece_length,
         job,
         sizing,
+        .{ .domain = admitted_domain, .generation = admitted_generation },
     ) catch |err| {
         if (!rejectCacheJob(self, tc.id, job)) return err;
-        return;
+        return err;
     };
+    admitted_domain = 0;
     reader.start();
 }
+
+fn loopNowMs(el: anytype) i64 {
+    if (comptime @hasField(@TypeOf(el.*), "clock")) {
+        if (comptime @hasDecl(@TypeOf(el.clock), "monotonicMs")) return el.clock.monotonicMs();
+    }
+    return 0;
+}
+
+fn loopNowUs(el: anytype) u64 {
+    if (comptime @hasField(@TypeOf(el.*), "clock")) {
+        if (comptime @hasDecl(@TypeOf(el.clock), "monotonicUs")) return el.clock.monotonicUs();
+    }
+    return 0;
+}
+
+const ReaderAdmission = struct {
+    domain: disk_scheduler.DomainId = 0,
+    generation: u32 = 0,
+};
 
 fn createReader(
     self: anytype,
@@ -630,6 +725,7 @@ fn createReader(
     piece_length: u32,
     job: MerkleCache.Job,
     sizing: ReaderSizing,
+    admission: ReaderAdmission,
 ) !*MerkleReadJob(@TypeOf(self.*)) {
     const Reader = MerkleReadJob(@TypeOf(self.*));
 
@@ -660,6 +756,9 @@ fn createReader(
         .blocks_per_read = sizing.buf_len / merkle.block_size,
         .chunk_buf = chunk_buf,
         .hashes = hashes,
+        .sched_domain = admission.domain,
+        .sched_generation = admission.generation,
+        .sched_spans = if (admission.domain != 0) 1 else 0,
     };
 
     self.merkle_readers.appendAssumeCapacity(reader);

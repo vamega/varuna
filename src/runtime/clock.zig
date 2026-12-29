@@ -103,6 +103,19 @@ pub const Clock = union(enum) {
         };
     }
 
+    /// Sub-millisecond monotonic microseconds. Like `monotonicMs`, `.real`
+    /// reads `.awake` monotonic time; `.sim` derives from the simulated clock.
+    pub fn monotonicUs(self: Clock) u64 {
+        if (comptime sim != null) return self.nowNs() / std.time.ns_per_us;
+        return switch (self) {
+            .real => blk: {
+                const ns = std.Io.Timestamp.now(processIo(), .awake).toNanoseconds();
+                break :blk if (ns <= 0) 0 else @intCast(@divTrunc(ns, std.time.ns_per_us));
+            },
+            .sim => |t| t / std.time.ns_per_us,
+        };
+    }
+
     /// Wall-clock nanoseconds since the epoch. See file header for the
     /// `u64` width rationale.
     pub fn nowNs(self: Clock) u64 {

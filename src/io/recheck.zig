@@ -13,6 +13,7 @@ const backend = @import("backend.zig");
 const RealIO = backend.RealIO;
 const io_interface = @import("io_interface.zig");
 const disk_deadline = @import("disk_deadline.zig");
+const disk_scheduler = @import("disk_scheduler.zig");
 const disk_failure = @import("disk_failure.zig");
 const StorageDevice = disk_failure.StorageDevice;
 const disk_io = @import("disk_io.zig");
@@ -147,6 +148,8 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
         ending_in_list: bool = false,
         /// Shared with the other rechecks. It outlives this.
         budget: ?*Budget = null,
+        scheduler: ?*@import("disk_scheduler.zig").Scheduler = null,
+        clock: ?*const @import("clock.zig").Clock = null,
         data_files: ?*@import("data_files.zig").Pool(IO) = null,
         /// Decremented when the last read is done and this is freed.
         open_count: ?*u32 = null,
@@ -169,6 +172,8 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
             /// What it took from the budget.
             taken_reads: u32 = 0,
             taken_bytes: u64 = 0,
+            /// Logical scheduler charges held until reads finish/fail/cancel.
+            sched_charges: disk_scheduler.ChargeSet = .{},
 
             pub const SlotState = enum { free, reading, hashing };
         };
@@ -282,8 +287,13 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
                         op,
                         onReadTimeout,
                         &el.clock,
+                        .{ .device = op.device, .lane = .recheck },
                     );
                 }
+                const now_us = el.clock.monotonicUs();
+                const now_ms: i64 = @intCast(now_us / std.time.us_per_ms);
+                const domain = if (parent.scheduler) |s| s.resolve(op.device, now_ms) else 0;
+                const sample: disk_scheduler.Sample = if (parent.scheduler) |s| s.onPhysicalStart(domain, .recheck, now_us) else .{};
                 watchdog.watch(
                     &op.watch,
                     &op.completion,
@@ -291,7 +301,8 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
                     recheckReadComplete,
                     op,
                     onReadTimeout,
-                    el.clock.monotonicMs(),
+                    now_ms,
+                    sample,
                 );
                 errdefer watchdog.rollbackSubmit(&op.watch);
                 try parent.io.read(
@@ -546,6 +557,16 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
             self.submitPieces();
         }
 
+        /// Like `fill`, reporting whether any piece slot or progress occurred.
+        pub fn fillWithProgress(self: *Self) bool {
+            self.enterLifecycle();
+            defer self.leaveLifecycle();
+            const before_next = self.next_piece;
+            const before_inflight = self.in_flight_reads +| self.in_flight_hashes;
+            self.submitPieces();
+            return self.next_piece != before_next or (self.in_flight_reads +| self.in_flight_hashes) > before_inflight;
+        }
+
         fn submitPieces(self: *Self) void {
             var submitted: u32 = 0;
             while (submitted < max_in_flight and !self.done) {
@@ -597,7 +618,9 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
             }
             if (slot.reads_remaining > 0) return;
 
-            // All reads for this piece are done
+            // All reads for this piece are done; release logical admission
+            // before the CPU hashing phase.
+            self.releaseSlotCharges(slot_idx);
             if (slot.read_failed) {
                 // Data not there: mark piece as incomplete and advance
                 self.finishSlot(slot_idx, false);
@@ -729,6 +752,7 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
                     .free => {},
                     .reading => {
                         slot.closing = true;
+                        self.releaseSlotCharges(@intCast(i));
                         var read_idx: usize = 0;
                         while (read_idx < slot.read_ops.items.len) {
                             const op = slot.read_ops.items[read_idx];
@@ -882,9 +906,21 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
             self.clearSlot(slot_idx);
         }
 
+        fn releaseSlotCharges(self: *Self, slot_idx: u16) void {
+            if (slot_idx >= max_in_flight) return;
+            const slot = &self.slots[slot_idx];
+            if (slot.sched_charges.isEmpty()) return;
+            if (self.scheduler) |scheduler| {
+                slot.sched_charges.releaseAll(scheduler, .recheck, self.allocator);
+            } else {
+                slot.sched_charges = .{};
+            }
+        }
+
         fn clearSlot(self: *Self, slot_idx: u16) void {
             if (slot_idx >= max_in_flight) return;
             var slot = &self.slots[slot_idx];
+            self.releaseSlotCharges(slot_idx);
             if (slot.state == .free and slot.read_ops.items.len == 0) return;
             std.debug.assert(slot.read_ops.items.len == 0);
 
@@ -900,6 +936,72 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
                 slot.read_ops.deinit(self.allocator);
             if (self.budget) |budget| budget.give(slot.taken_reads, slot.taken_bytes);
             slot.* = .{};
+        }
+
+        fn schedulerNowMs(self: *const Self) i64 {
+            if (self.clock) |clock| return clock.monotonicMs();
+            return 0;
+        }
+
+        fn addFileCharge(
+            self: *Self,
+            scheduler: *disk_scheduler.Scheduler,
+            file_index: usize,
+            now_ms: i64,
+            set: *disk_scheduler.ChargeSet,
+        ) !void {
+            const id = scheduler.resolve(self.deviceOfIndex(file_index), now_ms);
+            if (id == 0) return;
+            try set.add(self.allocator, .{
+                .domain = id,
+                .generation = scheduler.domains[id].generation,
+                .spans = 1,
+            });
+        }
+
+        /// Count disk spans per resolved domain for `piece_index` without
+        /// allocating. Does not admit or consume `next_piece`.
+        fn buildPieceCharges(
+            self: *Self,
+            piece_index: u32,
+            now_ms: i64,
+            set: *disk_scheduler.ChargeSet,
+        ) !void {
+            const scheduler = self.scheduler orelse return;
+            const layout = self.session.layout;
+            var scratch: [8]Layout.Span = undefined;
+            const mapped = layout.mapPiece(piece_index, &scratch) catch |err| switch (err) {
+                error.SpanBufferTooSmall => {
+                    const piece_size = try layout.pieceSize(piece_index);
+                    const piece_start = @as(u64, piece_index) * layout.piece_length;
+                    const piece_end = piece_start + piece_size;
+                    var idx = layout.firstFile(piece_index);
+                    while (idx < layout.files.len) : (idx += 1) {
+                        const file = layout.files[idx];
+                        if (file.torrent_offset >= piece_end) break;
+                        if (file.length == 0) continue;
+                        const lo = @max(piece_start, file.torrent_offset);
+                        const hi = @min(piece_end, file.torrent_offset + file.length);
+                        if (lo >= hi) continue;
+                        try self.addFileCharge(scheduler, idx, now_ms, set);
+                    }
+                    return;
+                },
+                else => return err,
+            };
+            for (mapped) |span| try self.addFileCharge(scheduler, span.file_index, now_ms, set);
+        }
+
+        fn releaseCharges(self: *Self, set: *disk_scheduler.ChargeSet) void {
+            if (set.isEmpty()) {
+                set.discard(self.allocator);
+                return;
+            }
+            if (self.scheduler) |scheduler| {
+                set.releaseAll(scheduler, .recheck, self.allocator);
+            } else {
+                set.discard(self.allocator);
+            }
         }
 
         /// Find a free slot, get the next piece that needs verification,
@@ -928,12 +1030,26 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
             if (self.budget) |budget| if (!budget.hasRoom()) return false;
 
             const piece_index = self.next_piece;
+            var charges: disk_scheduler.ChargeSet = .{};
+            if (self.scheduler) |scheduler| {
+                const now_ms = self.schedulerNowMs();
+                self.buildPieceCharges(piece_index, now_ms, &charges) catch {
+                    log.warn("failed to charge recheck piece", .{ .piece = piece_index });
+                    charges.discard(self.allocator);
+                    return false;
+                };
+                if (!charges.tryAdmitAll(scheduler, .recheck, now_ms)) {
+                    charges.discard(self.allocator);
+                    return false;
+                }
+            }
             self.next_piece += 1;
 
             // Plan the verification
             const scratch = &self.scratch[slot_idx];
             const plan = verify.planPieceVerificationWithScratch(self.allocator, self.session, piece_index, &scratch.span) catch {
                 log.warn("failed to plan piece", .{ .piece = piece_index });
+                self.releaseCharges(&charges);
                 self.recordV2PieceFailure(piece_index);
                 self.pieces_done += 1;
                 self.checkComplete();
@@ -947,6 +1063,7 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
                 break :take bytes;
             } else self.allocator.alloc(u8, plan.piece_length) catch {
                 log.warn("out of memory allocating piece buffer", .{ .piece = piece_index });
+                self.releaseCharges(&charges);
                 self.recordV2PieceFailure(piece_index);
                 plan.deinit(self.allocator);
                 self.pieces_done += 1;
@@ -964,8 +1081,10 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
                 .read_failed = false,
                 .taken_reads = @intCast(@max(1, plan.spans.len)),
                 .taken_bytes = buf.len,
+                .sched_charges = charges,
                 .read_ops = if (plan.spans.len == 1) .initBuffer(&scratch.single) else .empty,
             };
+            charges = .{};
             if (self.budget) |budget| budget.take(slot.taken_reads, slot.taken_bytes);
             Layout.zeroPadding(plan.spans, buf);
 

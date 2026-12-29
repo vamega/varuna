@@ -24,6 +24,7 @@ test {
     _ = @import("connection_status_test.zig");
     _ = @import("dht_krpc_buggify_test.zig");
     _ = @import("disk_failure_test.zig");
+    _ = @import("disk_scheduler_test.zig");
     _ = @import("event_loop_health_test.zig");
     _ = @import("executor_lifetime_test.zig");
     _ = @import("importer_test.zig");

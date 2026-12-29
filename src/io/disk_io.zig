@@ -9,9 +9,11 @@ const storage = @import("../storage/root.zig");
 const LayoutSpan = @import("../torrent/layout.zig").Layout.Span;
 const io_interface = @import("io_interface.zig");
 const disk_deadline = @import("disk_deadline.zig");
+const disk_scheduler = @import("disk_scheduler.zig");
 const disk_failure = @import("disk_failure.zig");
 const Failure = disk_failure.Failure;
 const StorageDevice = disk_failure.StorageDevice;
+const DiskSchedule = @import("data_files.zig").DiskSchedule;
 const file_space = @import("file_space.zig");
 const types = @import("types.zig");
 const TorrentId = types.TorrentId;
@@ -46,6 +48,7 @@ pub fn DiskOpOf(comptime EL: type) type {
         on_done: *const fn (el: *EL, owner_id: u32, ok: bool) void,
         retries: u8 = 0,
         timeout_reported: bool = false,
+        sched_lane: disk_scheduler.Lane = .fast_read,
 
         pub fn submit(self: *Self) void {
             if (comptime @hasField(@TypeOf(self.el.*), "disk_watchdog")) {
@@ -66,6 +69,7 @@ pub fn DiskOpOf(comptime EL: type) type {
                         self,
                         onTimeout,
                         clock,
+                        .{ .device = self.device, .lane = self.sched_lane },
                     ),
                     .write => |buf| self.el.data_files.submitWatched(
                         &self.el.io,
@@ -78,6 +82,7 @@ pub fn DiskOpOf(comptime EL: type) type {
                         self,
                         onTimeout,
                         clock,
+                        .{ .device = self.device, .lane = self.sched_lane },
                     ),
                 };
                 result catch |err| self.onError(err);
@@ -411,6 +416,44 @@ pub fn failDeviceFrom(
     }
 }
 
+/// Monotonic milliseconds for scheduler bookkeeping on loops that have a
+/// clock; fake test loops without one use 0.
+pub fn schedulerNowMs(el: anytype) i64 {
+    if (comptime @hasField(@TypeOf(el.*), "clock")) {
+        if (comptime @hasDecl(@TypeOf(el.clock), "monotonicMs")) return el.clock.monotonicMs();
+    }
+    return 0;
+}
+
+/// Add one span per piece file on its resolved scheduler domain. Allocation
+/// only happens if a single piece touches more than four distinct domains.
+pub fn addSpanCharges(
+    el: anytype,
+    tc: *const types.TorrentContext,
+    spans: []const LayoutSpan,
+    now_ms: i64,
+    set: *disk_scheduler.ChargeSet,
+) !void {
+    if (comptime !@hasField(@TypeOf(el.*), "disk_scheduler")) return;
+    for (spans) |span| {
+        const id = el.disk_scheduler.resolve(deviceForFile(el, tc, span.file_index), now_ms);
+        if (id == 0) continue;
+        try set.add(el.allocator, .{
+            .domain = id,
+            .generation = el.disk_scheduler.domains[id].generation,
+            .spans = 1,
+        });
+    }
+}
+
+pub fn releaseChargeSet(el: anytype, set: *disk_scheduler.ChargeSet, lane: disk_scheduler.Lane) void {
+    if (comptime !@hasField(@TypeOf(el.*), "disk_scheduler")) {
+        set.* = .{};
+        return;
+    }
+    set.releaseAll(&el.disk_scheduler, lane, el.allocator);
+}
+
 /// Write a verified piece to disk, then mark it complete or, if that fails,
 /// release it. Takes ownership of `buf`, which must come from `el.allocator`.
 pub fn startPieceWrite(
@@ -449,6 +492,16 @@ pub fn startPieceWrite(
         return abandonPiece(el, torrent_id, piece_index, buf);
     }
 
+    const now_ms = schedulerNowMs(el);
+    var charges: disk_scheduler.ChargeSet = .{};
+    addSpanCharges(el, tc, plan.spans, now_ms, &charges) catch {
+        releaseChargeSet(el, &charges, .write);
+        return abandonPiece(el, torrent_id, piece_index, buf);
+    };
+    if (comptime @hasField(@TypeOf(el.*), "disk_scheduler")) {
+        charges.admitAll(&el.disk_scheduler, .write, now_ms);
+    }
+
     // The extra span held here keeps the entry alive until every span has
     // been submitted, even if some fail at once.
     const write_id = el.createPendingWrite(key, .{
@@ -458,7 +511,12 @@ pub fn startPieceWrite(
         .slot = slot,
         .buf = buf,
         .spans_remaining = 1,
-    }) catch return abandonPiece(el, torrent_id, piece_index, buf);
+        .sched_charges = charges,
+    }) catch {
+        releaseChargeSet(el, &charges, .write);
+        return abandonPiece(el, torrent_id, piece_index, buf);
+    };
+    charges = .{};
 
     var ok = true;
     for (plan.spans) |span| {
@@ -479,6 +537,7 @@ pub fn startPieceWrite(
             .data = .{ .write = buf[span.piece_offset..][0..span.length] },
             .owner_id = write_id,
             .on_done = WriteSpanDone(EL).call,
+            .sched_lane = .write,
         };
         el.getPendingWriteById(write_id).?.spans_remaining += 1;
         op.submit();
@@ -507,7 +566,8 @@ fn finishWriteSpan(el: anytype, write_id: u32, ok: bool) void {
     pending.spans_remaining -= 1;
     if (pending.spans_remaining > 0) return;
 
-    const done = el.removePendingWriteById(write_id).?;
+    var done = el.removePendingWriteById(write_id).?;
+    releaseChargeSet(el, &done.sched_charges, .write);
     // The final span has completed. Nothing below reads the payload.
     const tc = el.getTorrentContext(done.torrent_id) orelse return el.allocator.free(done.buf);
     const failed = done.write_failed or tc.disk.failure != null;

@@ -455,6 +455,27 @@ pub fn main() !void {
     try benchStoreWriterBatch64(stdout);
     try benchPeerSync200(stdout);
     try benchCandidateList3k(stdout);
+    try benchDiskSchedLookupAdmit(stdout);
+}
+
+fn benchDiskSchedLookupAdmit(stdout: *std.Io.Writer) !void {
+    const ds = varuna.io.disk_scheduler;
+    var sched: ds.Scheduler = .{};
+    const device = varuna.io.disk_failure.StorageDevice{ .backing = 42, .mount = 42 };
+    const id = sched.resolve(device, 1_000);
+    if (id == 0) return error.DiskSchedulerUnavailable;
+    const iterations: usize = 2_000_000;
+    var checksum: u64 = 0;
+    var timer = try BenchTimer.start();
+    for (0..iterations) |i| {
+        const now_ms: i64 = @intCast(1_000 + (i & 0xff));
+        const domain = sched.resolve(device, now_ms);
+        if (sched.tryAdmit(domain, .fast_read, 1, now_ms)) {
+            checksum +%= domain;
+            sched.releaseAdmitted(domain, .fast_read, 1);
+        }
+    }
+    try printResult(stdout, "disk_sched_lookup_admit", iterations, timer.read(), null, checksum);
 }
 
 fn benchUtpOwnerLookup(stdout: *std.Io.Writer) !void {

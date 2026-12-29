@@ -831,6 +831,7 @@ const FakeEventLoop = struct {
         buf: []u8,
         spans_remaining: u32,
         write_failed: bool = false,
+        sched_charges: @import("disk_scheduler.zig").ChargeSet = .{},
     };
 
     allocator: std.mem.Allocator,

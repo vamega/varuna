@@ -261,6 +261,28 @@ pub const FdFault = struct {
     hits: u32 = 0,
 };
 
+/// Optional per-file service model used by disk-scheduler simulation tests.
+/// When configured together with a `setDiskQueue` worker pool, read/write/fsync
+/// completions are scheduled on the earliest available worker with the service
+/// time below. Files without a profile keep the legacy latency/fault model.
+pub const DiskProfile = struct {
+    queue_id: u16 = 0,
+    read_ns: u64 = 0,
+    write_ns: u64 = 0,
+    fsync_ns: u64 = 0,
+};
+
+pub const max_disk_queues: usize = 64;
+
+const DiskQueue = struct {
+    workers: []u64 = &.{},
+
+    fn deinit(self: *DiskQueue, allocator: std.mem.Allocator) void {
+        if (self.workers.len > 0) allocator.free(self.workers);
+        self.workers = &.{};
+    }
+};
+
 pub const Config = struct {
     /// Limit on operations in flight, including parked ones. Submissions past this
     /// capacity fail with `error.PendingQueueFull`.
@@ -902,6 +924,9 @@ pub const SimIO = struct {
     fd_faults: std.AutoHashMapUnmanaged(posix.fd_t, FdFault) = .empty,
     /// Descriptors whose pending disk operations ignore cancellation.
     uncancellable_fds: std.AutoHashMapUnmanaged(posix.fd_t, void) = .empty,
+    /// Bounded service-capacity queues and per-file profiles for scheduler tests.
+    disk_queues: [max_disk_queues]DiskQueue = @splat(.{}),
+    fd_disk_profiles: std.AutoHashMapUnmanaged(posix.fd_t, DiskProfile) = .empty,
 
     /// Minimal virtual namespace for fd-relative directory ops. Keys are
     /// normalized path strings owned by SimIO; fd handles opened through
@@ -1043,6 +1068,8 @@ pub const SimIO = struct {
         self.file_state.deinit();
         self.fd_faults.deinit(self.allocator);
         self.uncancellable_fds.deinit(self.allocator);
+        for (&self.disk_queues) |*queue| queue.deinit(self.allocator);
+        self.fd_disk_profiles.deinit(self.allocator);
         var path_file_it = self.path_file_state.iterator();
         while (path_file_it.next()) |entry| {
             self.allocator.free(entry.key_ptr.*);
@@ -1128,6 +1155,48 @@ pub const SimIO = struct {
         _ = self.closed_fds.remove(fd);
         const sf = try self.getOrPutFileStateForFd(fd);
         try self.resetFileBytes(sf, bytes);
+    }
+
+    /// Configure a bounded simulated disk service queue. `parallelism` is the
+    /// number of independent workers; each file operation occupies the worker
+    /// that becomes available earliest.
+    pub fn setDiskQueue(self: *SimIO, queue_id: u16, parallelism: u16) !void {
+        if (queue_id >= max_disk_queues or parallelism == 0) return error.InvalidDiskQueue;
+        const queue = &self.disk_queues[queue_id];
+        if (queue.workers.len == parallelism) {
+            @memset(queue.workers, 0);
+            return;
+        }
+        const workers = try self.allocator.alloc(u64, parallelism);
+        @memset(workers, 0);
+        if (queue.workers.len > 0) self.allocator.free(queue.workers);
+        queue.workers = workers;
+    }
+
+    /// Attach a service profile to `fd`. `fd` may be a synthetic descriptor
+    /// registered through `setFileBytes` as well as one opened by `openat`.
+    pub fn setFileDiskProfile(self: *SimIO, fd: posix.fd_t, profile: DiskProfile) !void {
+        if (profile.queue_id >= max_disk_queues) return error.InvalidDiskQueue;
+        try self.fd_disk_profiles.put(self.allocator, fd, profile);
+    }
+
+    fn fileOpDelay(self: *SimIO, fd: posix.fd_t, kind: enum { read, write, fsync }, fallback_ns: u64) u64 {
+        const profile = self.fd_disk_profiles.get(fd) orelse return fallback_ns;
+        const queue = &self.disk_queues[profile.queue_id];
+        if (queue.workers.len == 0) return fallback_ns;
+        const service_ns = switch (kind) {
+            .read => profile.read_ns,
+            .write => profile.write_ns,
+            .fsync => profile.fsync_ns,
+        };
+        var best: usize = 0;
+        for (queue.workers[1..], 1..) |available, i| {
+            if (available < queue.workers[best]) best = i;
+        }
+        const start = @max(self.now_ns, queue.workers[best]);
+        const finish = start +| service_ns;
+        queue.workers[best] = finish;
+        return finish - self.now_ns;
     }
 
     /// Set the virtual device identity that `statx` reports for `fd`'s file.
@@ -2149,6 +2218,7 @@ pub const SimIO = struct {
             _ = std.c.close(fd);
         } else self.closed_fds.put(fd, {}) catch @panic("out of memory");
         _ = self.open_fds.swapRemove(fd);
+        _ = self.fd_disk_profiles.remove(fd);
         if (self.fd_paths.fetchRemove(fd)) |kv| {
             self.allocator.free(kv.value);
             _ = self.fd_dir_offsets.remove(fd);
@@ -2472,17 +2542,20 @@ pub const SimIO = struct {
 
     pub fn read(self: *SimIO, op: ifc.ReadOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
         try self.armCompletion(c, .{ .read = op }, ud, cb);
-        self.startEffect(c, self.config.faults.read_latency_ns);
+        const delay = self.fileOpDelay(op.fd, .read, self.config.faults.read_latency_ns);
+        self.startEffect(c, delay);
     }
 
     pub fn write(self: *SimIO, op: ifc.WriteOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
         try self.armCompletion(c, .{ .write = op }, ud, cb);
-        self.startEffect(c, self.config.faults.write_latency_ns);
+        const delay = self.fileOpDelay(op.fd, .write, self.config.faults.write_latency_ns);
+        self.startEffect(c, delay);
     }
 
     pub fn fsync(self: *SimIO, op: ifc.FsyncOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
         try self.armCompletion(c, .{ .fsync = op }, ud, cb);
-        self.startEffect(c, self.config.faults.fsync_latency_ns);
+        const delay = self.fileOpDelay(op.fd, .fsync, self.config.faults.fsync_latency_ns);
+        self.startEffect(c, delay);
     }
 
     pub fn fallocate(self: *SimIO, op: ifc.FallocateOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {

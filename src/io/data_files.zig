@@ -7,9 +7,15 @@ const posix = @import("posix_compat");
 const linux = std.os.linux;
 const ifc = @import("io_interface.zig");
 const disk_deadline = @import("disk_deadline.zig");
+const disk_scheduler = @import("disk_scheduler.zig");
 const disk_failure = @import("disk_failure.zig");
 const StorageDevice = disk_failure.StorageDevice;
 const Clock = @import("clock.zig").Clock;
+
+pub const DiskSchedule = struct {
+    device: ?StorageDevice = null,
+    lane: disk_scheduler.Lane = .fast_read,
+};
 const log = @import("logging").scoped(.data_files);
 const Key = posix.fd_t;
 const Allocator = std.mem.Allocator;
@@ -83,6 +89,7 @@ pub fn Pool(comptime IO: type) type {
             watch: disk_deadline.Watch = .{},
             timeout_counted: bool = false,
             info: linux.Statx = undefined,
+            sched_charge: disk_scheduler.Charge = .{},
         };
 
         allocator: Allocator = undefined,
@@ -309,9 +316,28 @@ pub fn Pool(comptime IO: type) type {
             if (flush) {
                 if (self.watchdog) |watchdog| {
                     const clock = self.clock orelse @panic("data_files watchdog without clock");
-                    watchdog.watch(&h.watch, &h.c, h, onChange, h, evictTimeout, clock.monotonicMs());
+                    const now_us = clock.monotonicUs();
+                    const now_ms: i64 = @intCast(now_us / std.time.us_per_ms);
+                    const sched_device = slot_entry.storage_device orelse StorageDevice.single(slot_entry.identity.device);
+                    const sched_domain = if (watchdog.scheduler) |s| s.resolve(sched_device, now_ms) else 0;
+                    if (watchdog.scheduler) |s| {
+                        if (sched_domain != 0) {
+                            s.admitUnconditional(sched_domain, .write, 1, now_ms);
+                            h.sched_charge = .{
+                                .domain = sched_domain,
+                                .generation = s.domains[sched_domain].generation,
+                                .spans = 1,
+                            };
+                        }
+                    }
+                    const sample: disk_scheduler.Sample = if (watchdog.scheduler) |s| s.onPhysicalStart(sched_domain, .write, now_us) else .{};
+                    watchdog.watch(&h.watch, &h.c, h, onChange, h, evictTimeout, now_ms, sample);
                     errdefer watchdog.rollbackSubmit(&h.watch);
                     self.io.fsync(.{ .fd = h.fd, .datasync = true }, &h.c, &h.watch, Watchdog.onTargetDone) catch |err| {
+                        if (watchdog.scheduler) |s| if (h.sched_charge.domain != 0) {
+                            s.releaseCharged(h.sched_charge, .write);
+                            h.sched_charge = .{};
+                        };
                         rollback(self, h, counted);
                         return err;
                     };
@@ -460,6 +486,12 @@ pub fn Pool(comptime IO: type) type {
                     self.release(key);
                 },
                 .flushing => {
+                    if (self.watchdog) |watchdog| {
+                        if (watchdog.scheduler) |s| if (h.sched_charge.domain != 0) {
+                            s.releaseCharged(h.sched_charge, .write);
+                            h.sched_charge = .{};
+                        };
+                    }
                     result.fsync catch |err| {
                         if (err == error.DiskIoTimeout) {
                             self.entry(key).failed = err;
@@ -512,6 +544,7 @@ pub fn Pool(comptime IO: type) type {
             timeout_ud: ?*anyopaque = null,
             timeout_cb: ?*const fn (?*anyopaque) void = null,
             clock: ?*const Clock = null,
+            sched: DiskSchedule = .{},
 
             fn start(r: *Request, fd: Key) !void {
                 if (r.op == .fsync and r.key < -1) r.generation = r.pool.entry(r.key).resident.?.write_generation;
@@ -520,6 +553,10 @@ pub fn Pool(comptime IO: type) type {
                         var real = args;
                         real.fd = fd;
                         if (r.watchdog) |watchdog| {
+                            const now_us = r.clock.?.monotonicUs();
+                            const now_ms: i64 = @intCast(now_us / std.time.us_per_ms);
+                            const domain = if (watchdog.scheduler) |s| s.resolve(r.sched.device, now_ms) else 0;
+                            const sample: disk_scheduler.Sample = if (watchdog.scheduler) |s| s.onPhysicalStart(domain, r.sched.lane, now_us) else .{};
                             watchdog.watch(
                                 r.watch.?,
                                 r.completion,
@@ -527,7 +564,8 @@ pub fn Pool(comptime IO: type) type {
                                 done,
                                 r.timeout_ud,
                                 r.timeout_cb.?,
-                                r.clock.?.monotonicMs(),
+                                now_ms,
+                                sample,
                             );
                             errdefer watchdog.rollbackSubmit(r.watch.?);
                             try @field(IO, @tagName(tag))(r.pool.io, real, r.completion, r.watch.?, Watchdog.onTargetDone);
@@ -628,6 +666,7 @@ pub fn Pool(comptime IO: type) type {
             timeout_ud: ?*anyopaque,
             timeout_cb: *const fn (?*anyopaque) void,
             clock: *const Clock,
+            schedule: DiskSchedule,
         ) !void {
             const key = switch (op) {
                 inline else => |args| args.fd,
@@ -635,7 +674,11 @@ pub fn Pool(comptime IO: type) type {
             if (key >= -1) {
                 switch (op) {
                     inline else => |args, tag| {
-                        watchdog.watch(watch, c, ud, cb, timeout_ud, timeout_cb, clock.monotonicMs());
+                        const now_us = clock.monotonicUs();
+                        const now_ms: i64 = @intCast(now_us / std.time.us_per_ms);
+                        const domain = if (watchdog.scheduler) |s| s.resolve(schedule.device, now_ms) else 0;
+                        const sample: disk_scheduler.Sample = if (watchdog.scheduler) |s| s.onPhysicalStart(domain, schedule.lane, now_us) else .{};
+                        watchdog.watch(watch, c, ud, cb, timeout_ud, timeout_cb, now_ms, sample);
                         errdefer watchdog.rollbackSubmit(watch);
                         try @field(IO, @tagName(tag))(io, args, c, watch, Watchdog.onTargetDone);
                     },
@@ -656,6 +699,7 @@ pub fn Pool(comptime IO: type) type {
                 .timeout_ud = timeout_ud,
                 .timeout_cb = timeout_cb,
                 .clock = clock,
+                .sched = schedule,
             };
             const fd = try self.pin(key, &r.wait, r, Request.acquired) orelse return;
             errdefer self.release(key);
@@ -1011,6 +1055,7 @@ test "data file pool arms watchdog before inline completion during submission" {
         &trial,
         NoTimeout.call,
         &clock,
+        .{},
     );
     try testing.expectEqual(@as(usize, 4), try trial.result.?.read);
     try testing.expectEqual(@as(usize, 0), watchdog.active_count);
@@ -1032,6 +1077,7 @@ test "data file pool arms watchdog before inline completion during submission" {
         &failed_trial,
         NoTimeout.call,
         &clock,
+        .{},
     ));
     try testing.expectEqual(@as(usize, 0), watchdog.active_count);
     try testing.expectEqual(@as(?i64, null), watchdog.nextDeadlineMs());

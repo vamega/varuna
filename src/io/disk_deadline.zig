@@ -18,6 +18,8 @@
 
 const std = @import("std");
 const io_interface = @import("io_interface.zig");
+const disk_scheduler = @import("disk_scheduler.zig");
+const Clock = @import("clock.zig").Clock;
 
 const WatchNode = struct {
     /// `*WatchdogOf(IO)` that owns this watch.
@@ -29,6 +31,10 @@ const WatchNode = struct {
     target: *io_interface.Completion = undefined,
     cancel_completion: io_interface.Completion = .{},
     deadline_ms: i64 = 0,
+    /// Physical operation ticket for scheduler accounting; supplied by the
+    /// submit boundary and never overwritten by `watch`.
+    sample: disk_scheduler.Sample = .{},
+    scheduler: ?*disk_scheduler.Scheduler = null,
 
     original_userdata: ?*anyopaque = null,
     original_cb: io_interface.Callback = undefined,
@@ -63,6 +69,11 @@ pub fn WatchdogOf(comptime IO: type) type {
 
         /// Physical deadline applied to newly watched operations.
         timeout_ms: i64 = default_timeout_ms,
+        /// Optional adaptive scheduler; when set, physical targets feed its
+        /// completion/timeout accounting without changing quiescence rules.
+        scheduler: ?*disk_scheduler.Scheduler = null,
+        /// Monotonic clock used to timestamp target completion latency.
+        clock: ?*const Clock = null,
 
         head: ?*WatchNode = null,
         tail: ?*WatchNode = null,
@@ -84,6 +95,7 @@ pub fn WatchdogOf(comptime IO: type) type {
             on_timeout_userdata: ?*anyopaque,
             on_timeout: *const fn (?*anyopaque) void,
             now_ms: i64,
+            sample: disk_scheduler.Sample,
         ) void {
             std.debug.assert(!node.in_queue);
             std.debug.assert(!node.target_pending);
@@ -95,6 +107,8 @@ pub fn WatchdogOf(comptime IO: type) type {
                 .target = target,
                 .cancel_completion = .{},
                 .deadline_ms = now_ms +| self.timeout_ms,
+                .sample = sample,
+                .scheduler = self.scheduler,
                 .original_userdata = original_userdata,
                 .original_cb = original_cb,
                 .on_timeout_userdata = on_timeout_userdata,
@@ -117,6 +131,10 @@ pub fn WatchdogOf(comptime IO: type) type {
             std.debug.assert(node.lifecycle_depth == 0);
             if (node.in_queue) self.unlink(node);
             node.target_pending = false;
+            if (node.scheduler) |scheduler| {
+                scheduler.onPhysicalRollback(node.sample);
+                node.sample = .{};
+            }
         }
 
         fn unlink(self: *Self, node: *WatchNode) void {
@@ -149,15 +167,16 @@ pub fn WatchdogOf(comptime IO: type) type {
         pub fn expire(self: *Self, io: *IO, now_ms: i64) void {
             while (self.head) |node| {
                 if (node.deadline_ms > now_ms) break;
-                self.expireOne(io, node);
+                self.expireOne(io, node, now_ms);
             }
         }
 
-        fn expireOne(self: *Self, io: *IO, node: *WatchNode) void {
+        fn expireOne(self: *Self, io: *IO, node: *WatchNode, now_ms: i64) void {
             self.unlink(node);
             node.expired = true;
             self.expired_pending += 1;
             node.lifecycle_depth += 1;
+            if (node.scheduler) |scheduler| scheduler.onPhysicalTimeout(node.sample, now_ms);
 
             node.on_timeout(node.on_timeout_userdata);
 
@@ -214,9 +233,37 @@ pub fn WatchdogOf(comptime IO: type) type {
             node.target_result = result;
             node.target_pending = false;
 
+            if (node.scheduler) |scheduler| {
+                const now_us = if (self.clock) |clock| clock.monotonicUs() else node.sample.started_us;
+                const success = !node.expired and resultSucceeded(result);
+                scheduler.onPhysicalComplete(node.sample, now_us, success);
+            }
+
             node.lifecycle_depth -= 1;
             if (node.lifecycle_depth == 0) self.maybeFinish(node);
             return .disarm;
+        }
+
+        fn resultSucceeded(result: io_interface.Result) bool {
+            switch (result) {
+                .read => |r| {
+                    const n = r catch return false;
+                    return n > 0;
+                },
+                .write => |r| {
+                    const n = r catch return false;
+                    return n > 0;
+                },
+                .fsync => |r| {
+                    r catch return false;
+                    return true;
+                },
+                .fallocate => |r| {
+                    r catch return false;
+                    return true;
+                },
+                else => return false,
+            }
         }
 
         fn onCancelDone(
@@ -262,7 +309,11 @@ pub fn WatchdogOf(comptime IO: type) type {
         /// End every watched operation, releasing every loan. Used by tests and
         /// final teardown after the backend has been closed.
         pub fn reset(self: *Self) void {
-            self.* = .{ .timeout_ms = self.timeout_ms };
+            self.* = .{
+                .timeout_ms = self.timeout_ms,
+                .scheduler = self.scheduler,
+                .clock = self.clock,
+            };
         }
     };
 }
@@ -343,7 +394,7 @@ test "watchdog delivers a normal completion and unlinks" {
     target.op = .{ .read = .{ .fd = 1, .buf = &.{}, .offset = 0 } };
     var watch: Watch = .{};
     var seen: Observed = .{};
-    dog.watch(&watch, &target, &seen, Observed.onDone, &seen, Observed.onTimeout, 100);
+    dog.watch(&watch, &target, &seen, Observed.onDone, &seen, Observed.onTimeout, 100, .{});
     try testing.expectEqual(@as(?i64, 1100), dog.nextDeadlineMs());
     try testing.expectEqual(@as(usize, 1), dog.active_count);
 
@@ -363,7 +414,7 @@ test "watchdog cancel submission failure keeps the target quarantined" {
     target.op = .{ .read = .{ .fd = 1, .buf = &.{}, .offset = 0 } };
     var watch: Watch = .{};
     var seen: Observed = .{};
-    dog.watch(&watch, &target, &seen, Observed.onDone, &seen, Observed.onTimeout, 0);
+    dog.watch(&watch, &target, &seen, Observed.onDone, &seen, Observed.onTimeout, 0, .{});
 
     dog.expire(&io, 1_000);
     try testing.expectEqual(@as(usize, 1), seen.timeouts);
@@ -388,7 +439,7 @@ test "watchdog waits for both target and cancel after expiration" {
     target.op = .{ .read = .{ .fd = 1, .buf = &.{}, .offset = 0 } };
     var watch: Watch = .{};
     var seen: Observed = .{};
-    dog.watch(&watch, &target, &seen, Observed.onDone, &seen, Observed.onTimeout, 0);
+    dog.watch(&watch, &target, &seen, Observed.onDone, &seen, Observed.onTimeout, 0, .{});
 
     dog.expire(&io, 1_000);
     try testing.expectEqual(@as(usize, 1), seen.timeouts);
@@ -417,7 +468,7 @@ test "watchdog target before cancel keeps the callback until cancel returns" {
     target.op = .{ .read = .{ .fd = 1, .buf = &.{}, .offset = 0 } };
     var watch: Watch = .{};
     var seen: Observed = .{};
-    dog.watch(&watch, &target, &seen, Observed.onDone, &seen, Observed.onTimeout, 0);
+    dog.watch(&watch, &target, &seen, Observed.onDone, &seen, Observed.onTimeout, 0, .{});
 
     dog.expire(&io, 1_000);
     _ = Watchdog.onTargetDone(&watch, &target, .{ .read = @as(anyerror!usize, 9) });
@@ -450,7 +501,7 @@ test "watchdog timeout hook cancelWatch inline completes only one cancel" {
     var watch: Watch = .{};
     var seen: Observed = .{};
     var host: Host = .{ .dog = &dog, .io = &io, .watch = &watch };
-    dog.watch(&watch, &target, &seen, Observed.onDone, &host, Host.onTimeout, 0);
+    dog.watch(&watch, &target, &seen, Observed.onDone, &host, Host.onTimeout, 0, .{});
 
     dog.expire(&io, 1_000);
     try testing.expectEqual(@as(usize, 1), host.timeouts);
@@ -473,7 +524,7 @@ test "watchdog rollbackSubmit unlinks a failed submission" {
     target.op = .{ .read = .{ .fd = 1, .buf = &.{}, .offset = 0 } };
     var watch: Watch = .{};
     var seen: Observed = .{};
-    dog.watch(&watch, &target, &seen, Observed.onDone, &seen, Observed.onTimeout, 0);
+    dog.watch(&watch, &target, &seen, Observed.onDone, &seen, Observed.onTimeout, 0, .{});
     try testing.expectEqual(@as(usize, 1), dog.active_count);
     dog.rollbackSubmit(&watch);
     try testing.expectEqual(@as(usize, 0), dog.active_count);
@@ -491,7 +542,7 @@ test "watchdog handles an inline cancel callback" {
     target.op = .{ .write = .{ .fd = 1, .buf = "abcd", .offset = 0 } };
     var watch: Watch = .{};
     var seen: Observed = .{};
-    dog.watch(&watch, &target, &seen, Observed.onDone, &seen, Observed.onTimeout, 0);
+    dog.watch(&watch, &target, &seen, Observed.onDone, &seen, Observed.onTimeout, 0, .{});
 
     dog.expire(&io, 1_000);
     try testing.expectEqual(@as(usize, 1), seen.timeouts);
@@ -511,7 +562,7 @@ test "watchdog early cancelWatch waits for both completions then uses the target
     target.op = .{ .fsync = .{ .fd = 1 } };
     var watch: Watch = .{};
     var seen: Observed = .{};
-    dog.watch(&watch, &target, &seen, Observed.onDone, &seen, Observed.onTimeout, 0);
+    dog.watch(&watch, &target, &seen, Observed.onDone, &seen, Observed.onTimeout, 0, .{});
 
     dog.cancelWatch(&io, &watch);
     try testing.expectEqual(@as(usize, 1), dog.cancels_in_flight);
@@ -551,8 +602,8 @@ test "watchdog expiration tolerates callbacks unlinking another watch" {
     var s1: Observed = .{};
     var s2: Observed = .{};
     var host: Host = .{ .dog = &dog, .io = &io, .other = &w2, .other_target = &second, .other_seen = &s2 };
-    dog.watch(&w1, &first, &s1, Observed.onDone, &host, Host.onTimeout, 0);
-    dog.watch(&w2, &second, &s2, Observed.onDone, &s2, Observed.onTimeout, 0);
+    dog.watch(&w1, &first, &s1, Observed.onDone, &host, Host.onTimeout, 0, .{});
+    dog.watch(&w2, &second, &s2, Observed.onDone, &s2, Observed.onTimeout, 0, .{});
 
     dog.expire(&io, 1_000);
     try testing.expectEqual(@as(usize, 1), host.timeouts);

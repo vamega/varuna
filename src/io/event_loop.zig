@@ -34,6 +34,7 @@ pub const DownloadingPieceKey = dp_mod.DownloadingPieceKey;
 pub const DownloadingPieceMap = dp_mod.DownloadingPieceMap;
 
 const disk_deadline = @import("disk_deadline.zig");
+const disk_scheduler = @import("disk_scheduler.zig");
 const disk_failure = @import("disk_failure.zig");
 const disk_io = @import("disk_io.zig");
 const recheck_mod = @import("recheck.zig");
@@ -155,6 +156,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             buf: []u8,
             spans_remaining: u32,
             write_failed: bool = false,
+            sched_charges: disk_scheduler.ChargeSet = .{},
         };
 
         // ── Re-exported buffer pool types (moved to buffer_pools.zig) ──
@@ -243,6 +245,8 @@ pub fn EventLoopOf(comptime IO: type) type {
             cache_generation: u32 = 0,
             /// Piece-scoped invalidation (e.g. an on-disk write replaced this piece).
             stale: bool = false,
+            /// Logical scheduler charges held until the read is answered/dropped.
+            sched_charges: disk_scheduler.ChargeSet = .{},
         };
 
         const ReadFollower = struct {
@@ -550,6 +554,8 @@ pub fn EventLoopOf(comptime IO: type) type {
         disk_ops: disk_io.DiskOpOf(Self).Pool = .{},
         /// Existing disk operations whose physical completion deadline passed.
         disk_watchdog: disk_deadline.WatchdogOf(IO) = .{},
+        /// Fixed-state adaptive per-domain disk scheduler (no work queue/buffers).
+        disk_scheduler: disk_scheduler.Scheduler = .{},
         /// Recent `DiskIoTimeout` origins on multi-device pools. One timeout
         /// stops only its source; a second distinct source within 120 s
         /// confirms the whole pool is wedged and stops its siblings.
@@ -570,6 +576,8 @@ pub fn EventLoopOf(comptime IO: type) type {
         /// In the order in which they get to read.
         rechecks: std.ArrayList(*AsyncRecheck) = std.ArrayList(*AsyncRecheck).empty,
         recheck_budget: recheck_mod.Budget = .{},
+        /// Round-robin starting point so rechecks on one domain share grants.
+        recheck_fill_cursor: usize = 0,
 
         /// Running BEP 9 metadata fetches, at most one per magnet link.
         metadata_fetches: std.ArrayList(*AsyncMetadataFetch) = .empty,
@@ -1092,6 +1100,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             {
                 var it = self.pending_writes.valueIterator();
                 while (it.next()) |pending| {
+                    pending.sched_charges.releaseAll(&self.disk_scheduler, .write, self.allocator);
                     self.allocator.free(pending.buf);
                 }
             }
@@ -1104,7 +1113,8 @@ pub fn EventLoopOf(comptime IO: type) type {
             self.pending_send_pool.deinit(self.allocator);
             self.vectored_send_pool.deinit(self.allocator);
             self.small_send_pool.deinit(self.allocator);
-            for (self.pending_reads.items) |pr| {
+            for (self.pending_reads.items) |*pr| {
+                pr.sched_charges.releaseAll(&self.disk_scheduler, .fast_read, self.allocator);
                 self.releasePieceBuffer(pr.piece_buffer);
             }
             self.pending_reads.deinit(self.allocator);
@@ -1384,6 +1394,8 @@ pub fn EventLoopOf(comptime IO: type) type {
             self.data_files.clock = &self.clock;
             self.data_files.device_timeout_context = self;
             self.data_files.on_device_timeout = dataFilesDeviceTimeout;
+            self.disk_watchdog.scheduler = &self.disk_scheduler;
+            self.disk_watchdog.clock = &self.clock;
         }
 
         fn dataFilesDeviceTimeout(context: ?*anyopaque, device: disk_failure.StorageDevice, key: posix.fd_t, owner_torrent_id: ?u32) void {
@@ -3292,6 +3304,7 @@ pub fn EventLoopOf(comptime IO: type) type {
                 index: u32 = undefined,
                 device: ?disk_failure.StorageDevice = null,
                 owner: *TorrentSyncCtx = undefined,
+                sched_charge: disk_scheduler.Charge = .{},
             };
 
             fn noteError(ctx: *TorrentSyncCtx, err: anyerror, file_index: u32) void {
@@ -3388,6 +3401,16 @@ pub fn EventLoopOf(comptime IO: type) type {
                 completions[i].index = @intCast(index);
                 completions[i].device = disk_io.deviceForFile(self, tc, @intCast(index));
                 completions[i].owner = ctx;
+                const now_ms = self.clock.monotonicMs();
+                const domain = self.disk_scheduler.resolve(completions[i].device, now_ms);
+                if (domain != 0) {
+                    self.disk_scheduler.admitUnconditional(domain, .write, 1, now_ms);
+                    completions[i].sched_charge = .{
+                        .domain = domain,
+                        .generation = self.disk_scheduler.domains[domain].generation,
+                        .spans = 1,
+                    };
+                }
                 self.data_files.submitWatched(
                     &self.io,
                     .{ .fsync = .{ .fd = fd, .datasync = true } },
@@ -3399,7 +3422,9 @@ pub fn EventLoopOf(comptime IO: type) type {
                     &completions[i],
                     torrentSyncTimeout,
                     &self.clock,
+                    .{ .device = completions[i].device, .lane = .write },
                 ) catch |err| {
+                    self.releaseSyncCharge(&completions[i].sched_charge);
                     log.warn("failed to submit fsync", .{ .torrent_id = torrent_id, .fd = fd, .reason = err });
                     ctx.noteError(err, completions[i].index);
                     ctx.pending -= 1;
@@ -3413,6 +3438,12 @@ pub fn EventLoopOf(comptime IO: type) type {
             if (ctx.pending == 0) finishTorrentSync(ctx);
         }
 
+        fn releaseSyncCharge(self: *Self, charge: *disk_scheduler.Charge) void {
+            if (charge.domain == 0) return;
+            self.disk_scheduler.releaseCharged(charge.*, .write);
+            charge.* = .{};
+        }
+
         fn torrentSyncCallback(
             userdata: ?*anyopaque,
             completion: *io_interface.Completion,
@@ -3421,9 +3452,10 @@ pub fn EventLoopOf(comptime IO: type) type {
             const ctx: *TorrentSyncCtx = @ptrCast(@alignCast(userdata.?));
             std.debug.assert(ctx.pending > 0);
             ctx.pending -= 1;
+            const file: *TorrentSyncCtx.SyncFile = @fieldParentPtr("completion", completion);
+            ctx.el.releaseSyncCharge(&file.sched_charge);
             switch (result) {
                 .fsync => |r| _ = r catch |err| {
-                    const file: *TorrentSyncCtx.SyncFile = @fieldParentPtr("completion", completion);
                     if (ctx.timed_out) {
                         ctx.noteError(error.DiskIoTimeout, file.index);
                     } else {
@@ -3520,6 +3552,7 @@ pub fn EventLoopOf(comptime IO: type) type {
                 device: ?disk_failure.StorageDevice = null,
                 completion: io_interface.Completion = .{},
                 watch: disk_deadline.Watch = .{},
+                sched_charge: disk_scheduler.Charge = .{},
             };
 
             const OpenFile = struct {
@@ -3536,6 +3569,16 @@ pub fn EventLoopOf(comptime IO: type) type {
                 self.pending = 1;
                 for (self.files) |*file| {
                     self.pending += 1;
+                    const now_ms = self.el.clock.monotonicMs();
+                    const domain = self.el.disk_scheduler.resolve(file.device, now_ms);
+                    if (domain != 0) {
+                        self.el.disk_scheduler.admitUnconditional(domain, .write, 1, now_ms);
+                        file.sched_charge = .{
+                            .domain = domain,
+                            .generation = self.el.disk_scheduler.domains[domain].generation,
+                            .spans = 1,
+                        };
+                    }
                     self.el.data_files.submitWatched(
                         &self.el.io,
                         .{ .fsync = .{ .fd = file.fd, .datasync = true } },
@@ -3547,7 +3590,9 @@ pub fn EventLoopOf(comptime IO: type) type {
                         file,
                         onFsyncTimeout,
                         &self.el.clock,
+                        .{ .device = file.device, .lane = .write },
                     ) catch |err| {
+                        self.el.releaseSyncCharge(&file.sched_charge);
                         log.warn("failed to submit last fsync", .{ .torrent_id = self.torrent_id, .reason = err });
                         self.failed = true;
                         self.pending -= 1;
@@ -3573,8 +3618,10 @@ pub fn EventLoopOf(comptime IO: type) type {
                 }
             }
 
-            fn onFsync(userdata: ?*anyopaque, _: *io_interface.Completion, result: io_interface.Result) io_interface.CallbackAction {
+            fn onFsync(userdata: ?*anyopaque, completion: *io_interface.Completion, result: io_interface.Result) io_interface.CallbackAction {
                 const self: *LastSync = @ptrCast(@alignCast(userdata.?));
+                const file: *LastSyncFile = @fieldParentPtr("completion", completion);
+                self.el.releaseSyncCharge(&file.sched_charge);
                 result.fsync catch |err| {
                     log.warn("last fsync failed", .{ .torrent_id = self.torrent_id, .reason = err });
                     self.failed = true;
@@ -3885,6 +3932,8 @@ pub fn EventLoopOf(comptime IO: type) type {
             self.next_recheck_id +%= 1;
             rc.candidates = candidates;
             rc.watchdog = &self.disk_watchdog;
+            rc.scheduler = &self.disk_scheduler;
+            rc.clock = &self.clock;
             rc.event_loop = self;
             self.recheck_budget.admission = .{ .context = self, .ready = canVerifyRecheck };
             rc.budget = &self.recheck_budget;
@@ -3914,15 +3963,35 @@ pub fn EventLoopOf(comptime IO: type) type {
             return self.verificationRoom() != 0;
         }
 
-        /// Give the room in the budget to the first rechecks that want it.
+        /// Give the room in the budget to rechecks that want it. The starting
+        /// point rotates after a recheck makes progress so multiple rechecks on
+        /// one domain share admission grants instead of always favoring 0.
         fn fillRechecks(self: *Self) void {
-            var i: usize = 0;
-            while (i < self.rechecks.items.len and self.recheck_budget.hasRoom()) {
-                const rc = self.rechecks.items[i];
-                rc.fill();
-                // It may have ended, and then the next one is in its place.
-                if (i < self.rechecks.items.len and self.rechecks.items[i] == rc) i += 1;
+            var scanned: usize = 0;
+            var offset: usize = 0;
+            var start: usize = if (self.rechecks.items.len > 0)
+                self.recheck_fill_cursor % self.rechecks.items.len
+            else
+                0;
+            while (scanned < self.rechecks.items.len and self.recheck_budget.hasRoom()) : (scanned += 1) {
+                const old_len = self.rechecks.items.len;
+                if (old_len == 0) break;
+                if (start >= old_len) start = self.recheck_fill_cursor % old_len;
+                const idx = (start + offset) % old_len;
+                const rc = self.rechecks.items[idx];
+                const progressed = rc.fillWithProgress();
+                const new_len = self.rechecks.items.len;
+                if (new_len == 0) break;
+                if (new_len < old_len) {
+                    self.recheck_fill_cursor = idx % new_len;
+                    start = self.recheck_fill_cursor;
+                    offset = 0;
+                } else {
+                    if (progressed) self.recheck_fill_cursor = (idx + 1) % new_len;
+                    offset += 1;
+                }
             }
+            if (!self.recheck_budget.hasRoom()) self.recheck_fill_cursor = 0;
         }
 
         /// Whether a recheck of the torrent of `session` still runs.

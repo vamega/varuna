@@ -7,6 +7,7 @@ pub const Clock = clock.Clock;
 pub const dht_handler = @import("dht_handler.zig");
 pub const downloading_piece = @import("downloading_piece.zig");
 pub const disk_deadline = @import("disk_deadline.zig");
+pub const disk_scheduler = @import("disk_scheduler.zig");
 pub const disk_failure = @import("disk_failure.zig");
 pub const disk_io = @import("disk_io.zig");
 pub const data_files = @import("data_files.zig");
@@ -74,6 +75,7 @@ test {
     _ = buffer_pools;
     _ = LogOutput;
     _ = disk_deadline;
+    _ = disk_scheduler;
     _ = disk_failure;
     _ = disk_io;
     _ = data_files;
