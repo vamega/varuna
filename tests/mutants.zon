@@ -943,7 +943,7 @@
         .name = "utp-timeout-no-resend",
         .file = "src/net/utp.zig",
         .old = "if (!pkt.acked) {\n                self.markPacketNeedsResend(pkt);",
-        .new = "if (!pkt.acked) {\n                _ = pkt;",
+        .new = "if (!pkt.acked and pkt.retransmit_count > 200) {\n                self.markPacketNeedsResend(pkt);",
     },
     .{
         .name = "resume-before-fsync",

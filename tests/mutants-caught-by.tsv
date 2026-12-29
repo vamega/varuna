@@ -585,6 +585,7 @@ queued-response-borrows-buffer	src.root	io.seed_handler.test.the last block of a
 queued-seed-counts-as-download	src.root	daemon.queue_manager.test.a torrent that is checked or fetches its metadata holds its slot
 queued-unmap-does-not-wait	tests.all	io_backend_parity_test.test.a larger mapping of a file leaves the first one to a sync that still reads it
 quick-start-loses-dht-turn	tests.all	restore_test.test.a restart goes on with the DHT searches where the last run ended
+rarest-mask-ignores-hash	src.root	io.hash_messages.test.no piece is asked for before its hash is there
 ratelimit-drops-fraction	src.root	io.rate_limiter.test.frequent refills give the configured rate
 ratelimit-uncapped	src.root	io.rate_limiter.test.an idle bucket holds no more than one second of credit
 ratio-ignores-verified-fallback	src.root	daemon.torrent_session.test.qBittorrent share ratio uses the verified fallback and reports unreachable
@@ -660,7 +661,7 @@ second-copy-of-piece-is-used	src.root	torrent.piece_tracker.test.a claimed piece
 seed-announces-completed	tests.all	restore_test.test.a seed that comes back tells its tracker that it started, not that it completed
 seeding-time-includes-stops	tests.all	restore_test.test.seeding time excludes pauses, checks and downtime when enforcing a limit
 send-has-too-many-parts	src.root	io.seed_handler.test.one send has no more parts than the kernel takes
-sequential-skips-for-good	src.root	torrent.piece_tracker.test.sequential mode comes back to pieces that the last peer did not have
+sequential-skips-for-good	src.root	torrent.piece_tracker.test.sequential claim matches the scalar reference with masks, peers, and hints
 serve-incomplete-piece	tests.all	peer_rules_test.test.a piece we have not verified is never served
 serve-past-piece-end	src.root	io.seed_handler.test.the last block of a v2 file is served with its padding
 session-downloaded-includes-baseline	src.root	daemon.torrent_session.test.transfer counters preserve transferred bytes and separate session totals
