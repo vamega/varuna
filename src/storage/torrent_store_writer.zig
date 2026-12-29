@@ -54,6 +54,10 @@ pub const TorrentStoreWriter = struct {
     waker: ?Waker = null,
     has_waker: std.atomic.Value(bool) = .init(false),
     waiting: Batch,
+    /// While positive, `take` leaves submitted changes waiting for one commit.
+    batch_depth: u32 = 0,
+    /// SQLite transactions that committed changes successfully.
+    commits: u64 = 0,
     submitted: Ticket = 0,
     /// All tickets up to this one are saved or rejected.
     settled: Ticket = 0,
@@ -93,6 +97,7 @@ pub const TorrentStoreWriter = struct {
     /// number of changes that could not be written.
     pub fn destroy(self: *TorrentStoreWriter) u64 {
         self.mutex.lock();
+        assert(self.batch_depth == 0);
         self.stopping = true;
         self.changed.broadcast();
         self.mutex.unlock();
@@ -106,6 +111,33 @@ pub const TorrentStoreWriter = struct {
         return lost;
     }
 
+    /// Hold submitted changes back from the worker until the matching
+    /// `endBatch`, so that everything submitted inside the scope shares one
+    /// commit. Must be paired before `flush` or `destroy`.
+    pub fn beginBatch(self: *TorrentStoreWriter) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        assert(!self.stopping);
+        self.batch_depth += 1;
+    }
+
+    pub fn endBatch(self: *TorrentStoreWriter) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        assert(self.batch_depth > 0);
+        self.batch_depth -= 1;
+        if (self.batch_depth == 0 and self.waiting.changes.items.len > 0) {
+            self.changed.broadcast();
+        }
+    }
+
+    /// How many SQLite transactions have committed changes.
+    pub fn commitCount(self: *TorrentStoreWriter) u64 {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.commits;
+    }
+
     /// Queue a copy of `change`. Does not wait for the database.
     pub fn submit(self: *TorrentStoreWriter, change: Change) error{ OutOfMemory, StoreBacklogFull }!Ticket {
         self.mutex.lock();
@@ -117,7 +149,7 @@ pub const TorrentStoreWriter = struct {
         errdefer _ = self.waiting.changes.pop();
         try cloneInto(arena, slot, &change);
         self.submitted += 1;
-        self.changed.broadcast();
+        if (self.batch_depth == 0) self.changed.broadcast();
         return self.submitted;
     }
 
@@ -172,6 +204,7 @@ pub const TorrentStoreWriter = struct {
     pub fn flush(self: *TorrentStoreWriter) void {
         self.mutex.lock();
         defer self.mutex.unlock();
+        assert(self.batch_depth == 0);
         const last = self.submitted;
         while (self.settled < last) self.changed.wait(&self.mutex);
     }
@@ -188,8 +221,8 @@ pub const TorrentStoreWriter = struct {
     fn take(self: *TorrentStoreWriter) ?Batch {
         self.mutex.lock();
         defer self.mutex.unlock();
-        while (self.waiting.changes.items.len == 0) {
-            if (self.stopping) return null;
+        while (self.waiting.changes.items.len == 0 or (self.batch_depth > 0 and !self.stopping)) {
+            if (self.waiting.changes.items.len == 0 and self.stopping) return null;
             self.changed.wait(&self.mutex);
         }
         const batch = self.waiting;
@@ -258,6 +291,9 @@ pub const TorrentStoreWriter = struct {
                 self.setDiskFull(false);
                 log.info("torrents are saved again", .{});
             }
+            self.mutex.lock();
+            self.commits += 1;
+            self.mutex.unlock();
             return;
         }
     }
@@ -357,6 +393,213 @@ test "a rejected store ticket cannot appear saved after allocation failure" {
     // on the basis of a status we can no longer prove.
     try std.testing.expectEqual(Status.rejected, writer.status(3));
     try std.testing.expectEqual(@as(u64, 1), writer.unrecorded_rejections);
+}
+
+const StoreFixture = struct {
+    tmp: @import("fs_compat").TmpDir,
+    path: [:0]u8,
+
+    fn init() !StoreFixture {
+        const fs = @import("fs_compat");
+        var tmp = fs.tmpDir(.{});
+        errdefer tmp.cleanup();
+        return .{
+            .tmp = tmp,
+            .path = try std.fmt.allocPrintSentinel(std.testing.allocator, ".zig-cache/tmp/{s}/resume.db", .{tmp.sub_path}, 0),
+        };
+    }
+
+    fn deinit(self: *StoreFixture) void {
+        std.testing.allocator.free(self.path);
+        self.tmp.cleanup();
+    }
+
+    fn exec(self: *StoreFixture, sql: [:0]const u8) !void {
+        const sqlite = @import("sqlite3.zig");
+        var db: ?*sqlite.Db = null;
+        const flags = sqlite.SQLITE_OPEN_READWRITE | sqlite.SQLITE_OPEN_CREATE;
+        try std.testing.expectEqual(sqlite.SQLITE_OK, sqlite.sqlite3_open_v2(self.path, &db, flags, null));
+        defer _ = sqlite.sqlite3_close(db.?);
+        try sqlite.exec(db.?, sql);
+    }
+};
+
+fn testHash(byte: u8) store_mod.InfoHash {
+    return @splat(byte);
+}
+
+fn testTorrent(byte: u8, name: []const u8) store_mod.Torrent {
+    return .{
+        .info_hash = testHash(byte),
+        .source = .{ .metainfo = "d4:infode" },
+        .name = name,
+        .save_path = "/data",
+        .added_on = 100,
+    };
+}
+
+fn testAdd(torrent: store_mod.Torrent) Change {
+    return .{ .add = .{ .torrent = torrent } };
+}
+
+test "a corked batch commits once and settles every ticket" {
+    var fixture = try StoreFixture.init();
+    defer fixture.deinit();
+    const writer = try TorrentStoreWriter.create(std.testing.allocator, try TorrentStore.open(fixture.path), .{});
+
+    const count = 25;
+    var tickets: [count]Ticket = undefined;
+    var names: [count][16]u8 = undefined;
+    {
+        errdefer _ = writer.destroy();
+        {
+            writer.beginBatch();
+            defer writer.endBatch();
+            for (0..count) |i| {
+                const name = try std.fmt.bufPrint(&names[i], "torrent {d}", .{i});
+                tickets[i] = try writer.submit(testAdd(testTorrent(@intCast(i + 1), name)));
+                try std.testing.expectEqual(@as(Ticket, @intCast(i + 1)), tickets[i]);
+            }
+            for (tickets) |ticket| {
+                try std.testing.expectEqual(Status.waiting, writer.status(ticket));
+            }
+            try std.testing.expectEqual(@as(u64, 0), writer.commitCount());
+            // A stray wake while corked must make the worker wait again
+            // instead of taking the partial batch.
+            {
+                writer.mutex.lock();
+                writer.changed.broadcast();
+                writer.mutex.unlock();
+            }
+            thread.sleep(20 * std.time.ns_per_ms);
+            writer.mutex.lock();
+            const still_waiting = writer.waiting.changes.items.len;
+            writer.mutex.unlock();
+            try std.testing.expectEqual(@as(usize, count), still_waiting);
+        }
+        writer.flush();
+        try std.testing.expectEqual(@as(u64, 1), writer.commitCount());
+        for (tickets) |ticket| {
+            try std.testing.expectEqual(Status.saved, writer.status(ticket));
+        }
+    }
+    try std.testing.expectEqual(@as(u64, 0), writer.destroy());
+
+    var store = try TorrentStore.open(fixture.path);
+    defer store.close();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    try std.testing.expectEqual(@as(usize, count), (try store.list(allocator)).len);
+    for (0..count) |i| {
+        const loaded = try store.load(allocator, testHash(@intCast(i + 1)));
+        const expected = try std.fmt.allocPrint(allocator, "torrent {d}", .{i});
+        try std.testing.expectEqualStrings(expected, loaded.name);
+    }
+}
+
+test "nested batches stay corked until the outermost end" {
+    var fixture = try StoreFixture.init();
+    defer fixture.deinit();
+    const writer = try TorrentStoreWriter.create(std.testing.allocator, try TorrentStore.open(fixture.path), .{});
+    var third: Ticket = undefined;
+    {
+        errdefer _ = writer.destroy();
+        writer.beginBatch();
+        defer writer.endBatch();
+        const first = try writer.submit(testAdd(testTorrent(1, "one")));
+        var second: Ticket = undefined;
+        {
+            writer.beginBatch();
+            defer writer.endBatch();
+            second = try writer.submit(testAdd(testTorrent(2, "two")));
+            try std.testing.expectEqual(Status.waiting, writer.status(first));
+            try std.testing.expectEqual(Status.waiting, writer.status(second));
+            try std.testing.expectEqual(@as(u64, 0), writer.commitCount());
+        }
+        // The inner end leaves the outer batch open, so the worker still waits.
+        try std.testing.expectEqual(Status.waiting, writer.status(first));
+        try std.testing.expectEqual(Status.waiting, writer.status(second));
+        try std.testing.expectEqual(@as(u64, 0), writer.commitCount());
+        thread.sleep(20 * std.time.ns_per_ms);
+        try std.testing.expectEqual(@as(u64, 0), writer.commitCount());
+        try std.testing.expectEqual(Status.waiting, writer.status(second));
+        third = try writer.submit(testAdd(testTorrent(3, "three")));
+    }
+    writer.flush();
+    try std.testing.expectEqual(@as(u64, 1), writer.commitCount());
+    try std.testing.expectEqual(Status.saved, writer.status(1));
+    try std.testing.expectEqual(Status.saved, writer.status(2));
+    try std.testing.expectEqual(Status.saved, writer.status(third));
+    try std.testing.expectEqual(@as(u64, 0), writer.destroy());
+}
+
+test "an unbatched submit wakes the worker without beginBatch" {
+    var fixture = try StoreFixture.init();
+    defer fixture.deinit();
+    const writer = try TorrentStoreWriter.create(std.testing.allocator, try TorrentStore.open(fixture.path), .{});
+    {
+        errdefer _ = writer.destroy();
+        const first = try writer.submit(testAdd(testTorrent(1, "one")));
+        try std.testing.expectEqual(@as(Ticket, 1), first);
+        writer.flush();
+        try std.testing.expectEqual(Status.saved, writer.status(first));
+        try std.testing.expectEqual(@as(u64, 1), writer.commitCount());
+
+        // After the worker settles the first change and waits again.
+        const second = try writer.submit(testAdd(testTorrent(2, "two")));
+        try std.testing.expectEqual(@as(Ticket, 2), second);
+        writer.flush();
+        try std.testing.expectEqual(Status.saved, writer.status(second));
+        try std.testing.expectEqual(@as(u64, 2), writer.commitCount());
+    }
+    try std.testing.expectEqual(@as(u64, 0), writer.destroy());
+}
+
+test "a corked batch settles rejected changes individually in ticket order" {
+    var fixture = try StoreFixture.init();
+    defer fixture.deinit();
+    var store = try TorrentStore.open(fixture.path);
+    fixture.exec("CREATE TRIGGER reject_bad BEFORE UPDATE ON torrents WHEN new.name = 'bad' BEGIN SELECT RAISE(ABORT, 'no'); END") catch |err| {
+        store.close();
+        return err;
+    };
+    const writer = TorrentStoreWriter.create(std.testing.allocator, store, .{}) catch |err| {
+        store.close();
+        return err;
+    };
+    var tickets: [3]Ticket = undefined;
+    {
+        errdefer _ = writer.destroy();
+        writer.beginBatch();
+        defer writer.endBatch();
+        tickets[0] = try writer.submit(testAdd(testTorrent(1, "one")));
+        tickets[1] = try writer.submit(testAdd(testTorrent(2, "bad")));
+        tickets[2] = try writer.submit(testAdd(testTorrent(3, "three")));
+        for (tickets) |ticket| {
+            try std.testing.expectEqual(Status.waiting, writer.status(ticket));
+        }
+        try std.testing.expectEqual(@as(u64, 0), writer.commitCount());
+    }
+    writer.flush();
+    try std.testing.expectEqual(@as(Ticket, 1), tickets[0]);
+    try std.testing.expectEqual(@as(Ticket, 2), tickets[1]);
+    try std.testing.expectEqual(@as(Ticket, 3), tickets[2]);
+    try std.testing.expectEqual(Status.saved, writer.status(tickets[0]));
+    try std.testing.expectEqual(Status.rejected, writer.status(tickets[1]));
+    try std.testing.expectEqual(Status.saved, writer.status(tickets[2]));
+    // The rejected batch rolls back; the two good changes each commit alone.
+    try std.testing.expectEqual(@as(u64, 2), writer.commitCount());
+    try std.testing.expectEqual(@as(u64, 1), writer.destroy());
+
+    var reopened = try TorrentStore.open(fixture.path);
+    defer reopened.close();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    try std.testing.expectEqualStrings("one", (try reopened.load(allocator, testHash(1))).name);
+    try std.testing.expectError(error.TorrentNotFound, reopened.load(allocator, testHash(2)));
+    try std.testing.expectEqualStrings("three", (try reopened.load(allocator, testHash(3))).name);
 }
 
 /// Copy a value with everything that it points to directly into `dest`,

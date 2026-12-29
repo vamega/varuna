@@ -3971,6 +3971,11 @@ pub fn SessionManagerOf(comptime IO: type) type {
         pub fn tickActiveSessions(self: *Self) void {
             self.mutex.lock();
             defer self.mutex.unlock();
+            const writer = self.store_writer;
+            if (writer) |w| w.beginBatch();
+            defer {
+                if (writer) |w| w.endBatch();
+            }
             var requests: u32 = 0;
             var budget = self.active_scan.begin(self.sessions.count(), self.nowMs());
             while (budget > 0) : (budget -= 1) {
@@ -4009,6 +4014,11 @@ pub fn SessionManagerOf(comptime IO: type) type {
         pub fn saveProgress(self: *Self) void {
             self.mutex.lock();
             defer self.mutex.unlock();
+            const writer = self.store_writer;
+            if (writer) |w| w.beginBatch();
+            defer {
+                if (writer) |w| w.endBatch();
+            }
             self.saveNewBans();
             var iter = self.sessions.valueIterator();
             while (iter.next()) |entry| {

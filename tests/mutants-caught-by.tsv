@@ -735,6 +735,7 @@ storage-start-closes-files-in-flight	tests.all	storage_writer_test.test.PieceSto
 storage-store-closes-files-in-flight	tests.all	storage_writer_test.test.PieceStoreOf(SimIO): sync leaves its operations alone when the backend fails
 storage-wait-ends-on-signal	src.root	storage.writer.test.signals during the wait for the files do not end it
 storage-wait-gives-up-at-once	tests.all	storage_writer_test.test.PieceStoreOf(SimIO): init leaves its operations alone when the backend fails
+store-batch-drains-while-corked	src.root	storage.torrent_store_writer.test.a corked batch commits once and settles every ticket
 store-rejection-history-oom-reports-saved	src.root	storage.torrent_store_writer.test.a rejected store ticket cannot appear saved after allocation failure
 store-settle-does-not-wake-loop	src.root	storage.torrent_store_writer.test.settling a store ticket wakes the attached waker
 store-stats-lost-when-added-again	tests.all	torrent_store_test.test.a database from before torrents were kept opens with its data
