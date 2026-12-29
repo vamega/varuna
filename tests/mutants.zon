@@ -6023,14 +6023,14 @@
     },
     .{
         .name = "disk-download-ignores-domain-write-pressure",
-        .file = "src/io/peer_policy.zig",
-        .old = "        if (!self.disk_scheduler.canAcceptDownload(domain, piece_size, self.download_budget.limit)) {",
-        .new = "        if (false and !self.disk_scheduler.canAcceptDownload(domain, piece_size, self.download_budget.limit)) {",
+        .file = "src/io/disk_io.zig",
+        .old = "                if (!el.disk_scheduler.canAcceptDownload(@intCast(i), bytes_by_domain[i], limit)) return false;",
+        .new = "                if (false and !el.disk_scheduler.canAcceptDownload(@intCast(i), bytes_by_domain[i], limit)) return false;",
     },
     .{
         .name = "disk-slow-read-no-memory-reserve",
         .file = "src/io/seed_handler.zig",
-        .old = "                                if (lane == .slow_read and\n                                    slowReadReserveExceeded(&self.piece_buffer_pool, window.len))",
-        .new = "                                if (false and lane == .slow_read and\n                                    slowReadReserveExceeded(&self.piece_buffer_pool, window.len))",
+        .old = "                                if (lane == .slow_read and slowReadReserveExceeded(&self.piece_buffer_pool, window.len)) {",
+        .new = "                                if (false and lane == .slow_read and slowReadReserveExceeded(&self.piece_buffer_pool, window.len)) {",
     },
 }

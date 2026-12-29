@@ -174,6 +174,9 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
             taken_bytes: u64 = 0,
             /// Logical scheduler charges held until reads finish/fail/cancel.
             sched_charges: disk_scheduler.ChargeSet = .{},
+            /// Spans were released when reads finished; bytes stay charged
+            /// until `clearSlot` frees the piece payload after hashing.
+            sched_spans_released: bool = false,
 
             pub const SlotState = enum { free, reading, hashing };
         };
@@ -622,9 +625,10 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
             }
             if (slot.reads_remaining > 0) return;
 
-            // All reads for this piece are done; release logical admission
-            // before the CPU hashing phase.
-            self.releaseSlotCharges(slot_idx);
+            // All reads for this piece are done; release logical read spans
+            // before the CPU hashing phase. Byte charges stay live until
+            // `clearSlot` frees the piece payload after hashing.
+            self.releaseSlotReadSpans(slot_idx);
             if (slot.read_failed) {
                 // Data not there: mark piece as incomplete and advance
                 self.finishSlot(slot_idx, false);
@@ -756,7 +760,7 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
                     .free => {},
                     .reading => {
                         slot.closing = true;
-                        self.releaseSlotCharges(@intCast(i));
+                        self.releaseSlotReadSpans(@intCast(i));
                         var read_idx: usize = 0;
                         while (read_idx < slot.read_ops.items.len) {
                             const op = slot.read_ops.items[read_idx];
@@ -910,15 +914,28 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
             self.clearSlot(slot_idx);
         }
 
+        fn releaseSlotReadSpans(self: *Self, slot_idx: u16) void {
+            if (slot_idx >= max_in_flight) return;
+            const slot = &self.slots[slot_idx];
+            if (slot.sched_spans_released) return;
+            slot.sched_spans_released = true;
+            if (slot.sched_charges.isEmpty()) return;
+            if (self.scheduler) |scheduler| {
+                slot.sched_charges.releaseSpansAll(scheduler, .recheck);
+            }
+        }
+
         fn releaseSlotCharges(self: *Self, slot_idx: u16) void {
             if (slot_idx >= max_in_flight) return;
             const slot = &self.slots[slot_idx];
             if (slot.sched_charges.isEmpty()) return;
             if (self.scheduler) |scheduler| {
-                slot.sched_charges.releaseAll(scheduler, .recheck, self.allocator);
+                if (!slot.sched_spans_released) slot.sched_charges.releaseSpansAll(scheduler, .recheck);
+                slot.sched_charges.releaseBytesAll(scheduler, .recheck, self.allocator);
             } else {
-                slot.sched_charges = .{};
+                slot.sched_charges.discard(self.allocator);
             }
+            slot.sched_spans_released = true;
         }
 
         fn clearSlot(self: *Self, slot_idx: u16) void {
@@ -1007,13 +1024,13 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
             scheduler: *const disk_scheduler.Scheduler,
             budget: *const Budget,
             charges: *const disk_scheduler.ChargeSet,
+            piece_size: u64,
         ) bool {
             if (charges.isEmpty()) return true;
             const active_domains = scheduler.activeDomainCount();
             const total_reads = charges.totalSpans();
-            const total_bytes: u64 = @intCast(@min(charges.totalBytes(), std.math.maxInt(u64)));
             const after_reads = budget.reads +| total_reads;
-            const after_bytes = budget.bytes +| total_bytes;
+            const after_bytes = budget.bytes +| piece_size;
             const reserve_reads = @max(@as(u32, 1), @as(u32, @intCast((@as(u64, budget.max_reads) * 7) / 8)));
             const reserve_bytes = @max(
                 @as(u64, 1),
@@ -1021,6 +1038,7 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
             );
             const half_reads = @max(@as(u32, 1), budget.max_reads / 2);
             const half_bytes = @max(@as(u64, 1), budget.max_bytes / 2);
+            const globally_idle = budget.reads == 0;
             var i: usize = 0;
             while (i < charges.count) : (i += 1) {
                 const charge = charges.get(i);
@@ -1028,12 +1046,18 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
                 const d = &scheduler.domains[charge.domain];
                 if (d.backing == null or d.generation != charge.generation) continue;
                 const count = @max(charge.spans, 1);
-                if (active_domains > 1) {
+                const domain_idle = d.outstanding[@backingInt(disk_scheduler.Lane.recheck)] == 0 and
+                    d.recheck_bytes == 0;
+                if (active_domains > 1 and !domain_idle) {
                     if (d.outstanding[@backingInt(disk_scheduler.Lane.recheck)] +| count > half_reads) return false;
                     if (d.recheck_bytes +| charge.bytes > half_bytes) return false;
                 }
                 const slow_profile = d.profile == .multi_device_pool or d.profile == .rotational;
-                if (slow_profile and (after_reads > reserve_reads or after_bytes > reserve_bytes)) return false;
+                if (slow_profile and !globally_idle and
+                    (after_reads > reserve_reads or after_bytes > reserve_bytes))
+                {
+                    return false;
+                }
             }
             return true;
         }
@@ -1076,6 +1100,7 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
             if (self.budget) |budget| if (!budget.hasRoom()) return false;
 
             const piece_index = self.next_piece;
+            const piece_size: u64 = self.session.layout.pieceSize(piece_index) catch 0;
             var charges: disk_scheduler.ChargeSet = .{};
             if (self.scheduler) |scheduler| {
                 const now_ms = self.schedulerNowMs();
@@ -1085,7 +1110,7 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
                     return false;
                 };
                 if (self.budget) |budget| {
-                    if (!self.recheckReserveAllows(scheduler, budget, &charges)) {
+                    if (!self.recheckReserveAllows(scheduler, budget, &charges, piece_size)) {
                         charges.discard(self.allocator);
                         return false;
                     }

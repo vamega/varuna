@@ -245,11 +245,33 @@ pub const ChargeSet = struct {
         lane: Lane,
         allocator: std.mem.Allocator,
     ) void {
+        self.releaseSpansAll(scheduler, lane);
+        self.releaseBytesAll(scheduler, lane, allocator);
+    }
+
+    /// Release only logical spans, keeping byte charges until payload
+    /// buffers are actually freed (used by recheck across CPU hashing).
+    pub fn releaseSpansAll(self: *const ChargeSet, scheduler: *Scheduler, lane: Lane) void {
         const inline_len: usize = @min(@as(usize, self.count), inline_count);
-        for (self.inline_charges[0..inline_len]) |charge| scheduler.releaseCharged(charge, lane);
+        for (self.inline_charges[0..inline_len]) |charge| scheduler.releaseChargedSpans(charge, lane);
         if (self.extra) |extra| {
             const extra_len = @as(usize, self.count) - inline_count;
-            for (extra[0..extra_len]) |charge| scheduler.releaseCharged(charge, lane);
+            for (extra[0..extra_len]) |charge| scheduler.releaseChargedSpans(charge, lane);
+        }
+    }
+
+    /// Release remaining byte charges and free any extra charge storage.
+    pub fn releaseBytesAll(
+        self: *ChargeSet,
+        scheduler: *Scheduler,
+        lane: Lane,
+        allocator: std.mem.Allocator,
+    ) void {
+        const inline_len: usize = @min(@as(usize, self.count), inline_count);
+        for (self.inline_charges[0..inline_len]) |charge| scheduler.releaseChargedBytes(charge, lane);
+        if (self.extra) |extra| {
+            const extra_len = @as(usize, self.count) - inline_count;
+            for (extra[0..extra_len]) |charge| scheduler.releaseChargedBytes(charge, lane);
             allocator.free(extra);
         }
         self.* = .{};
@@ -470,10 +492,13 @@ pub const StorageDomain = struct {
     /// Live per-lane payload bytes for global memory isolation.
     write_bytes: usize = 0,
     recheck_bytes: usize = 0,
-    seed_bytes: usize = 0,
+    /// In-flight seed read buffer bytes. Total live seed + cache + send memory
+    /// is gated separately through `piece_buffer_pool.live_bytes`.
+    seed_read_bytes: usize = 0,
 
     // Internal sampling/backoff state (fixed scalars).
     sample_counter: u32 = 0,
+    slow_sample_counter: u32 = 0,
     full_sample_until_us: u64 = 0,
     suppress_growth_until_ms: i64 = 0,
     suppress_slow_growth_until_ms: i64 = 0,
@@ -531,10 +556,19 @@ pub const StorageDomain = struct {
     }
 
     fn decideSampled(self: *StorageDomain, now_us: u64) bool {
-        return self.decideSampledFor(&self.read_delay, now_us);
+        return self.decideSampledFor(&self.read_delay, &self.sample_counter, now_us);
     }
 
-    fn decideSampledFor(self: *StorageDomain, delay: *const DelayController, now_us: u64) bool {
+    fn decideSampledSlow(self: *StorageDomain, now_us: u64) bool {
+        return self.decideSampledFor(&self.slow_delay, &self.slow_sample_counter, now_us);
+    }
+
+    fn decideSampledFor(
+        self: *StorageDomain,
+        delay: *const DelayController,
+        counter: *u32,
+        now_us: u64,
+    ) bool {
         if (now_us < self.full_sample_until_us) return true;
         if (delay.total_samples != 0 and
             now_us >= delay.last_sample_us and
@@ -543,8 +577,8 @@ pub const StorageDomain = struct {
             return true;
         }
         if (!delay.isFastStable(self.profile)) return true;
-        self.sample_counter +%= 1;
-        return (self.sample_counter & 31) == 0;
+        counter.* +%= 1;
+        return (counter.* & 31) == 0;
     }
 
     fn foregroundRecent(self: *const StorageDomain, now_ms: i64) bool {
@@ -689,25 +723,23 @@ pub const Scheduler = struct {
         if (sample_us < 1000) {
             h.fast_streak +|= 1;
             h.slow_streak = 0;
-            if (h.ewma_us < 2000) h.ewma_slow_streak = 0;
-            if (h.fast_streak >= 2) {
-                h.lane = .fast_read;
-                h.ewma_slow_streak = 0;
-            }
         } else {
             h.fast_streak = 0;
-            if (h.ewma_us >= 2000) {
-                h.ewma_slow_streak +|= 1;
-            } else {
-                h.ewma_slow_streak = 0;
-            }
             if (sample_us > 4000) {
                 h.slow_streak +|= 1;
-                if (h.slow_streak >= 2 or h.ewma_slow_streak >= 4) h.lane = .slow_read;
             } else {
                 h.slow_streak = 0;
-                if (h.ewma_slow_streak >= 4) h.lane = .slow_read;
             }
+        }
+        if (h.ewma_us >= 2000) {
+            h.ewma_slow_streak +|= 1;
+        } else {
+            h.ewma_slow_streak = 0;
+        }
+        if (h.slow_streak >= 2 or h.ewma_slow_streak >= 4) {
+            h.lane = .slow_read;
+        } else if (sample_us < 1000 and h.fast_streak >= 2) {
+            h.lane = .fast_read;
         }
         h.last_sample_ms = now_ms;
     }
@@ -735,7 +767,7 @@ pub const Scheduler = struct {
         if (d.backing == null) return true;
         const write_idx = @backingInt(Lane.write);
         if (d.totalOutstanding() >= @as(u32, d.cwnd) and d.outstanding[write_idx] > 0) return false;
-        if (global_downstream_limit > 0) {
+        if (global_downstream_limit > 0 and d.write_bytes > 0) {
             const half = global_downstream_limit / 2;
             if (d.write_bytes > half or piece_bytes > half - d.write_bytes) return false;
         }
@@ -977,7 +1009,7 @@ pub const Scheduler = struct {
         return switch (lane) {
             .write => &d.write_bytes,
             .recheck => &d.recheck_bytes,
-            .fast_read, .slow_read => &d.seed_bytes,
+            .fast_read, .slow_read => &d.seed_read_bytes,
         };
     }
 
@@ -1066,7 +1098,7 @@ pub const Scheduler = struct {
         d.outstanding[idx] -= count;
     }
 
-    pub fn releaseCharged(self: *Scheduler, charge: Charge, lane: Lane) void {
+    pub fn releaseChargedSpans(self: *Scheduler, charge: Charge, lane: Lane) void {
         if (charge.domain == 0 or charge.domain > reserved_domain_count or !self.enabled) return;
         const d = &self.domains[charge.domain];
         if (d.backing == null or d.generation != charge.generation) return;
@@ -1074,7 +1106,18 @@ pub const Scheduler = struct {
         const idx = @backingInt(lane);
         std.debug.assert(d.outstanding[idx] >= count);
         d.outstanding[idx] -= count;
+    }
+
+    pub fn releaseChargedBytes(self: *Scheduler, charge: Charge, lane: Lane) void {
+        if (charge.domain == 0 or charge.domain > reserved_domain_count or !self.enabled) return;
+        const d = &self.domains[charge.domain];
+        if (d.backing == null or d.generation != charge.generation) return;
         subChargeBytes(d, lane, charge.bytes);
+    }
+
+    pub fn releaseCharged(self: *Scheduler, charge: Charge, lane: Lane) void {
+        self.releaseChargedSpans(charge, lane);
+        self.releaseChargedBytes(charge, lane);
     }
 
     // ── Physical accounting ──────────────────────────────
@@ -1104,7 +1147,7 @@ pub const Scheduler = struct {
         const sampled = if (lane == .write)
             false
         else if (lane == .slow_read)
-            d.decideSampledFor(&d.slow_delay, now_us)
+            d.decideSampledSlow(now_us)
         else
             d.decideSampled(now_us);
         return .{
@@ -1184,10 +1227,10 @@ pub const Scheduler = struct {
             cwnd_ptr,
             min_cwnd,
             max_cwnd,
-            d.totalOutstanding(),
+            if (is_slow) d.outstanding[@backingInt(Lane.slow_read)] else d.totalOutstanding(),
             allow_growth,
         );
-        if (is_slow) d.slow_cwnd = std.math.clamp(d.slow_cwnd, 1, d.slowMaxCwnd());
+        d.slow_cwnd = std.math.clamp(d.slow_cwnd, 1, d.slowMaxCwnd());
         if (outcome.congested or outcome.decreased) {
             d.full_sample_until_us = now_us +| std.time.us_per_s;
         }
@@ -1206,6 +1249,7 @@ pub const Scheduler = struct {
                 d.suppress_growth_until_ms = now_ms +| std.time.ms_per_s;
                 d.full_sample_until_us = @as(u64, @intCast(@max(now_ms, 0))) *| std.time.us_per_ms +| std.time.us_per_s;
                 d.cwnd = @max(d.min_cwnd, d.cwnd / 2);
+                d.slow_cwnd = std.math.clamp(d.slow_cwnd, 1, d.slowMaxCwnd());
                 d.read_delay.healthy_since_decrease = 0;
             }
             return;
@@ -1213,6 +1257,7 @@ pub const Scheduler = struct {
         d.suppress_growth_until_ms = now_ms +| std.time.ms_per_s;
         d.full_sample_until_us = @as(u64, @intCast(@max(now_ms, 0))) *| std.time.us_per_ms +| std.time.us_per_s;
         d.cwnd = @max(d.min_cwnd, d.cwnd / 2);
+        d.slow_cwnd = std.math.clamp(d.slow_cwnd, 1, d.slowMaxCwnd());
         d.read_delay.healthy_since_decrease = 0;
     }
 };

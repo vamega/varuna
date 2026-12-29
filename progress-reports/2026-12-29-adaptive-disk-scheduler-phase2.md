@@ -55,6 +55,40 @@ download/write pressure.
   `disk-download-ignores-domain-write-pressure`,
   `disk-slow-read-no-memory-reserve`) are all caught.
 
+## Review hardening
+
+Follow-up review fixed seven safety, classifier, and test issues:
+
+- **Download starvation and multi-domain/v2 admission**: `canAcceptDownload`
+  only applies the half-limit byte cap while writes are present, so an idle
+  domain can start one oversized piece. `disk_io.canAcceptDownloadPiece`
+  resolves BEP 52 v2 pieces through `layout.v2FileOf` and walks every
+  intersecting v1/hybrid file, summing bytes per resolved domain and requiring
+  `canAcceptDownload` for every touched domain. Both peer and web-seed new
+  piece claims use the shared helper.
+- **Recheck starvation and live bytes**: `recheckReserveAllows` uses actual
+  `piece_size` for `after_bytes`, preserves globally idle oversized progress,
+  and skips the per-domain half cap when that domain is idle. Recheck read
+  spans release before CPU hashing while `recheck_bytes` (via the slot charge
+  set) stays charged until `clearSlot()` releases the payload after hashing.
+- **Seed reserve progress and eviction**: `hasUploadRoom` computes clipped
+  window info once (no duplicate scan), evicts unreferenced cache entries
+  before deferring slow reads on the 12.5% reserve, allows progress when
+  `pool.live_bytes == 0`, and documents `seed_read_bytes` as in-flight seed
+  read buffer bytes (total live seed/cache/send memory is
+  `piece_buffer_pool.live_bytes`).
+- **Classifier/controller precision**: `recordFileLatency` updates
+  `ewma_slow_streak` on every sample and checks demotion before promotion;
+  `slow_cwnd` clamps after every `cwnd` shrink including timeouts; slow
+  sampling uses its own `slow_sample_counter`; slow `DelayController` receives
+  only slow-lane outstanding occupancy.
+- **Tests**: tightened ReadHistory expiry/backward-clock and baseline
+  assertions, exercised real slow-lane backoff, raised the recheck test window
+  above half/reserve caps, and added regressions for oversized idle
+  download/seed/recheck pieces, multi-domain and v2 download admission, seed
+  cache eviction before reserve deferral, and recheck bytes surviving through
+  hashing.
+
 ## What was learned
 
 - Classifying a window from its individual clipped file spans is necessary for

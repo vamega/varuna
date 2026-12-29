@@ -586,7 +586,12 @@ test "disk scheduler: NVMe seed read is not throttled by saturated HDD rechecks"
     const hdd_id = el.disk_scheduler.resolve(.{ .backing = 202, .mount = 202 }, el.clock.monotonicMs());
     const nvme_id = el.disk_scheduler.resolve(.{ .backing = 101, .mount = 101 }, el.clock.monotonicMs());
     try testing.expect(hdd_id != 0 and nvme_id != 0 and hdd_id != nvme_id);
-    const hdd_cwnd_start = el.disk_scheduler.domain(hdd_id).cwnd;
+    const hdd_d = el.disk_scheduler.domain(hdd_id);
+    // Give the slow lane room to show actual congestion backoff while the
+    // waiting HDD requests rotate onto it.
+    hdd_d.cwnd = 64;
+    hdd_d.slow_cwnd = 8;
+    const hdd_slow_start = hdd_d.slow_cwnd;
 
     // Introduce an NVMe read while the HDD domain is saturated.
     const nvme_start = el.io.now_ns;
@@ -610,18 +615,27 @@ test "disk scheduler: NVMe seed read is not throttled by saturated HDD rechecks"
     try testing.expect(el.disk_scheduler.domain(nvme_id).totalOutstanding() == 0);
     try testing.expect(el.disk_scheduler.domain(hdd_id).totalOutstanding() > 0);
 
-    // Let the HDD settle: its queueing delay backs off its window, while the
-    // NVMe domain's window is untouched.
+    // Let the HDD settle while the NVMe domain's window stays untouched.
     try pump(&el, 2_500 * ns_per_ms, 1 * ns_per_ms);
-    // Slow foreground reads demote to the slow lane and are bounded there;
-    // the NVMe domain's window stays untouched.
-    try testing.expect(el.disk_scheduler.domain(hdd_id).slow_delay.total_samples > 0);
-    try testing.expect(el.disk_scheduler.domain(hdd_id).cwnd <= hdd_cwnd_start);
     try testing.expectEqual(@as(u16, 8), el.disk_scheduler.domain(nvme_id).cwnd);
     try testing.expectEqual(@as(u32, 0), el.disk_scheduler.domain(hdd_id).totalOutstanding());
     try testing.expectEqual(@as(u32, 0), el.disk_scheduler.domain(hdd_id).totalPhysical());
     try testing.expectEqual(@as(u32, 0), el.disk_scheduler.domain(nvme_id).totalOutstanding());
     try testing.expectEqual(@as(u32, 0), el.disk_scheduler.domain(nvme_id).totalPhysical());
+
+    // Now the HDD file has demoted to the slow lane; give that lane a high
+    // window and contend it so the active lane itself visibly backs off.
+    try testing.expectEqual(ds.Lane.slow_read, el.disk_scheduler.classifyRead(hdd_id, tid_h, 0, el.clock.monotonicMs()));
+    hdd_d.cwnd = 64;
+    hdd_d.slow_cwnd = 8;
+    for (0..16) |i| el.invalidateSeedCacheForPiece(tid_h, @intCast(i));
+    for (0..16) |i| serveRequest(&el, 0, @intCast(i), 0, piece_len);
+    try testing.expectEqual(@as(usize, 8), el.pending_reads.items.len);
+    try pump(&el, 2_500 * ns_per_ms, 1 * ns_per_ms);
+    try testing.expect(hdd_d.slow_delay.total_samples > 0);
+    try testing.expect(hdd_d.slow_cwnd < hdd_slow_start);
+    try testing.expectEqual(@as(u32, 0), hdd_d.totalOutstanding());
+    try testing.expectEqual(@as(u32, 0), hdd_d.totalPhysical());
 }
 
 // ── 4. mergerfs resolved branch isolation ────────────────────
@@ -1294,19 +1308,35 @@ test "disk scheduler phase2: ReadHistory classifies, expires after 30s, and evic
     }
     try testing.expectEqual(ds.Lane.slow_read, sched.classifyRead(id, 7, 2, moderate));
 
-    // 30 s idle expires back to the profile default; backward clock also
-    // treats history as stale.
-    const last = now + 50;
-    try testing.expectEqual(ds.Lane.slow_read, sched.classifyRead(id, 7, 0, last + ds.ReadHistory.expiry_ms - 1));
-    try testing.expectEqual(ds.Lane.slow_read, sched.classifyRead(id, 7, 0, last + ds.ReadHistory.expiry_ms));
-    try testing.expectEqual(ds.Lane.slow_read, sched.classifyRead(id, 7, 0, last - 1));
-    const fast_id = sched.resolve(.{ .backing = 0x502, .mount = 0x502 }, now);
-    try testing.expectEqual(ds.Lane.fast_read, sched.classifyRead(fast_id, 7, 0, now));
-    try testing.expectEqual(ds.Lane.fast_read, sched.classifyRead(fast_id, 7, 0, now - 1));
+    // Sub-millisecond samples cannot skip the EWMA demotion while the EWMA is
+    // still >= 2 ms and the EWMA slow streak is armed.
+    var demote_t: i64 = now;
+    for (0..4) |_| {
+        sched.recordFileLatency(id, gen, 8, 0, 3_000, demote_t);
+        demote_t += 1;
+    }
+    try testing.expectEqual(ds.Lane.slow_read, sched.classifyRead(id, 8, 0, demote_t));
+    sched.recordFileLatency(id, gen, 8, 0, 200, demote_t);
+    demote_t += 1;
+    sched.recordFileLatency(id, gen, 8, 0, 200, demote_t);
+    demote_t += 1;
+    try testing.expectEqual(ds.Lane.slow_read, sched.classifyRead(id, 8, 0, demote_t));
+
+    // 30 s idle expires a promoted fast file back to the slow profile
+    // default; a backward clock also treats history as stale.
+    const exp_base = now + 100;
+    sched.recordFileLatency(id, gen, 7, 3, 200, exp_base);
+    sched.recordFileLatency(id, gen, 7, 3, 200, exp_base + 10);
+    try testing.expectEqual(ds.Lane.fast_read, sched.classifyRead(id, 7, 3, exp_base + 20));
+    const exp_last = exp_base + 10;
+    try testing.expectEqual(ds.Lane.fast_read, sched.classifyRead(id, 7, 3, exp_last + ds.ReadHistory.expiry_ms - 1));
+    try testing.expectEqual(ds.Lane.slow_read, sched.classifyRead(id, 7, 3, exp_last + ds.ReadHistory.expiry_ms));
+    try testing.expectEqual(ds.Lane.slow_read, sched.classifyRead(id, 7, 3, exp_last - 1));
 
     // Five entries in one set evict the oldest with zero allocation.
-    const evict_id = sched.resolve(.{ .backing = 0x503, .mount = 0x503, .multi_device_pool = true }, now);
-    const evict_gen = sched.domain(evict_id).generation;
+    var evict_sched: ds.Scheduler = .{};
+    const evict_id = evict_sched.resolve(.{ .backing = 0x503, .mount = 0x503, .multi_device_pool = true }, now);
+    const evict_gen = evict_sched.domain(evict_id).generation;
     var evict_files: [5]u32 = undefined;
     var idx: usize = 0;
     var c: u32 = 0;
@@ -1319,15 +1349,15 @@ test "disk scheduler phase2: ReadHistory classifies, expires after 30s, and evic
     }
     for (evict_files[0..4], 0..) |file, i| {
         const t = now + @as(i64, @intCast(i * 100));
-        sched.recordFileLatency(evict_id, evict_gen, 99, file, 200, t);
-        sched.recordFileLatency(evict_id, evict_gen, 99, file, 200, t + 1);
+        evict_sched.recordFileLatency(evict_id, evict_gen, 99, file, 200, t);
+        evict_sched.recordFileLatency(evict_id, evict_gen, 99, file, 200, t + 1);
     }
-    try testing.expectEqual(ds.Lane.fast_read, sched.classifyRead(evict_id, 99, evict_files[0], now + 500));
+    try testing.expectEqual(ds.Lane.fast_read, evict_sched.classifyRead(evict_id, 99, evict_files[0], now + 500));
     // The fifth entry replaced the oldest (first).
-    sched.recordFileLatency(evict_id, evict_gen, 99, evict_files[4], 200, now + 600);
-    sched.recordFileLatency(evict_id, evict_gen, 99, evict_files[4], 200, now + 601);
-    try testing.expectEqual(ds.Lane.slow_read, sched.classifyRead(evict_id, 99, evict_files[0], now + 700));
-    try testing.expectEqual(ds.Lane.fast_read, sched.classifyRead(evict_id, 99, evict_files[4], now + 700));
+    evict_sched.recordFileLatency(evict_id, evict_gen, 99, evict_files[4], 200, now + 600);
+    evict_sched.recordFileLatency(evict_id, evict_gen, 99, evict_files[4], 200, now + 601);
+    try testing.expectEqual(ds.Lane.slow_read, evict_sched.classifyRead(evict_id, 99, evict_files[0], now + 700));
+    try testing.expectEqual(ds.Lane.fast_read, evict_sched.classifyRead(evict_id, 99, evict_files[4], now + 700));
 }
 
 test "disk scheduler phase2: slow lane honors separate window and oversized progress" {
@@ -1388,6 +1418,9 @@ test "disk scheduler phase2: canAcceptDownload caps write pressure per domain" {
     sched.releaseCharged(charge, .write);
     try testing.expectEqual(@as(usize, 0), d.write_bytes);
     try testing.expect(sched.canAcceptDownload(id, 400, 1_000));
+    // An idle domain may start a single oversized piece even above half the
+    // downstream limit, so one large piece cannot starve forever.
+    try testing.expect(sched.canAcceptDownload(id, 10_000, 10_000));
 }
 
 test "disk scheduler phase2: mixed multi-device pool isolates slow lane while hot reads and writes stay fast" {
@@ -1536,7 +1569,7 @@ test "disk scheduler phase2: mixed multi-device pool isolates slow lane while ho
     try testing.expect(d.deferred[@backingInt(ds.Lane.slow_read)] > 0);
     try testing.expectEqual(@as(u32, 0), d.totalOutstanding());
     try testing.expectEqual(@as(u32, 0), d.totalPhysical());
-    try testing.expectEqual(@as(usize, 0), d.seed_bytes);
+    try testing.expectEqual(@as(usize, 0), d.seed_read_bytes);
     try testing.expectEqual(@as(usize, 0), d.write_bytes);
 }
 
@@ -1700,7 +1733,10 @@ test "disk scheduler phase2: file migrates hot to cold and back with DiskProfile
     try readPiece(&el, tid, 0, piece_len, 5 * ns_per_ms);
     try readPiece(&el, tid, 1, piece_len, 5 * ns_per_ms);
     try testing.expectEqual(ds.Lane.fast_read, el.disk_scheduler.classifyRead(domain_id, tid, 0, el.clock.monotonicMs()));
-    try testing.expect(d.read_delay.baselineUs() <= 1_000);
+    // A fast-lane read populates the main delay baseline.
+    try readPiece(&el, tid, 0, piece_len, 5 * ns_per_ms);
+    try testing.expect(d.read_delay.baselineUs() > 0);
+    try testing.expect(d.read_delay.baselineUs() < 1_000);
 
     // File moves to a slow hidden queue: two 25 ms reads demote it.
     try el.io.setFileDiskProfile(fd, .{ .queue_id = 2, .read_ns = 25 * ns_per_ms });
@@ -1715,11 +1751,16 @@ test "disk scheduler phase2: file migrates hot to cold and back with DiskProfile
     try testing.expectEqual(fast_samples_before, d.read_delay.total_samples);
     try testing.expect(d.slow_delay.total_samples >= 3);
 
-    // Back on the fast queue: two 200 us reads promote it again.
+    // Back on the fast queue: fast reads promote it again once the EWMA has
+    // also drained below the 2 ms demotion threshold.
     try el.io.setFileDiskProfile(fd, .{ .queue_id = 1, .read_ns = 200 * ns_per_us });
-    try readPiece(&el, tid, 0, piece_len, 5 * ns_per_ms);
-    try testing.expectEqual(ds.Lane.slow_read, el.disk_scheduler.classifyRead(domain_id, tid, 0, el.clock.monotonicMs()));
-    try readPiece(&el, tid, 1, piece_len, 5 * ns_per_ms);
+    var promotion_reads: u32 = 0;
+    while (promotion_reads < 64) : (promotion_reads += 1) {
+        try readPiece(&el, tid, promotion_reads % piece_count, piece_len, 5 * ns_per_ms);
+        if (el.disk_scheduler.classifyRead(domain_id, tid, 0, el.clock.monotonicMs()) == .fast_read) break;
+    }
+    try testing.expect(promotion_reads >= 2);
+    try testing.expect(promotion_reads < 64);
     try testing.expectEqual(ds.Lane.fast_read, el.disk_scheduler.classifyRead(domain_id, tid, 0, el.clock.monotonicMs()));
     try testing.expectEqual(@as(u32, 0), d.totalOutstanding());
     try testing.expectEqual(@as(u32, 0), d.totalPhysical());
@@ -1950,11 +1991,11 @@ test "disk scheduler phase2: slow reads cannot consume the 12.5% seed buffer res
     try testing.expectEqual(@as(usize, 1), el.pending_reads.items.len);
     const nvme_d = el.disk_scheduler.domain(nvme_id);
     const slow_d = el.disk_scheduler.domain(slow_id);
-    try testing.expectEqual(@as(usize, piece_len), nvme_d.seed_bytes);
-    try testing.expectEqual(@as(usize, 0), slow_d.seed_bytes);
+    try testing.expectEqual(@as(usize, piece_len), nvme_d.seed_read_bytes);
+    try testing.expectEqual(@as(usize, 0), slow_d.seed_read_bytes);
     _ = try pumpUntilCached(&el, tid_nvme, 0, 5 * ns_per_ms, 20 * ns_per_us);
-    try testing.expectEqual(@as(usize, 0), nvme_d.seed_bytes);
-    try testing.expectEqual(@as(usize, 0), slow_d.seed_bytes);
+    try testing.expectEqual(@as(usize, 0), nvme_d.seed_read_bytes);
+    try testing.expectEqual(@as(usize, 0), slow_d.seed_read_bytes);
 
     el.seed_cache.dropAll(&el);
     seed_handler.dropQueuedResponses(&el);
@@ -1975,9 +2016,6 @@ test "disk scheduler phase2: slow rechecks leave global reserve and domain share
     const slow1 = try buildRecheckSession(allocator, piece_count, piece_len);
     defer slow1.session.deinit(allocator);
     defer allocator.free(slow1.data);
-    const slow2 = try buildRecheckSession(allocator, piece_count, piece_len);
-    defer slow2.session.deinit(allocator);
-    defer allocator.free(slow2.data);
     const slow3 = try buildRecheckSession(allocator, 1, piece_len);
     defer slow3.session.deinit(allocator);
     defer allocator.free(slow3.data);
@@ -2004,34 +2042,42 @@ test "disk scheduler phase2: slow rechecks leave global reserve and domain share
     el.disk_scheduler.setProfile(nvme_id, .nonrotational);
     const slow_d = el.disk_scheduler.domain(slow_id);
     const nvme_d = el.disk_scheduler.domain(nvme_id);
+    // Keep the ordinary read window well above both halves/reserves so it
+    // cannot mask the recheck domain cap or global reserve.
+    slow_d.cwnd = 128;
+    nvme_d.cwnd = 128;
 
-    el.recheck_budget.max_reads = 8;
+    el.recheck_budget.max_reads = 64;
     el.recheck_budget.max_bytes = 64 * 1024 * 1024;
     const Done = struct {
         fn cb(_: *EL.AsyncRecheck) void {}
     };
-    try el.startRecheckOf(&slow1.session, &slow_fds, &slow_devs, 0, null, null, Done.cb, null);
-    try el.startRecheckOf(&slow2.session, &slow_fds, &slow_devs, 0, null, null, Done.cb, null);
-    // Slow rotational domain fills only seven eighths of the global budget.
-    try testing.expectEqual(@as(u32, 7), el.recheck_budget.reads);
-    try testing.expectEqual(@as(u32, 7), slow_d.outstanding[@backingInt(ds.Lane.recheck)]);
+    // 14 rechecks × 4 slots = 56 reads = 7/8 of the 64-read budget.
+    for (0..14) |_| {
+        try el.startRecheckOf(&slow1.session, &slow_fds, &slow_devs, 0, null, null, Done.cb, null);
+    }
+    try testing.expectEqual(@as(u32, 56), el.recheck_budget.reads);
+    try testing.expectEqual(@as(u32, 56), slow_d.outstanding[@backingInt(ds.Lane.recheck)]);
     try testing.expectEqual(@as(u32, 1), el.disk_scheduler.activeDomainCount());
-    try testing.expect(slow_d.recheck_bytes > 0);
+    try testing.expectEqual(@as(usize, 56 * piece_len), slow_d.recheck_bytes);
 
     // The fast NVMe recheck immediately claims the reserved eighth.
     try el.startRecheckOf(&nvme.session, &nvme_fds, &nvme_devs, 0, null, null, Done.cb, null);
-    try testing.expectEqual(@as(u32, 8), el.recheck_budget.reads);
+    try testing.expectEqual(@as(u32, 57), el.recheck_budget.reads);
     try testing.expectEqual(@as(u32, 1), nvme_d.outstanding[@backingInt(ds.Lane.recheck)]);
-    try testing.expectEqual(@as(u32, 7), slow_d.outstanding[@backingInt(ds.Lane.recheck)]);
+    try testing.expectEqual(@as(u32, 56), slow_d.outstanding[@backingInt(ds.Lane.recheck)]);
     try testing.expectEqual(@as(u32, 2), el.disk_scheduler.activeDomainCount());
     try testing.expectEqual(@as(usize, piece_len), nvme_d.recheck_bytes);
 
     // With two active domains, a single domain may not exceed half the budget.
-    el.recheck_budget.max_reads = 12;
     try el.startRecheckOf(&slow3.session, &slow_fds, &slow_devs, 0, null, null, Done.cb, null);
-    try testing.expectEqual(@as(u32, 8), el.recheck_budget.reads);
-    try testing.expectEqual(@as(u32, 7), slow_d.outstanding[@backingInt(ds.Lane.recheck)]);
-    try testing.expectEqual(@as(u32, 1), el.rechecks.items[2].in_flight_reads + el.rechecks.items[2].in_flight_hashes);
+    try testing.expectEqual(@as(u32, 57), el.recheck_budget.reads);
+    try testing.expectEqual(@as(u32, 56), slow_d.outstanding[@backingInt(ds.Lane.recheck)]);
+    try testing.expectEqual(@as(usize, 16), el.rechecks.items.len);
+    try testing.expectEqual(
+        @as(u32, 0),
+        el.rechecks.items[15].in_flight_reads + el.rechecks.items[15].in_flight_hashes,
+    );
 
     el.cancelAllRechecks();
     try pump(&el, 300 * ns_per_ms, 5 * ns_per_ms);
@@ -2041,4 +2087,399 @@ test "disk scheduler phase2: slow rechecks leave global reserve and domain share
     try testing.expectEqual(@as(usize, 0), nvme_d.recheck_bytes);
     try testing.expectEqual(@as(u32, 0), slow_d.totalOutstanding());
     try testing.expectEqual(@as(u32, 0), nvme_d.totalOutstanding());
+}
+
+fn appendV2TreeFile(
+    allocator: std.mem.Allocator,
+    buf: *std.ArrayList(u8),
+    name: []const u8,
+    length: u64,
+    root: [32]u8,
+) !void {
+    try buf.print(allocator, "{d}:{s}", .{ name.len, name });
+    try buf.appendSlice(allocator, "d0:d6:lengthi");
+    try buf.print(allocator, "{d}", .{length});
+    try buf.appendSlice(allocator, "e11:pieces root32:");
+    try buf.appendSlice(allocator, &root);
+    try buf.appendSlice(allocator, "ee");
+}
+
+fn buildTwoFileV2Torrent(allocator: std.mem.Allocator, file_len: u64, piece_len: u32) ![]u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(allocator);
+    try buf.appendSlice(allocator, "d4:infod9:file treed");
+    try appendV2TreeFile(allocator, &buf, "a", file_len, @splat('a'));
+    try appendV2TreeFile(allocator, &buf, "b", file_len, @splat('b'));
+    try buf.appendSlice(allocator, "e12:meta versioni2e4:name6:v2root12:piece lengthi");
+    try buf.print(allocator, "{d}", .{piece_len});
+    try buf.appendSlice(allocator, "eee");
+    return buf.toOwnedSlice(allocator);
+}
+
+test "disk scheduler phase2: oversized slow seed read still progresses on an idle pool" {
+    const allocator = testing.allocator;
+    const piece_len: u32 = 64 * 1024;
+    const class_len: usize = @import("varuna").io.buffer_pools.PieceBufferPool.preferredStorageSize(piece_len);
+    const fd: posix.fd_t = 251;
+    const dev = StorageDevice{ .backing = 0x411, .mount = 0x411 };
+    const data = try allocator.alloc(u8, piece_len);
+    defer allocator.free(data);
+    fillPattern(data, 12);
+    const torrent = try buildSingleFileTorrent(allocator, "big.bin", piece_len, piece_len, 1);
+    defer allocator.free(torrent);
+    const session = try Session.load(allocator, torrent, "/tmp");
+    defer session.deinit(allocator);
+    var complete = try Bitfield.init(allocator, 1);
+    defer complete.deinit(allocator);
+    try complete.set(0);
+    var el = try initLoop(allocator, .{ .hostility = .none, .pending_capacity = 4096 });
+    defer el.deinit();
+    defer cleanupLoop(&el);
+    try el.io.setDiskQueue(1, 1);
+    try el.io.setFileDiskProfile(fd, .{ .queue_id = 1, .read_ns = 200 * ns_per_us });
+    try el.io.setFileBytes(fd, data);
+    const fds = [_]posix.fd_t{fd};
+    const devs = [_]?StorageDevice{dev};
+    const tid = try el.addTorrentContext(.{
+        .session = &session,
+        .shared_fds = &fds,
+        .shared_file_devices = &devs,
+        .complete_pieces = &complete,
+        .info_hash = session.metainfo.info_hash,
+        .peer_id = @splat(31),
+    });
+    armSeedPeer(&el, 0, tid);
+    const id = el.disk_scheduler.resolve(dev, el.clock.monotonicMs());
+    el.disk_scheduler.setProfile(id, .rotational);
+    // The window storage alone exceeds 7/8 of the pool limit; with live_bytes
+    // zero it must still make progress rather than starve forever.
+    try testing.expect(class_len > (class_len * 7) / 8);
+    el.piece_buffer_pool.live_limit = class_len;
+    serveRequest(&el, 0, 0, 0, piece_len);
+    try testing.expectEqual(@as(usize, 1), el.pending_reads.items.len);
+    // The buffer is larger than the cache cap, so the read completes and
+    // answers directly without caching.
+    try pump(&el, 2 * ns_per_ms, 20 * ns_per_us);
+    try testing.expectEqual(@as(usize, 0), el.pending_reads.items.len);
+    const d = el.disk_scheduler.domain(id);
+    try testing.expectEqual(@as(u32, 0), d.totalOutstanding());
+    try testing.expectEqual(@as(usize, 0), d.seed_read_bytes);
+    el.seed_cache.dropAll(&el);
+    seed_handler.dropQueuedResponses(&el);
+}
+
+test "disk scheduler phase2: oversized slow recheck still progresses on globally idle budget" {
+    const allocator = testing.allocator;
+    const piece_len: u32 = 64 * 1024;
+    const fd: posix.fd_t = 252;
+    const dev = StorageDevice{ .backing = 0x412, .mount = 0x412 };
+    const built = try buildRecheckSession(allocator, 1, piece_len);
+    defer built.session.deinit(allocator);
+    defer allocator.free(built.data);
+    var el = try initLoop(allocator, .{ .hostility = .none, .pending_capacity = 4096 });
+    defer el.deinit();
+    try el.io.setDiskQueue(1, 1);
+    try el.io.setFileDiskProfile(fd, .{ .queue_id = 1, .read_ns = 200 * ns_per_us });
+    try el.io.setFileBytes(fd, built.data);
+    const fds = [_]posix.fd_t{fd};
+    const devs = [_]?StorageDevice{dev};
+    const id = el.disk_scheduler.resolve(dev, el.clock.monotonicMs());
+    el.disk_scheduler.setProfile(id, .rotational);
+    const d = el.disk_scheduler.domain(id);
+    el.recheck_budget.max_reads = 1;
+    el.recheck_budget.max_bytes = piece_len / 2;
+    const Done = struct {
+        fn cb(_: *EL.AsyncRecheck) void {}
+    };
+    try el.startRecheckOf(&built.session, &fds, &devs, 0, null, null, Done.cb, null);
+    try testing.expectEqual(@as(u32, 1), el.recheck_budget.reads);
+    try testing.expectEqual(@as(u32, 1), d.outstanding[@backingInt(ds.Lane.recheck)]);
+    try testing.expectEqual(@as(usize, piece_len), d.recheck_bytes);
+    el.cancelAllRechecks();
+    try pump(&el, 100 * ns_per_ms, 1 * ns_per_ms);
+    try testing.expectEqual(@as(u32, 0), el.recheck_budget.reads);
+    try testing.expectEqual(@as(u64, 0), el.recheck_budget.bytes);
+    try testing.expectEqual(@as(usize, 0), d.recheck_bytes);
+    try testing.expectEqual(@as(u32, 0), d.totalOutstanding());
+}
+
+test "disk scheduler phase2: multi-domain download piece defers if any touched domain is write-saturated" {
+    const allocator = testing.allocator;
+    const file_len: u64 = 64;
+    const piece_len: u32 = 128;
+    const fd1: posix.fd_t = 261;
+    const fd2: posix.fd_t = 262;
+    const write_fd: posix.fd_t = 263;
+    const dev1 = StorageDevice{ .backing = 0x421, .mount = 0x421 };
+    const dev2 = StorageDevice{ .backing = 0x422, .mount = 0x422 };
+    const data1 = try allocator.alloc(u8, file_len);
+    defer allocator.free(data1);
+    const data2 = try allocator.alloc(u8, file_len);
+    defer allocator.free(data2);
+    const write_data = try allocator.alloc(u8, piece_len);
+    defer allocator.free(write_data);
+    fillPattern(data1, 13);
+    fillPattern(data2, 14);
+    fillPattern(write_data, 15);
+    const torrent = try buildMultiFileTorrent(allocator, "m", 2, file_len, piece_len, 1);
+    defer allocator.free(torrent);
+    const session = try Session.load(allocator, torrent, "/tmp");
+    defer session.deinit(allocator);
+    const write_torrent = try buildSingleFileTorrent(allocator, "w.bin", piece_len, piece_len, 1);
+    defer allocator.free(write_torrent);
+    const write_session = try Session.load(allocator, write_torrent, "/tmp");
+    defer write_session.deinit(allocator);
+
+    var el = try initLoop(allocator, .{ .hostility = .none, .pending_capacity = 4096 });
+    defer el.deinit();
+    defer cleanupLoop(&el);
+    try el.io.setDiskQueue(1, 1);
+    try el.io.setFileDiskProfile(fd1, .{ .queue_id = 1, .read_ns = 200 * ns_per_us, .write_ns = 50 * ns_per_ms });
+    try el.io.setFileDiskProfile(fd2, .{ .queue_id = 1, .read_ns = 200 * ns_per_us, .write_ns = 50 * ns_per_ms });
+    try el.io.setFileDiskProfile(write_fd, .{ .queue_id = 1, .read_ns = 200 * ns_per_us, .write_ns = 50 * ns_per_ms });
+    try el.io.setFileBytes(fd1, data1);
+    try el.io.setFileBytes(fd2, data2);
+    try el.io.setFileBytes(write_fd, write_data);
+    const fds = [_]posix.fd_t{ fd1, fd2 };
+    const devs = [_]?StorageDevice{ dev1, dev2 };
+    const tid = try el.addTorrentContext(.{
+        .session = &session,
+        .shared_fds = &fds,
+        .shared_file_devices = &devs,
+        .info_hash = session.metainfo.info_hash,
+        .peer_id = @splat(32),
+    });
+    const write_fds = [_]posix.fd_t{write_fd};
+    const write_devs = [_]?StorageDevice{dev2};
+    const write_tid = try el.addTorrentContext(.{
+        .session = &write_session,
+        .shared_fds = &write_fds,
+        .shared_file_devices = &write_devs,
+        .info_hash = write_session.metainfo.info_hash,
+        .peer_id = @splat(33),
+    });
+    const id1 = el.disk_scheduler.resolve(dev1, el.clock.monotonicMs());
+    const id2 = el.disk_scheduler.resolve(dev2, el.clock.monotonicMs());
+    const d2 = el.disk_scheduler.domain(id2);
+    d2.min_cwnd = 1;
+    d2.cwnd = 1;
+    const wbuf = try el.allocator.alloc(u8, piece_len);
+    fillPattern(wbuf, 16);
+    disk_io.startPieceWrite(&el, write_tid, 0, 0, wbuf);
+    try testing.expect(d2.write_bytes > 0);
+    try testing.expectEqual(@as(usize, 0), el.disk_scheduler.domain(id1).write_bytes);
+    el.peers[0] = .{
+        .address = net.Address.initIp4(.{ 10, 0, 2, 1 }, 6881),
+        .state = .active_recv_header,
+        .torrent_id = tid,
+        .peer_choking = true,
+        .send_stalled = true,
+    };
+    try testing.expectError(error.DownloadBackpressure, varuna.io.peer_policy.startPieceDownload(&el, 0, 0));
+    try testing.expect(el.downloading_pieces.get(.{ .torrent_id = tid, .piece_index = 0 }) == null);
+    try pump(&el, 100 * ns_per_ms, 1 * ns_per_ms);
+    try testing.expectEqual(@as(usize, 0), el.pending_writes.count());
+    try testing.expectEqual(@as(usize, 0), d2.write_bytes);
+}
+
+test "disk scheduler phase2: BEP 52 v2 download admission resolves files through v2FileOf" {
+    const allocator = testing.allocator;
+    const piece_len: u32 = 64 * 1024;
+    const fd0: posix.fd_t = 271;
+    const fd1: posix.fd_t = 272;
+    const write_fd: posix.fd_t = 273;
+    const dev0 = StorageDevice{ .backing = 0x431, .mount = 0x431 };
+    const dev1 = StorageDevice{ .backing = 0x432, .mount = 0x432 };
+    const data0 = try allocator.alloc(u8, piece_len);
+    defer allocator.free(data0);
+    const data1 = try allocator.alloc(u8, piece_len);
+    defer allocator.free(data1);
+    const write_data = try allocator.alloc(u8, piece_len);
+    defer allocator.free(write_data);
+    fillPattern(data0, 17);
+    fillPattern(data1, 18);
+    fillPattern(write_data, 19);
+    const torrent = try buildTwoFileV2Torrent(allocator, piece_len, piece_len);
+    defer allocator.free(torrent);
+    const session = try Session.load(allocator, torrent, "/tmp");
+    defer session.deinit(allocator);
+    try testing.expectEqual(@as(usize, 2), session.pieceCount());
+    try testing.expectEqual(@as(usize, 0), try session.layout.v2FileOf(0));
+    try testing.expectEqual(@as(usize, 1), try session.layout.v2FileOf(1));
+    const write_torrent = try buildSingleFileTorrent(allocator, "w.bin", piece_len, piece_len, 1);
+    defer allocator.free(write_torrent);
+    const write_session = try Session.load(allocator, write_torrent, "/tmp");
+    defer write_session.deinit(allocator);
+
+    var el = try initLoop(allocator, .{ .hostility = .none, .pending_capacity = 4096 });
+    defer el.deinit();
+    defer cleanupLoop(&el);
+    try el.io.setDiskQueue(1, 1);
+    try el.io.setFileDiskProfile(fd0, .{ .queue_id = 1, .read_ns = 200 * ns_per_us, .write_ns = 50 * ns_per_ms });
+    try el.io.setFileDiskProfile(fd1, .{ .queue_id = 1, .read_ns = 200 * ns_per_us, .write_ns = 50 * ns_per_ms });
+    try el.io.setFileDiskProfile(write_fd, .{ .queue_id = 1, .read_ns = 200 * ns_per_us, .write_ns = 50 * ns_per_ms });
+    try el.io.setFileBytes(fd0, data0);
+    try el.io.setFileBytes(fd1, data1);
+    try el.io.setFileBytes(write_fd, write_data);
+    const fds = [_]posix.fd_t{ fd0, fd1 };
+    const devs = [_]?StorageDevice{ dev0, dev1 };
+    const tid = try el.addTorrentContext(.{
+        .session = &session,
+        .shared_fds = &fds,
+        .shared_file_devices = &devs,
+        .info_hash = session.metainfo.info_hash,
+        .peer_id = @splat(34),
+    });
+    const write_fds = [_]posix.fd_t{write_fd};
+    const write_devs = [_]?StorageDevice{dev1};
+    const write_tid = try el.addTorrentContext(.{
+        .session = &write_session,
+        .shared_fds = &write_fds,
+        .shared_file_devices = &write_devs,
+        .info_hash = write_session.metainfo.info_hash,
+        .peer_id = @splat(35),
+    });
+    const id1 = el.disk_scheduler.resolve(dev1, el.clock.monotonicMs());
+    const d1 = el.disk_scheduler.domain(id1);
+    d1.min_cwnd = 1;
+    d1.cwnd = 1;
+    const wbuf = try el.allocator.alloc(u8, piece_len);
+    fillPattern(wbuf, 20);
+    disk_io.startPieceWrite(&el, write_tid, 0, 0, wbuf);
+    el.peers[0] = .{
+        .address = net.Address.initIp4(.{ 10, 0, 3, 1 }, 6881),
+        .state = .active_recv_header,
+        .torrent_id = tid,
+        .peer_choking = true,
+        .send_stalled = true,
+    };
+    el.peers[1] = .{
+        .address = net.Address.initIp4(.{ 10, 0, 3, 2 }, 6881),
+        .state = .active_recv_header,
+        .torrent_id = tid,
+        .peer_choking = true,
+        .send_stalled = true,
+    };
+    // Piece 1 belongs to file 1 on the write-saturated domain.
+    try testing.expectError(error.DownloadBackpressure, varuna.io.peer_policy.startPieceDownload(&el, 0, 1));
+    try testing.expect(el.downloading_pieces.get(.{ .torrent_id = tid, .piece_index = 1 }) == null);
+    // Piece 0 belongs to file 0 on the idle domain and proceeds.
+    try varuna.io.peer_policy.startPieceDownload(&el, 1, 0);
+    try testing.expect(el.downloading_pieces.get(.{ .torrent_id = tid, .piece_index = 0 }) != null);
+    try pump(&el, 100 * ns_per_ms, 1 * ns_per_ms);
+    try testing.expectEqual(@as(usize, 0), el.pending_writes.count());
+    try testing.expectEqual(@as(usize, 0), d1.write_bytes);
+}
+
+test "disk scheduler phase2: unreferenced seed cache entries are evicted before slow reserve deferral" {
+    const allocator = testing.allocator;
+    const piece_len: u32 = 64 * 1024;
+    const class_len: usize = @import("varuna").io.buffer_pools.PieceBufferPool.preferredStorageSize(piece_len);
+    const fd: posix.fd_t = 281;
+    const dev = StorageDevice{ .backing = 0x441, .mount = 0x441 };
+    const data = try allocator.alloc(u8, piece_len);
+    defer allocator.free(data);
+    fillPattern(data, 21);
+    const torrent = try buildSingleFileTorrent(allocator, "evict.bin", piece_len, piece_len, 1);
+    defer allocator.free(torrent);
+    const session = try Session.load(allocator, torrent, "/tmp");
+    defer session.deinit(allocator);
+    var complete = try Bitfield.init(allocator, 1);
+    defer complete.deinit(allocator);
+    try complete.set(0);
+    var el = try initLoop(allocator, .{ .hostility = .none, .pending_capacity = 4096 });
+    defer el.deinit();
+    defer cleanupLoop(&el);
+    try el.io.setDiskQueue(1, 1);
+    try el.io.setFileDiskProfile(fd, .{ .queue_id = 1, .read_ns = 1 * ns_per_ms });
+    try el.io.setFileBytes(fd, data);
+    const fds = [_]posix.fd_t{fd};
+    const devs = [_]?StorageDevice{dev};
+    const tid = try el.addTorrentContext(.{
+        .session = &session,
+        .shared_fds = &fds,
+        .shared_file_devices = &devs,
+        .complete_pieces = &complete,
+        .info_hash = session.metainfo.info_hash,
+        .peer_id = @splat(36),
+    });
+    armSeedPeer(&el, 0, tid);
+    const id = el.disk_scheduler.resolve(dev, el.clock.monotonicMs());
+    el.disk_scheduler.setProfile(id, .rotational);
+
+    // Limit 16 classes: cache cap is 8 classes. Eight cached entries plus six
+    // raw held buffers reach exactly 7/8 of the limit.
+    el.piece_buffer_pool.live_limit = 16 * class_len;
+    const PieceBuffer = @import("varuna").io.buffer_pools.PieceBuffer;
+    for (0..8) |i| {
+        const buf = try el.createPieceBuffer(piece_len);
+        try testing.expect(el.seed_cache.tryPut(&el, .{ .torrent_id = 77, .piece_index = @intCast(i) }, buf));
+    }
+    var held: [6]*PieceBuffer = undefined;
+    for (&held) |*buf| buf.* = try el.createPieceBuffer(piece_len);
+    try testing.expectEqual(@as(usize, 14 * class_len), el.piece_buffer_pool.live_bytes);
+    try testing.expectEqual(@as(u8, 8), el.seed_cache.count);
+
+    serveRequest(&el, 0, 0, 0, piece_len);
+    try testing.expectEqual(@as(usize, 1), el.pending_reads.items.len);
+    try testing.expect(el.seed_cache.count <= 6);
+    _ = try pumpUntilCached(&el, tid, 0, 5 * ns_per_ms, 20 * ns_per_us);
+    const d = el.disk_scheduler.domain(id);
+    try testing.expectEqual(@as(u32, 0), d.totalOutstanding());
+    try testing.expectEqual(@as(usize, 0), d.seed_read_bytes);
+    el.seed_cache.dropAll(&el);
+    seed_handler.dropQueuedResponses(&el);
+    for (held) |buf| el.releasePieceBuffer(buf);
+}
+
+test "disk scheduler phase2: recheck byte charges stay live through hashing" {
+    const allocator = testing.allocator;
+    const piece_len: u32 = 64 * 1024;
+    const fd: posix.fd_t = 291;
+    const dev = StorageDevice{ .backing = 0x451, .mount = 0x451 };
+    const built = try buildRecheckSession(allocator, 1, piece_len);
+    defer built.session.deinit(allocator);
+    defer allocator.free(built.data);
+    var el = try initLoop(allocator, .{ .hostility = .none, .pending_capacity = 4096 });
+    defer el.deinit();
+    el.hasher.?.sim.faults = .{
+        .verify_result_delay_ticks_min = 50,
+        .verify_result_delay_ticks_max = 50,
+    };
+    try el.io.setDiskQueue(1, 1);
+    try el.io.setFileDiskProfile(fd, .{ .queue_id = 1, .read_ns = 200 * ns_per_us });
+    try el.io.setFileBytes(fd, built.data);
+    const fds = [_]posix.fd_t{fd};
+    const devs = [_]?StorageDevice{dev};
+    const id = el.disk_scheduler.resolve(dev, el.clock.monotonicMs());
+    el.disk_scheduler.setProfile(id, .nonrotational);
+    const d = el.disk_scheduler.domain(id);
+    el.recheck_budget.max_reads = 8;
+    el.recheck_budget.max_bytes = 64 * 1024 * 1024;
+    const Done = struct {
+        fn cb(_: *EL.AsyncRecheck) void {}
+    };
+    try el.startRecheckOf(&built.session, &fds, &devs, 0, null, null, Done.cb, null);
+    try testing.expectEqual(@as(u32, 1), d.outstanding[@backingInt(ds.Lane.recheck)]);
+    try testing.expectEqual(@as(usize, piece_len), d.recheck_bytes);
+    try testing.expectEqual(@as(u64, piece_len), el.recheck_budget.bytes);
+
+    var waited: u64 = 0;
+    while (waited < 50 * ns_per_ms) {
+        el.clock.advanceNs(ns_per_ms);
+        try el.io.advance(ns_per_ms);
+        try el.tick();
+        waited += ns_per_ms;
+        if (el.rechecks.items[0].in_flight_reads == 0) break;
+    }
+    try testing.expectEqual(@as(u32, 0), el.rechecks.items[0].in_flight_reads);
+    try testing.expect(el.rechecks.items[0].slots[0].state == .hashing);
+    // Read spans are released before CPU hashing, but payload bytes remain
+    // charged until the slot is cleared after the hash result.
+    try testing.expectEqual(@as(u32, 0), d.outstanding[@backingInt(ds.Lane.recheck)]);
+    try testing.expectEqual(@as(usize, piece_len), d.recheck_bytes);
+    try testing.expectEqual(@as(u64, piece_len), el.recheck_budget.bytes);
+    try pump(&el, 200 * ns_per_ms, 1 * ns_per_ms);
+    try testing.expectEqual(@as(usize, 0), d.recheck_bytes);
+    try testing.expectEqual(@as(u64, 0), el.recheck_budget.bytes);
 }

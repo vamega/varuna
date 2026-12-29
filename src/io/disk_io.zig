@@ -306,6 +306,63 @@ pub fn deviceForFile(el: anytype, tc: *const types.TorrentContext, file_index: ?
     return deviceAtIndex(el, tc, index);
 }
 
+/// Whether every scheduler domain touched by a new download piece accepts it
+/// under write pressure. BEP 52 v2 pieces resolve their owning file through
+/// `v2FileOf` (never `firstFile`, which is v1-only); v1/hybrid pieces walk
+/// every intersecting file and sum bytes per resolved domain.
+pub fn canAcceptDownloadPiece(
+    el: anytype,
+    tc: *const types.TorrentContext,
+    piece_index: u32,
+    piece_size: usize,
+) bool {
+    if (comptime @hasField(@TypeOf(el.*), "disk_scheduler") and
+        @hasField(@TypeOf(el.*), "clock") and
+        @hasField(@TypeOf(el.*), "download_budget") and
+        @hasField(@TypeOf(tc.*), "session") and
+        @hasField(@TypeOf(tc.*), "shared_fds") and
+        @hasField(@TypeOf(tc.*), "shared_file_devices"))
+    {
+        const sess = tc.session orelse return true;
+        const layout = &sess.layout;
+        if (comptime @hasField(@TypeOf(layout.*), "version") and
+            @hasField(@TypeOf(layout.*), "files") and
+            @hasField(@TypeOf(layout.*), "piece_length") and
+            @hasDecl(@TypeOf(layout.*), "firstFile") and
+            @hasDecl(@TypeOf(layout.*), "v2FileOf"))
+        {
+            const now_ms = schedulerNowMs(el);
+            const limit = el.download_budget.limit;
+            var bytes_by_domain: [disk_scheduler.domain_slots]usize = @splat(0);
+            if (layout.version == .v2) {
+                const file_index = layout.v2FileOf(piece_index) catch return true;
+                const id = el.disk_scheduler.resolve(deviceForFile(el, tc, @intCast(file_index)), now_ms);
+                if (id != 0 and id < disk_scheduler.domain_slots) bytes_by_domain[id] +|= piece_size;
+            } else {
+                const piece_start = @as(u64, piece_index) * layout.piece_length;
+                const piece_end = piece_start + @as(u64, @intCast(piece_size));
+                var idx = layout.firstFile(piece_index);
+                while (idx < layout.files.len) : (idx += 1) {
+                    const file = layout.files[idx];
+                    if (file.torrent_offset >= piece_end) break;
+                    if (file.length == 0) continue;
+                    const lo = @max(piece_start, file.torrent_offset);
+                    const hi = @min(piece_end, file.torrent_offset + file.length);
+                    if (lo >= hi) continue;
+                    const bytes: usize = @intCast(hi - lo);
+                    const id = el.disk_scheduler.resolve(deviceForFile(el, tc, @intCast(idx)), now_ms);
+                    if (id != 0 and id < disk_scheduler.domain_slots) bytes_by_domain[id] +|= bytes;
+                }
+            }
+            for (1..disk_scheduler.domain_slots) |i| {
+                if (bytes_by_domain[i] == 0) continue;
+                if (!el.disk_scheduler.canAcceptDownload(@intCast(i), bytes_by_domain[i], limit)) return false;
+            }
+        }
+    }
+    return true;
+}
+
 fn deviceAtIndex(el: anytype, tc: *const types.TorrentContext, index: usize) ?StorageDevice {
     if (index < tc.shared_file_devices.len) return tc.shared_file_devices[index];
     const fd = tc.shared_fds[index];

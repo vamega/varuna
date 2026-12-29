@@ -495,19 +495,15 @@ fn clippedWindowInfo(
     }
 }
 
-fn probeClippedSpans(
+fn probeWindowCounts(
     self: anytype,
-    tc: *const TorrentContext,
-    piece_index: u32,
-    window: SeedWindow,
+    info: *const ClippedWindowInfo,
     lane: disk_scheduler.Lane,
+    now_ms: i64,
 ) bool {
     if (comptime !@hasField(@TypeOf(self.*), "disk_scheduler")) return true;
     const scheduler = &self.disk_scheduler;
     if (!scheduler.enabled) return true;
-    const now_ms = seedSchedulerNowMs(self);
-    var info: ClippedWindowInfo = .{};
-    clippedWindowInfo(self, tc, piece_index, window, now_ms, &info);
     var ok = true;
     for (1..disk_scheduler.domain_slots) |i| {
         if (info.counts[i] == 0) continue;
@@ -569,12 +565,17 @@ fn hasUploadRoom(self: anytype, slot: u16, request: BlockRequest) bool {
                                 var info: ClippedWindowInfo = .{};
                                 clippedWindowInfo(self, tc, request.piece_index, window, now_ms, &info);
                                 const lane = if (self.disk_scheduler.enabled) info.lane else .fast_read;
-                                if (!probeClippedSpans(self, tc, request.piece_index, window, lane)) return false;
-                                if (lane == .slow_read and
-                                    slowReadReserveExceeded(&self.piece_buffer_pool, window.len))
-                                {
-                                    self.piece_buffer_pool.deferrals +|= 1;
-                                    return false;
+                                if (!probeWindowCounts(self, &info, lane, now_ms)) return false;
+                                if (lane == .slow_read and slowReadReserveExceeded(&self.piece_buffer_pool, window.len)) {
+                                    while (slowReadReserveExceeded(&self.piece_buffer_pool, window.len)) {
+                                        if (!self.seed_cache.evictOneUnreferenced(self)) break;
+                                    }
+                                    if (self.piece_buffer_pool.live_bytes > 0 and
+                                        slowReadReserveExceeded(&self.piece_buffer_pool, window.len))
+                                    {
+                                        self.piece_buffer_pool.deferrals +|= 1;
+                                        return false;
+                                    }
                                 }
                             }
                         }
