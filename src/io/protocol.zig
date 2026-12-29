@@ -666,19 +666,16 @@ fn maybeSendInterested(self: anytype, slot: u16, tc: *const TorrentContext) void
     const has_useful = blk: {
         if (our) |cp| {
             // Any bit set in peer.availability that is not set in cp.
-            const n = @min(avail.bits.len, cp.bits.len);
-            var i: usize = 0;
-            while (i < n) : (i += 1) {
-                if (avail.bits[i] & ~cp.bits[i] != 0) break :blk true;
-            }
-            // Trailing peer bytes beyond cp: any set bit is useful.
-            while (i < avail.bits.len) : (i += 1) {
-                if (avail.bits[i] != 0) break :blk true;
-            }
-            break :blk false;
+            break :blk avail.hasDifference(cp.*);
         }
         // No local bitfield context: assume any availability is useful.
-        for (avail.bits) |b| if (b != 0) break :blk true;
+        var i: usize = 0;
+        while (i + 8 <= avail.bits.len) : (i += 8) {
+            if (std.mem.readInt(u64, avail.bits[i..][0..8], .little) != 0) break :blk true;
+        }
+        while (i < avail.bits.len) : (i += 1) {
+            if (avail.bits[i] != 0) break :blk true;
+        }
         break :blk false;
     };
     if (!has_useful) return;
