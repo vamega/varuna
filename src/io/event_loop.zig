@@ -232,6 +232,8 @@ pub fn EventLoopOf(comptime IO: type) type {
             /// The hasher has the bytes, because the piece is unchecked.
             is_checking: bool = false,
             slot_generation: u16,
+            /// `TorrentContext.seed_cache_generation` when this read started.
+            cache_generation: u32 = 0,
         };
 
         const ReadFollower = struct {
@@ -1428,6 +1430,16 @@ pub fn EventLoopOf(comptime IO: type) type {
             }
         }
 
+        /// Invalidate cached seed pieces of `torrent_id` and advance its
+        /// generation so in-flight reads that started earlier cannot repopulate
+        /// the cache with stale bytes.
+        pub fn invalidateSeedCacheForTorrent(self: *Self, torrent_id: TorrentId) void {
+            if (self.getTorrentContext(torrent_id)) |tc| {
+                tc.seed_cache_generation +%= 1;
+            }
+            self.seed_cache.dropForTorrent(self, torrent_id);
+        }
+
         /// Remove a torrent context, disconnect all its peers, and drop what they
         /// downloaded of unfinished pieces. Reads, writes and hashes that are
         /// running end later; they find no torrent then, because its id is never
@@ -1479,7 +1491,7 @@ pub fn EventLoopOf(comptime IO: type) type {
                 tc.peer_candidates = .{};
                 self.unregisterTorrentHashes(tc.info_hash, tc.info_hash_v2);
             }
-            self.seed_cache.dropForTorrent(self, torrent_id);
+            self.invalidateSeedCacheForTorrent(torrent_id);
             if (self.getTorrentContext(torrent_id) == null) return;
             self.torrents.items[torrentIndex(torrent_id)] = null;
             self.removeActiveTorrentId(torrent_id);

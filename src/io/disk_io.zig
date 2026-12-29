@@ -179,6 +179,9 @@ pub fn failTorrent(el: anytype, torrent_id: TorrentId, failure: Failure) void {
     const tc = el.getTorrentContext(torrent_id) orelse return;
     if (tc.disk.failure != null) return;
     tc.disk.failure = failure;
+    if (@hasDecl(@TypeOf(el.*), "invalidateSeedCacheForTorrent")) {
+        el.invalidateSeedCacheForTorrent(torrent_id);
+    }
 }
 
 /// Write a verified piece to disk, then mark it complete or, if that fails,
@@ -284,9 +287,16 @@ fn finishWriteSpan(el: anytype, write_id: u32, ok: bool) void {
     else
         el.download_pool.releasePayload(el.allocator, done.buf);
 
-    const pt = tc.piece_tracker orelse return;
     if (done.write_failed) return peer_policy.releaseArrived(el, done.torrent_id, done.piece_index);
 
+    // The piece's bytes on disk have just been replaced. Drop any cached copy
+    // and invalidate older in-flight seed reads so they cannot repopulate it.
+    tc.seed_cache_generation +%= 1;
+    if (@hasField(@TypeOf(el.*), "seed_cache")) {
+        el.seed_cache.dropPiece(el, .{ .torrent_id = done.torrent_id, .piece_index = done.piece_index });
+    }
+
+    const pt = tc.piece_tracker orelse return;
     const sess = tc.session orelse return;
     if (done.piece_index >= sess.pieceCount()) return;
     const piece_length = sess.layout.pieceSize(done.piece_index) catch 0;

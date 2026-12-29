@@ -366,4 +366,10 @@ pub const TorrentContext = struct {
 
     /// Set when this torrent's storage is failing; see `disk_io.zig`.
     disk: disk_failure.Health = .{},
+
+    /// Bumped whenever cached seed pieces for this torrent may be stale (live
+    /// recheck, disk failure, piece replacement, removal). In-flight piece
+    /// reads carry the generation they started with and never populate the
+    /// cache after it moved.
+    seed_cache_generation: u32 = 0,
 };

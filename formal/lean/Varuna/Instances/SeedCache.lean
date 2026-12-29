@@ -10,10 +10,15 @@ for **arbitrary** buffer counts `N`, **arbitrary heterogeneous buffer sizes**
 unbounded `queued_responses`, `read_followers` fan-out, `pending_reads`,
 `hasher` jobs, `vectored_sends`, `removeTorrent`, and Phase 2→3 shutdown drain.
 
-The cache is generalized from a single slot to a bounded associative LRU list
-of `CacheEntry` values, preserving unique live keys and exact per-buffer
-reference conservation across cache, queued responses, hasher jobs, kernel
-disk reads and socket sends.
+The cache is generalized from a single slot to an associative list of
+`CacheEntry` values, preserving unique live keys, unique live cache buffers,
+and exact per-buffer reference conservation across cache, queued responses,
+hasher jobs, kernel disk reads and socket sends. The hasher can either install
+(`finishHashToCache`) or drop (`finishHashFail`) an unchecked piece, and the
+anti-deadlock proof follows the actual `evictOneUnreferenced` eligibility rule
+(`refCount = 1`) until `liveBytes < liveLimit`.
+The concrete 16-slot cap, byte budget, and LRU timestamp ordering are
+implementation policy outside this unbounded-`N` refcount model.
 -/
 
 namespace Varuna.Instances.SeedCache
@@ -98,6 +103,48 @@ theorem countIn_append_cons {α : Type} (xs ys : List α) (x : α) (f : α → B
   simp only [countIn_append, countIn_cons]
   omega
 
+theorem countIn_eq_zero_of_forall_ne {α : Type} (xs : List α) (f : α → BufId) (b : BufId)
+    (h : ∀ x ∈ xs, f x ≠ b) : countIn xs f b = 0 := by
+  induction xs with
+  | nil => rfl
+  | cons x xs ih =>
+    rw [countIn_cons]
+    have hx := h x (List.mem_cons_self ..)
+    have htail : ∀ y ∈ xs, f y ≠ b := fun y hy => h y (List.mem_cons_of_mem x hy)
+    have hx0 : (if f x = b then 1 else 0) = 0 := by simp [hx]
+    rw [hx0, ih htail]
+
+theorem countIn_eq_one_of_mem_nodup_map {α : Type} (xs : List α) (f : α → BufId) (x : α)
+    (hx : x ∈ xs) (hNodup : (xs.map f).Nodup) : countIn xs f (f x) = 1 := by
+  induction xs with
+  | nil => simp at hx
+  | cons head tail ih =>
+    simp only [List.map_cons, List.nodup_cons] at hNodup
+    rcases hNodup with ⟨hheadNot, htailNodup⟩
+    rcases List.mem_cons.mp hx with hxy | hmem
+    · rw [← hxy]
+      rw [countIn_cons]
+      have hheadNot' : f x ∉ tail.map f := by
+        rwa [← hxy] at hheadNot
+      have hzero : countIn tail f (f x) = 0 := by
+        apply countIn_eq_zero_of_forall_ne
+        intro z hz
+        have hmemmap : f z ∈ tail.map f := List.mem_map.mpr ⟨z, hz, rfl⟩
+        intro hEq
+        apply hheadNot'
+        rw [hEq] at hmemmap
+        exact hmemmap
+      simp [hzero]
+    · have ihv := ih hmem htailNodup
+      rw [countIn_cons]
+      have hheadNe : f head ≠ f x := by
+        intro hEq
+        apply hheadNot
+        have hmemmap : f x ∈ tail.map f := List.mem_map.mpr ⟨x, hmem, rfl⟩
+        rw [← hEq] at hmemmap
+        exact hmemmap
+      simp [hheadNe, ihv]
+
 structure SeedState where
   pool         : RefPool BufId
   liveLimit    : Nat
@@ -119,11 +166,12 @@ def SeedState.initial (bufs : List BufId) (size : BufId → Nat) (liveLimit : Na
   shuttingDown := false
 
 /-- Exact conservation invariant across all reference holders:
-    - Caller refs: `cache` (unique keys only) + `queued` + `hasher`
+    - Caller refs: `cache` (unique keys and unique buffers) + `queued` + `hasher`
     - Kernel loan refs: `reads` (disk read CQEs) + `sends` (socket sendmsg CQEs) -/
 def SeedState.inv (s : SeedState) : Prop :=
   s.pool.inv ∧
   (s.cache.map cacheKey).Nodup ∧
+  (s.cache.map (fun e : CacheEntry => e.buf)).Nodup ∧
   (∀ b, s.pool.callerRefs b =
     countIn s.cache (·.buf) b + countIn s.queued (·.buf) b + countIn s.hasher (·.buf) b) ∧
   (∀ b, s.pool.loanRefs b =
@@ -137,7 +185,8 @@ instance : LoanHolder SeedState BufId where
 theorem SeedState.initial_inv (bufs : List BufId) (hNodup : bufs.Nodup)
     (size : BufId → Nat) (liveLimit : Nat) :
     (SeedState.initial bufs size liveLimit).inv := by
-  refine ⟨RefPool.empty_inv bufs hNodup size, by simp [SeedState.initial], ?_, ?_⟩
+  refine ⟨RefPool.empty_inv bufs hNodup size, by simp [SeedState.initial],
+    by simp [SeedState.initial], ?_, ?_⟩
   · intro b; simp [SeedState.initial, RefPool.empty, countIn]
   · intro b; simp [SeedState.initial, RefPool.empty, countIn]
 
@@ -355,6 +404,63 @@ theorem nodup_map_split_fst {β : Type} (t : TorrentId) (cs : List CacheEntry)
       rcases List.mem_map.mp hmem with ⟨y, hy, hyf⟩
       exact List.mem_map.mpr ⟨y, mem_split_fst t xs y hy, hyf⟩
 
+/-- State after removing one cached entry (actual code path shared by explicit
+    eviction and eligible `evictOneUnreferenced` eviction). -/
+def evictCacheEntryState (s : SeedState) (e : CacheEntry) (before after : List CacheEntry) : SeedState :=
+  { s with
+    pool := s.pool.releaseCaller e.buf
+    cache := before ++ after }
+
+theorem evictCacheEntryState_preserves_inv (s : SeedState) (e : CacheEntry)
+    (before after : List CacheEntry) (hInv : s.inv)
+    (hCache : s.cache = before ++ e :: after) :
+    (evictCacheEntryState s e before after).inv := by
+  rcases hInv with ⟨hPool, hNodup, hNodupBufs, hCal, hLoan⟩
+  have hPos : s.pool.callerRefs e.buf ≥ 1 := by
+    have hb := hCal e.buf
+    rw [hCache] at hb
+    have hcnt : countIn (before ++ e :: after) (fun c : CacheEntry => c.buf) e.buf ≥ 1 := by
+      rw [countIn_append_cons]
+      simp
+    omega
+  have hP' := s.pool.releaseCaller_preserves_inv hPool e.buf hPos
+  have hNodup' : ((before ++ after).map cacheKey).Nodup := by
+    have hc := hNodup
+    rw [hCache] at hc
+    have h0 : (before.map cacheKey ++ cacheKey e :: after.map cacheKey).Nodup := by
+      simpa [List.map_append, List.map_cons] using hc
+    have h1 := nodup_remove_mid (before.map cacheKey) (cacheKey e) (after.map cacheKey) h0
+    simpa [List.map_append] using h1
+  have hNodupBufs' : ((before ++ after).map (fun c : CacheEntry => c.buf)).Nodup := by
+    have hb := hNodupBufs
+    rw [hCache] at hb
+    have h0 : (before.map (fun c : CacheEntry => c.buf) ++
+        e.buf :: after.map (fun c : CacheEntry => c.buf)).Nodup := by
+      simpa [List.map_append, List.map_cons] using hb
+    have h1 := nodup_remove_mid (before.map (fun c : CacheEntry => c.buf)) e.buf
+      (after.map (fun c : CacheEntry => c.buf)) h0
+    simpa [List.map_append] using h1
+  have hCountBA : ∀ x,
+      countIn s.cache (fun c : CacheEntry => c.buf) x =
+        countIn (before ++ after) (fun c : CacheEntry => c.buf) x +
+          (if e.buf = x then 1 else 0) := by
+    intro x
+    rw [hCache]
+    simpa using countIn_append_cons before after e (fun c : CacheEntry => c.buf) x
+  refine ⟨hP', hNodup', hNodupBufs', ?_, ?_⟩
+  · intro x
+    dsimp only [evictCacheEntryState]
+    rw [releaseCaller_callerRefs]
+    have hx := hCal x
+    rw [hCountBA x] at hx
+    by_cases hEq : e.buf = x
+    · simp only [hEq, ↓reduceIte] at hx ⊢; omega
+    · simp only [hEq, ↓reduceIte] at hx ⊢; omega
+  · intro x
+    dsimp only [evictCacheEntryState]
+    rw [releaseCaller_loanRefs]
+    exact hLoan x
+
 /-- Full transition relation for the refcounted seed cache (unbounded `N`, arbitrary
     heterogeneous buffer sizes, unbounded `read_followers`, `queued_responses`, `sends`). -/
 inductive SeedStep : SeedState → SeedState → Prop where
@@ -377,6 +483,32 @@ inductive SeedStep : SeedState → SeedState → Prop where
         reads := rs
         hasher := ⟨r.buf, r.torrent, r.piece, r.followers⟩ :: s.hasher }
 
+  /-- `finishHashToCache`: an unchecked piece's hasher job succeeds and installs
+      the buffer into the cache (its hasher caller reference becomes the cache
+      reference) while queuing all `j.followers` responses. -/
+  | finishHashToCache (s : SeedState) (j : HashJob) (hs : List HashJob)
+      (cs evicted : List CacheEntry)
+      (hHash : s.hasher = j :: hs)
+      (hCount : ∀ b, countIn s.cache (·.buf) b =
+        countIn cs (·.buf) b + countIn evicted (·.buf) b)
+      (hNodupCs : (cs.map cacheKey).Nodup)
+      (hNodupBufsCs : (cs.map (fun e : CacheEntry => e.buf)).Nodup)
+      (hNotIn : ∀ e ∈ cs, cacheKey e ≠ (j.torrent, j.piece))
+      (hNotInBuf : ∀ e ∈ cs, e.buf ≠ j.buf) :
+      SeedStep s { s with
+        pool := retainCallerN (releaseCacheList s.pool evicted) j.buf j.followers
+        cache := ⟨j.torrent, j.piece, j.buf⟩ :: cs
+        queued := List.replicate j.followers ⟨j.buf, j.torrent⟩ ++ s.queued
+        hasher := hs }
+
+  /-- `finishHashFail`: an unchecked piece's hasher job fails, releasing its
+      caller reference and dropping the buffer. -/
+  | finishHashFail (s : SeedState) (j : HashJob) (hs : List HashJob)
+      (hHash : s.hasher = j :: hs) :
+      SeedStep s { s with
+        pool := s.pool.releaseCaller j.buf
+        hasher := hs }
+
   /-- `finishReadDirectToCache`: note this intentionally allows `shuttingDown = true`
       (matching ReadSpan callbacks during Phase 2 CQE drain!). Evicts a subset of cached
       entries (including any entry with the same key), releases their cache references,
@@ -387,7 +519,9 @@ inductive SeedStep : SeedState → SeedState → Prop where
       (hCount : ∀ b, countIn s.cache (·.buf) b =
         countIn cs (·.buf) b + countIn evicted (·.buf) b)
       (hNodupCs : (cs.map cacheKey).Nodup)
-      (hNotIn : ∀ e ∈ cs, cacheKey e ≠ (r.torrent, r.piece)) :
+      (hNodupBufsCs : (cs.map (fun e : CacheEntry => e.buf)).Nodup)
+      (hNotIn : ∀ e ∈ cs, cacheKey e ≠ (r.torrent, r.piece))
+      (hNotInBuf : ∀ e ∈ cs, e.buf ≠ r.buf) :
       SeedStep s { s with
         pool := (retainCallerN ((releaseCacheList s.pool evicted).retainCaller r.buf) r.buf r.followers).releaseLoan r.buf
         cache := ⟨r.torrent, r.piece, r.buf⟩ :: cs
@@ -404,9 +538,7 @@ inductive SeedStep : SeedState → SeedState → Prop where
   /-- `evictCacheEntry`: drops one cached entry and releases its single cache reference. -/
   | evictCacheEntry (s : SeedState) (e : CacheEntry) (before after : List CacheEntry)
       (hCache : s.cache = before ++ e :: after) :
-      SeedStep s { s with
-        pool := s.pool.releaseCaller e.buf
-        cache := before ++ after }
+      SeedStep s (evictCacheEntryState s e before after)
 
   /-- `flushQueuedToSend`: moves one queued response into a kernel `sendmsg` loan. -/
   | flushQueuedToSend (s : SeedState) (q : QueuedResp) (qs : List QueuedResp)
@@ -462,12 +594,13 @@ def dropAllCache (s : SeedState) : SeedState :=
 
 theorem dropAllCache_preserves_inv (s : SeedState) (hInv : s.inv) :
     (dropAllCache s).inv := by
-  rcases hInv with ⟨hPool, hNodup, hCal, hLoan⟩
+  rcases hInv with ⟨hPool, hNodup, hNodupBufs, hCal, hLoan⟩
   have hBound : ∀ b, s.pool.callerRefs b ≥ countIn s.cache (fun e : CacheEntry => e.buf) b := by
     intro b; have := hCal b; omega
   rcases releaseList_preserves_inv (fun e : CacheEntry => e.buf) s.pool s.cache hPool hBound with
     ⟨hP', hCal', hLoan'⟩
-  refine ⟨hP', ?_, ?_, ?_⟩
+  refine ⟨hP', ?_, ?_, ?_, ?_⟩
+  · simp [dropAllCache]
   · simp [dropAllCache]
   · intro b
     dsimp only [dropAllCache]
@@ -486,8 +619,8 @@ theorem seed_step_preserves_inv {s s' : SeedState} (hInv : s.inv) (hStep : SeedS
     s'.inv := by
   cases hStep with
   | startRead b t pc fol _ _ hMem hDead =>
-    rcases hInv with ⟨hPool, hNodup, hCal, hLoan⟩
-    refine ⟨allocLoan_preserves_inv s.pool hPool b hMem hDead, hNodup, ?_, ?_⟩
+    rcases hInv with ⟨hPool, hNodup, hNodupBufs, hCal, hLoan⟩
+    refine ⟨allocLoan_preserves_inv s.pool hPool b hMem hDead, hNodup, hNodupBufs, ?_, ?_⟩
     · intro x; exact hCal x
     · intro x
       have hx := hLoan x
@@ -503,13 +636,13 @@ theorem seed_step_preserves_inv {s s' : SeedState} (hInv : s.inv) (hStep : SeedS
       · have hNe : b ≠ x := Ne.symm hEq
         simp only [hEq, hNe, ↓reduceIte]; omega
   | finishReadToHasher r rs _ hReads =>
-    rcases hInv with ⟨hPool, hNodup, hCal, hLoan⟩
+    rcases hInv with ⟨hPool, hNodup, hNodupBufs, hCal, hLoan⟩
     have hLPos : s.pool.loanRefs r.buf ≥ 1 := by
       have := hLoan r.buf; rw [hReads, countIn_cons] at this; simp at this; omega
     have hLive : s.pool.alive r.buf = true := s.pool.no_uaf_while_lent hPool r.buf hLPos
     have hP1 := s.pool.retainCaller_preserves_inv hPool r.buf hLive
     have hP2 := (s.pool.retainCaller r.buf).releaseLoan_preserves_inv hP1 r.buf hLPos
-    refine ⟨hP2, hNodup, ?_, ?_⟩
+    refine ⟨hP2, hNodup, hNodupBufs, ?_, ?_⟩
     · intro x
       rw [releaseLoan_callerRefs]
       have hx := hCal x
@@ -523,8 +656,93 @@ theorem seed_step_preserves_inv {s s' : SeedState} (hInv : s.inv) (hStep : SeedS
       rw [hReads, countIn_cons] at hx
       simp only [RefPool.retainCaller]
       omega
-  | finishReadDirectToCache r rs cs evicted hReads hCount hNodupCs hNotIn =>
-    rcases hInv with ⟨hPool, hNodup, hCal, hLoan⟩
+  | finishHashToCache j hs cs evicted hHash hCount hNodupCs hNodupBufsCs hNotIn hNotInBuf =>
+    rcases hInv with ⟨hPool, hNodup, hNodupBufs, hCal, hLoan⟩
+    have hBoundEv : ∀ b, s.pool.callerRefs b ≥ countIn evicted (fun e : CacheEntry => e.buf) b := by
+      intro b
+      have hb := hCal b
+      rw [hCount b] at hb
+      omega
+    rcases releaseList_preserves_inv (fun e : CacheEntry => e.buf) s.pool evicted hPool hBoundEv with
+      ⟨hP1, hCal1, hLoan1⟩
+    have hCalP1 : ∀ b, (releaseList (fun e : CacheEntry => e.buf) s.pool evicted).callerRefs b =
+        countIn cs (fun e : CacheEntry => e.buf) b +
+          countIn s.queued (fun q : QueuedResp => q.buf) b +
+          countIn s.hasher (fun j0 : HashJob => j0.buf) b := by
+      intro b
+      rw [hCal1 b, hCal b, hCount b]
+      omega
+    have hCP : (releaseList (fun e : CacheEntry => e.buf) s.pool evicted).callerRefs j.buf ≥ 1 := by
+      have hc := hCalP1 j.buf
+      rw [hHash] at hc
+      have hpos : countIn (j :: hs) (fun j0 : HashJob => j0.buf) j.buf ≥ 1 := by
+        rw [countIn_cons]
+        simp
+      omega
+    have hLive : (releaseList (fun e : CacheEntry => e.buf) s.pool evicted).alive j.buf = true := by
+      have hRc : (releaseList (fun e : CacheEntry => e.buf) s.pool evicted).refCount j.buf > 0 := by
+        have := hP1.2.2.1 j.buf
+        omega
+      exact (hP1.2.1 j.buf).mpr hRc
+    rcases retainCallerN_preserves_inv (releaseList (fun e : CacheEntry => e.buf) s.pool evicted) hP1 j.buf hLive j.followers with
+      ⟨hP3, _, hCal3, hLoan3⟩
+    refine ⟨hP3, ?_, ?_, ?_, ?_⟩
+    · have hNewNotMem : (j.torrent, j.piece) ∉ cs.map cacheKey := by
+        intro hmem
+        rcases List.mem_map.mp hmem with ⟨e, he, hkey⟩
+        exact (hNotIn e he) hkey
+      simp only [List.map_cons, cacheKey, List.nodup_cons]
+      exact ⟨hNewNotMem, hNodupCs⟩
+    · have hNewBufNotMem : j.buf ∉ cs.map (fun e : CacheEntry => e.buf) := by
+        intro hmem
+        rcases List.mem_map.mp hmem with ⟨e, he, hbuf⟩
+        exact (hNotInBuf e he) hbuf
+      simp only [List.map_cons, List.nodup_cons]
+      exact ⟨hNewBufNotMem, hNodupBufsCs⟩
+    · intro x
+      dsimp only
+      change (retainCallerN (releaseList (fun e : CacheEntry => e.buf) s.pool evicted) j.buf j.followers).callerRefs x = _
+      rw [hCal3 x]
+      have hx := hCalP1 x
+      rw [hHash] at hx
+      simp only [countIn_cons, countIn_replicate, countIn_append] at hx ⊢
+      by_cases hEq : x = j.buf
+      · subst hEq
+        simp only [↓reduceIte] at hx ⊢
+        omega
+      · have hNe : j.buf ≠ x := Ne.symm hEq
+        simp only [hEq, hNe, ↓reduceIte] at hx ⊢
+        omega
+    · intro x
+      dsimp only
+      change (retainCallerN (releaseList (fun e : CacheEntry => e.buf) s.pool evicted) j.buf j.followers).loanRefs x = _
+      rw [hLoan3 x]
+      have hLoanFinal : (releaseList (fun e : CacheEntry => e.buf) s.pool evicted).loanRefs x = s.pool.loanRefs x :=
+        hLoan1 x
+      rw [hLoanFinal]
+      exact hLoan x
+  | finishHashFail j hs hHash =>
+    rcases hInv with ⟨hPool, hNodup, hNodupBufs, hCal, hLoan⟩
+    have hCPos : s.pool.callerRefs j.buf ≥ 1 := by
+      have hc := hCal j.buf
+      rw [hHash, countIn_cons] at hc
+      simp at hc
+      omega
+    refine ⟨s.pool.releaseCaller_preserves_inv hPool j.buf hCPos, hNodup, hNodupBufs, ?_, ?_⟩
+    · intro x
+      dsimp only
+      rw [releaseCaller_callerRefs]
+      have hx := hCal x
+      rw [hHash, countIn_cons] at hx
+      by_cases hEq : j.buf = x
+      · simp only [hEq, ↓reduceIte] at hx ⊢; omega
+      · simp only [hEq, ↓reduceIte] at hx ⊢; omega
+    · intro x
+      dsimp only
+      rw [releaseCaller_loanRefs]
+      exact hLoan x
+  | finishReadDirectToCache r rs cs evicted hReads hCount hNodupCs hNodupBufsCs hNotIn hNotInBuf =>
+    rcases hInv with ⟨hPool, hNodup, hNodupBufs, hCal, hLoan⟩
     have hBoundEv : ∀ b, s.pool.callerRefs b ≥ countIn evicted (fun e : CacheEntry => e.buf) b := by
       intro b
       have hb := hCal b
@@ -557,13 +775,19 @@ theorem seed_step_preserves_inv {s s' : SeedState} (hInv : s.inv) (hStep : SeedS
       rw [hLoan3 r.buf]
       exact hLPos
     have hP4 := RefPool.releaseLoan_preserves_inv _ hP3 r.buf hLPos3
-    refine ⟨hP4, ?_, ?_, ?_⟩
+    refine ⟨hP4, ?_, ?_, ?_, ?_⟩
     · have hNewNotMem : (r.torrent, r.piece) ∉ cs.map cacheKey := by
         intro hmem
         rcases List.mem_map.mp hmem with ⟨e, he, hkey⟩
         exact (hNotIn e he) hkey
       simp only [List.map_cons, cacheKey, List.nodup_cons]
       exact ⟨hNewNotMem, hNodupCs⟩
+    · have hNewBufNotMem : r.buf ∉ cs.map (fun e : CacheEntry => e.buf) := by
+        intro hmem
+        rcases List.mem_map.mp hmem with ⟨e, he, hbuf⟩
+        exact (hNotInBuf e he) hbuf
+      simp only [List.map_cons, List.nodup_cons]
+      exact ⟨hNewBufNotMem, hNodupBufsCs⟩
     · intro x
       dsimp only
       rw [releaseLoan_callerRefs, hCal3 x]
@@ -590,7 +814,7 @@ theorem seed_step_preserves_inv {s s' : SeedState} (hInv : s.inv) (hStep : SeedS
       · simp [hEq] at hx ⊢; omega
       · simp [hEq] at hx ⊢; omega
   | queueCacheHit e hMem _ =>
-    rcases hInv with ⟨hPool, hNodup, hCal, hLoan⟩
+    rcases hInv with ⟨hPool, hNodup, hNodupBufs, hCal, hLoan⟩
     have hCountPos : countIn s.cache (fun c : CacheEntry => c.buf) e.buf ≥ 1 :=
       countIn_mem_ge_one s.cache (fun c : CacheEntry => c.buf) e hMem
     have hCPos : s.pool.callerRefs e.buf ≥ 1 := by
@@ -598,7 +822,7 @@ theorem seed_step_preserves_inv {s s' : SeedState} (hInv : s.inv) (hStep : SeedS
       omega
     have hLive : s.pool.alive e.buf = true :=
       (hPool.2.1 e.buf).mpr (by have := hPool.2.2.1 e.buf; omega)
-    refine ⟨s.pool.retainCaller_preserves_inv hPool e.buf hLive, hNodup, ?_, hLoan⟩
+    refine ⟨s.pool.retainCaller_preserves_inv hPool e.buf hLive, hNodup, hNodupBufs, ?_, hLoan⟩
     intro x
     have hx := hCal x
     simp only [RefPool.retainCaller, upd, countIn_cons]
@@ -606,51 +830,16 @@ theorem seed_step_preserves_inv {s s' : SeedState} (hInv : s.inv) (hStep : SeedS
     · subst hEq; simp only [↓reduceIte]; omega
     · have hNe : e.buf ≠ x := Ne.symm hEq; simp only [hEq, hNe, ↓reduceIte]; omega
   | evictCacheEntry e before after hCache =>
-    rcases hInv with ⟨hPool, hNodup, hCal, hLoan⟩
-    have hPos : s.pool.callerRefs e.buf ≥ 1 := by
-      have hb := hCal e.buf
-      rw [hCache] at hb
-      have hcnt : countIn (before ++ e :: after) (fun c : CacheEntry => c.buf) e.buf ≥ 1 := by
-        rw [countIn_append_cons]
-        simp
-      omega
-    have hP' := s.pool.releaseCaller_preserves_inv hPool e.buf hPos
-    have hNodup' : ((before ++ after).map cacheKey).Nodup := by
-      have hc := hNodup
-      rw [hCache] at hc
-      have h0 : (before.map cacheKey ++ cacheKey e :: after.map cacheKey).Nodup := by
-        simpa [List.map_append, List.map_cons] using hc
-      have h1 := nodup_remove_mid (before.map cacheKey) (cacheKey e) (after.map cacheKey) h0
-      simpa [List.map_append] using h1
-    have hCountBA : ∀ x,
-        countIn s.cache (fun c : CacheEntry => c.buf) x =
-          countIn (before ++ after) (fun c : CacheEntry => c.buf) x +
-            (if e.buf = x then 1 else 0) := by
-      intro x
-      rw [hCache]
-      simpa using countIn_append_cons before after e (fun c : CacheEntry => c.buf) x
-    refine ⟨hP', hNodup', ?_, ?_⟩
-    · intro x
-      dsimp only
-      rw [releaseCaller_callerRefs]
-      have hx := hCal x
-      rw [hCountBA x] at hx
-      by_cases hEq : e.buf = x
-      · simp only [hEq, ↓reduceIte] at hx ⊢; omega
-      · simp only [hEq, ↓reduceIte] at hx ⊢; omega
-    · intro x
-      dsimp only
-      rw [releaseCaller_loanRefs]
-      exact hLoan x
+    exact evictCacheEntryState_preserves_inv s e before after hInv hCache
   | flushQueuedToSend q qs hQ =>
-    rcases hInv with ⟨hPool, hNodup, hCal, hLoan⟩
+    rcases hInv with ⟨hPool, hNodup, hNodupBufs, hCal, hLoan⟩
     have hCPos : s.pool.callerRefs q.buf ≥ 1 := by
       have := hCal q.buf; rw [hQ, countIn_cons] at this; simp at this; omega
     have hLive : s.pool.alive q.buf = true :=
       (hPool.2.1 q.buf).mpr (by have := hPool.2.2.1 q.buf; omega)
     have hP1 := s.pool.retainLoan_preserves_inv hPool q.buf hLive
     have hP2 := (s.pool.retainLoan q.buf).releaseCaller_preserves_inv hP1 q.buf hCPos
-    refine ⟨hP2, hNodup, ?_, ?_⟩
+    refine ⟨hP2, hNodup, hNodupBufs, ?_, ?_⟩
     · intro x
       rw [releaseCaller_callerRefs]
       have hx := hCal x; rw [hQ, countIn_cons] at hx
@@ -663,27 +852,27 @@ theorem seed_step_preserves_inv {s s' : SeedState} (hInv : s.inv) (hStep : SeedS
       · subst hEq; simp only [↓reduceIte]; omega
       · have hNe : q.buf ≠ x := Ne.symm hEq; simp only [hEq, hNe, ↓reduceIte]; omega
   | dropStaleQueued q qs hQ =>
-    rcases hInv with ⟨hPool, hNodup, hCal, hLoan⟩
+    rcases hInv with ⟨hPool, hNodup, hNodupBufs, hCal, hLoan⟩
     have hCPos : s.pool.callerRefs q.buf ≥ 1 := by
       have := hCal q.buf; rw [hQ, countIn_cons] at this; simp at this; omega
-    refine ⟨s.pool.releaseCaller_preserves_inv hPool q.buf hCPos, hNodup, ?_, ?_⟩
+    refine ⟨s.pool.releaseCaller_preserves_inv hPool q.buf hCPos, hNodup, hNodupBufs, ?_, ?_⟩
     · intro x
       dsimp only
       rw [releaseCaller_callerRefs]
       have hx := hCal x; rw [hQ, countIn_cons] at hx; omega
     · intro x; dsimp only; rw [releaseCaller_loanRefs]; exact hLoan x
   | finishSend op ops hS =>
-    rcases hInv with ⟨hPool, hNodup, hCal, hLoan⟩
+    rcases hInv with ⟨hPool, hNodup, hNodupBufs, hCal, hLoan⟩
     have hLPos : s.pool.loanRefs op.buf ≥ 1 := by
       have := hLoan op.buf; rw [hS, countIn_cons] at this; simp at this; omega
-    refine ⟨s.pool.releaseLoan_preserves_inv hPool op.buf hLPos, hNodup, ?_, ?_⟩
+    refine ⟨s.pool.releaseLoan_preserves_inv hPool op.buf hLPos, hNodup, hNodupBufs, ?_, ?_⟩
     · intro x; dsimp only; rw [releaseLoan_callerRefs]; exact hCal x
     · intro x
       dsimp only
       rw [releaseLoan_loanRefs]
       have hx := hLoan x; rw [hS, countIn_cons] at hx; omega
   | removeTorrent t keep drop hSplit =>
-    rcases hInv with ⟨hPool, hNodup, hCal, hLoan⟩
+    rcases hInv with ⟨hPool, hNodup, hNodupBufs, hCal, hLoan⟩
     have hSplitCount : ∀ b, countIn s.cache (fun c : CacheEntry => c.buf) b =
         countIn keep (fun c : CacheEntry => c.buf) b + countIn drop (fun c : CacheEntry => c.buf) b := by
       intro b
@@ -701,7 +890,11 @@ theorem seed_step_preserves_inv {s s' : SeedState} (hInv : s.inv) (hStep : SeedS
       have hnd := nodup_map_split_fst t s.cache cacheKey hNodup
       rw [hSplit] at hnd
       exact hnd
-    refine ⟨hP', hNodupKeep, ?_, ?_⟩
+    have hNodupBufsKeep : (keep.map (fun c : CacheEntry => c.buf)).Nodup := by
+      have hnd := nodup_map_split_fst t s.cache (fun c : CacheEntry => c.buf) hNodupBufs
+      rw [hSplit] at hnd
+      exact hnd
+    refine ⟨hP', hNodupKeep, hNodupBufsKeep, ?_, ?_⟩
     · intro x
       dsimp only
       change (releaseList (fun c : CacheEntry => c.buf) s.pool drop).callerRefs x = _
@@ -715,7 +908,7 @@ theorem seed_step_preserves_inv {s s' : SeedState} (hInv : s.inv) (hStep : SeedS
   | beginShutdown =>
     exact hInv
   | shutdownPhase3 _ hNoReads hNoHash hNoSends =>
-    rcases hInv with ⟨hPool, hNodup, hCal, hLoan⟩
+    rcases hInv with ⟨hPool, hNodup, hNodupBufs, hCal, hLoan⟩
     have hBoundCache : ∀ b, s.pool.callerRefs b ≥ countIn s.cache (fun e : CacheEntry => e.buf) b := by
       intro b; have := hCal b; omega
     rcases releaseList_preserves_inv (fun e : CacheEntry => e.buf) s.pool s.cache hPool hBoundCache with
@@ -735,7 +928,7 @@ theorem seed_step_preserves_inv {s s' : SeedState} (hInv : s.inv) (hStep : SeedS
       intro b; rw [hP1Cal b]; omega
     rcases releaseList_preserves_inv (fun q : QueuedResp => q.buf)
         (releaseCacheList s.pool s.cache) s.queued hP1 hBoundQ with ⟨hP2, hCal2, hLoan2⟩
-    refine ⟨hP2, by simp, ?_, ?_⟩
+    refine ⟨hP2, by simp, by simp, ?_, ?_⟩
     · intro b
       change (releaseList (fun q : QueuedResp => q.buf) (releaseCacheList s.pool s.cache) s.queued).callerRefs b = _
       rw [hCal2 b, hP1Cal b, Nat.sub_self]
@@ -757,7 +950,7 @@ theorem seed_cache_no_upload_room_deadlock (s : SeedState) (hInv : s.inv)
     (hC : s.cache = []) (hQ : s.queued = []) (hR : s.reads = [])
     (hH : s.hasher = []) (hS : s.sends = []) :
     (∀ b, s.pool.alive b = false) ∧ s.pool.liveBytes = 0 ∧ s.pool.liveBytes < s.liveLimit := by
-  rcases hInv with ⟨hPool, _, hCal, hLoan⟩
+  rcases hInv with ⟨hPool, _, _, hCal, hLoan⟩
   have hCaller0 : ∀ b, s.pool.callerRefs b = 0 := by
     intro b
     have h := hCal b
@@ -771,28 +964,150 @@ theorem seed_cache_no_upload_room_deadlock (s : SeedState) (hInv : s.inv)
   rcases s.pool.quiesce_zero_live_bytes hPool hCaller0 hLoan0 with ⟨hDead, hZero⟩
   exact ⟨hDead, hZero, by omega⟩
 
+/-- Actual `SeedPieceCache.evictOneUnreferenced` eligibility: the entry is in the
+    cache and its buffer's total reference count is exactly 1 (solely the cache). -/
+def isUnreferencedCached (s : SeedState) (e : CacheEntry) : Prop :=
+  e ∈ s.cache ∧ s.pool.refCount e.buf = 1
+
+/-- Under cache-only ownership (`queued = reads = hasher = sends = []`), every
+    cached entry is unreferenced because cache buffers are unique and conservation
+    gives `callerRefs e.buf = countIn cache e.buf = 1` and `loanRefs = 0`. -/
+theorem cache_entries_unreferenced_of_no_other_holders (s : SeedState) (hInv : s.inv)
+    (hQ : s.queued = []) (hR : s.reads = []) (hH : s.hasher = []) (hS : s.sends = [])
+    (e : CacheEntry) (he : e ∈ s.cache) :
+    isUnreferencedCached s e := by
+  rcases hInv with ⟨hPool, _hNodupKeys, hNodupBufs, hCal, hLoan⟩
+  have hcnt := countIn_eq_one_of_mem_nodup_map s.cache (fun c : CacheEntry => c.buf) e he hNodupBufs
+  have hc1 : s.pool.callerRefs e.buf = 1 := by
+    have hc := hCal e.buf
+    rw [hQ, hH] at hc
+    simp only [countIn_nil, Nat.add_zero] at hc
+    rw [hc, hcnt]
+  have hl0 : s.pool.loanRefs e.buf = 0 := by
+    have hl := hLoan e.buf
+    rw [hR, hS] at hl
+    simpa [countIn] using hl
+  have hsum := hPool.2.2.1 e.buf
+  refine ⟨he, ?_⟩
+  omega
+
+/-- Cache-only pressure always has an eligible `evictOneUnreferenced` entry:
+    if `liveBytes ≥ liveLimit > 0` while only the cache holds references, the cache
+    cannot be empty and every cached entry has `refCount = e.buf = 1`. -/
+theorem exists_unreferenced_under_cache_only_pressure (s : SeedState) (hInv : s.inv)
+    (hLim : s.liveLimit > 0)
+    (hQ : s.queued = []) (hR : s.reads = []) (hH : s.hasher = []) (hS : s.sends = [])
+    (hPressure : s.pool.liveBytes ≥ s.liveLimit) :
+    s.cache ≠ [] ∧ (∀ e ∈ s.cache, isUnreferencedCached s e) := by
+  have hne : s.cache ≠ [] := by
+    intro hC
+    have hQuiet := seed_cache_no_upload_room_deadlock s hInv hLim hC hQ hR hH hS
+    rcases hQuiet with ⟨_, hZero, hLt⟩
+    omega
+  refine ⟨hne, ?_⟩
+  intro e he
+  exact cache_entries_unreferenced_of_no_other_holders s hInv hQ hR hH hS e he
+
+/-- One `evictOneUnreferenced` step: evicts a cached entry whose buffer has
+    `refCount = 1`, releasing exactly its one cache caller reference. -/
+inductive EvictUnreferencedStep : SeedState → SeedState → Prop where
+  | evict (s : SeedState) (e : CacheEntry) (before after : List CacheEntry)
+      (hCache : s.cache = before ++ e :: after)
+      (hUnref : isUnreferencedCached s e) :
+      EvictUnreferencedStep s (evictCacheEntryState s e before after)
+
+theorem evict_unreferenced_step_preserves_inv {s s' : SeedState}
+    (hStep : EvictUnreferencedStep s s') (hInv : s.inv) : s'.inv := by
+  cases hStep with
+  | evict e before after hCache hUnref =>
+    exact evictCacheEntryState_preserves_inv s e before after hInv hCache
+
+theorem evict_unreferenced_step_decreases_cache {s s' : SeedState}
+    (hStep : EvictUnreferencedStep s s') :
+    s'.cache.length < s.cache.length := by
+  cases hStep with
+  | evict e before after hCache hUnref =>
+    dsimp only [evictCacheEntryState]
+    rw [hCache]
+    simp only [List.length_append, List.length_cons]
+    omega
+
+inductive EvictSteps : Nat → SeedState → SeedState → Prop where
+  | zero (s : SeedState) : EvictSteps 0 s s
+  | succ {n : Nat} {s s' s'' : SeedState} :
+      EvictUnreferencedStep s s' → EvictSteps n s' s'' → EvictSteps (n + 1) s s''
+
+theorem evict_unreferenced_loop_list (cs : List CacheEntry) (limit : Nat) (hLimitPos : limit > 0) :
+    ∀ (t : SeedState), t.liveLimit = limit → t.cache = cs → t.inv →
+      t.queued = [] → t.reads = [] → t.hasher = [] → t.sends = [] →
+      ∃ (steps : Nat) (s' : SeedState),
+        EvictSteps steps t s' ∧
+        steps ≤ t.cache.length ∧
+        s'.inv ∧ s'.cache = [] ∧
+        (∀ b, s'.pool.alive b = false) ∧
+        s'.pool.liveBytes = 0 ∧ s'.pool.liveBytes < s'.liveLimit := by
+  induction cs with
+  | nil =>
+    intro t htLim hcs hInvT hQT hRT hHT hST
+    have hLimT : t.liveLimit > 0 := by rw [htLim]; exact hLimitPos
+    have hQuiet := seed_cache_no_upload_room_deadlock t hInvT hLimT hcs hQT hRT hHT hST
+    rcases hQuiet with ⟨hDead, hZero, hLt⟩
+    exact ⟨0, t, EvictSteps.zero t, by simp [hcs], hInvT, hcs, hDead, hZero, hLt⟩
+  | cons e rest ih =>
+    intro t htLim hcs hInvT hQT hRT hHT hST
+    have he : e ∈ t.cache := by
+      rw [hcs]
+      exact List.mem_cons_self ..
+    have hUnref := cache_entries_unreferenced_of_no_other_holders t hInvT hQT hRT hHT hST e he
+    let t1 : SeedState := evictCacheEntryState t e [] rest
+    have hCacheEq : t.cache = [] ++ e :: rest := by
+      rw [hcs]
+      rfl
+    have hStep : EvictUnreferencedStep t t1 :=
+      EvictUnreferencedStep.evict t e [] rest hCacheEq hUnref
+    have hInv1 : t1.inv := evict_unreferenced_step_preserves_inv hStep hInvT
+    have hT1Cache : t1.cache = rest := by
+      simp [t1, evictCacheEntryState]
+    have ht1Lim : t1.liveLimit = limit := by simp [t1, evictCacheEntryState, htLim]
+    rcases ih t1 ht1Lim hT1Cache hInv1 hQT hRT hHT hST with
+      ⟨steps, s', hSteps, hLe, hInv', hCache', hDead', hZero', hLt'⟩
+    refine ⟨steps + 1, s', EvictSteps.succ hStep hSteps, ?_, hInv', hCache', hDead', hZero', hLt'⟩
+    simp only [hcs, List.length_cons]
+    have hLe' : steps ≤ rest.length := by
+      simpa [hT1Cache] using hLe
+    omega
+
+/-- Repeating the actual `evictOneUnreferenced` step under cache-only ownership
+    preserves `s.inv`, strictly decreases the cache length each step, and terminates
+    in at most `s.cache.length` steps at a state with `liveBytes < liveLimit`. -/
+theorem evict_unreferenced_loop_reaches_room (s : SeedState) (hInv : s.inv)
+    (hLim : s.liveLimit > 0)
+    (hQ : s.queued = []) (hR : s.reads = []) (hH : s.hasher = []) (hS : s.sends = []) :
+    ∃ (steps : Nat) (s' : SeedState),
+      EvictSteps steps s s' ∧
+      steps ≤ s.cache.length ∧
+      s'.inv ∧ s'.cache = [] ∧
+      (∀ b, s'.pool.alive b = false) ∧
+      s'.pool.liveBytes = 0 ∧
+      s'.pool.liveBytes < s'.liveLimit :=
+  evict_unreferenced_loop_list s.cache s.liveLimit hLim s rfl rfl hInv hQ hR hH hS
+
 /-- Stronger Anti-Deadlock Theorem (cache-only pressure relief): even when the
     cache is non-empty and `liveBytes ≥ liveLimit` solely because cached buffers
-    are still alive, repeatedly evicting unreferenced cache entries (`dropAllCache`)
-    reaches an invariant state with an empty cache and `liveBytes = 0 < liveLimit`. -/
+    are still alive, repeatedly applying the actual `evictOneUnreferenced` rule
+    preserves the invariant and terminates within `s.cache.length` steps with
+    `liveBytes < liveLimit` (and in fact an empty cache and `liveBytes = 0`). -/
 theorem cache_only_pressure_reaches_room (s : SeedState) (hInv : s.inv)
     (hLim : s.liveLimit > 0)
     (hQ : s.queued = []) (hR : s.reads = []) (hH : s.hasher = []) (hS : s.sends = []) :
-    (dropAllCache s).inv ∧
-    (dropAllCache s).cache = [] ∧
-    (∀ b, (dropAllCache s).pool.alive b = false) ∧
-    (dropAllCache s).pool.liveBytes = 0 ∧
-    (dropAllCache s).pool.liveBytes < (dropAllCache s).liveLimit := by
-  have hInv' := dropAllCache_preserves_inv s hInv
-  have hCache' : (dropAllCache s).cache = [] := rfl
-  have hQ' : (dropAllCache s).queued = [] := by simpa [dropAllCache] using hQ
-  have hR' : (dropAllCache s).reads = [] := by simpa [dropAllCache] using hR
-  have hH' : (dropAllCache s).hasher = [] := by simpa [dropAllCache] using hH
-  have hS' : (dropAllCache s).sends = [] := by simpa [dropAllCache] using hS
-  have hLim' : (dropAllCache s).liveLimit > 0 := by simpa [dropAllCache] using hLim
-  rcases seed_cache_no_upload_room_deadlock (dropAllCache s) hInv' hLim'
-      hCache' hQ' hR' hH' hS' with ⟨hDead, hZero, hLt⟩
-  exact ⟨hInv', hCache', hDead, hZero, hLt⟩
+    ∃ (steps : Nat) (s' : SeedState),
+      EvictSteps steps s s' ∧
+      steps ≤ s.cache.length ∧
+      s'.inv ∧ s'.cache = [] ∧
+      (∀ b, s'.pool.alive b = false) ∧
+      s'.pool.liveBytes = 0 ∧
+      s'.pool.liveBytes < s'.liveLimit :=
+  evict_unreferenced_loop_reaches_room s hInv hLim hQ hR hH hS
 
 /-! ### Non-Vacuity Bug Witnesses (Reproducing `SeedCache_bug.cfg` & `SeedCache_bug_deadlock.cfg`) -/
 
@@ -825,8 +1140,9 @@ theorem bug_remove_torrent_forgets_buffer_causes_deadlock :
     shuttingDown := false
   }
   have hBefore : s_before.inv := by
-    refine ⟨hP0, ?_, ?_, ?_⟩
+    refine ⟨hP0, ?_, ?_, ?_, ?_⟩
     · simp [s_before, cacheKey]
+    · simp [s_before]
     · intro b
       simp only [s_before, p0, RefPool.allocCaller, RefPool.empty, upd, countIn_cons, countIn_nil]
       by_cases hEq : b = 0
@@ -838,7 +1154,7 @@ theorem bug_remove_torrent_forgets_buffer_causes_deadlock :
   let s_buggy : SeedState := { s_before with cache := [] }
   refine ⟨s_before, s_buggy, hBefore, rfl, rfl, rfl, rfl, rfl, ?_, ?_⟩
   · intro hBad
-    have hCal := hBad.2.2.1 (0 : BufId)
+    have hCal := hBad.2.2.2.1 (0 : BufId)
     simp [s_buggy, s_before, p0, RefPool.allocCaller, RefPool.empty, upd, countIn] at hCal
   · simp [s_buggy, s_before, p0, RefPool.allocCaller, RefPool.empty, sz]
 

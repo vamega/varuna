@@ -20,6 +20,10 @@ import Varuna
 -- Subsystem Instances (Superseding SeedCache.tla & UtpSharedPacket.tla + Writer + RPC)
 #print axioms Varuna.Instances.SeedCache.seed_step_preserves_inv
 #print axioms Varuna.Instances.SeedCache.seed_cache_no_upload_room_deadlock
+#print axioms Varuna.Instances.SeedCache.exists_unreferenced_under_cache_only_pressure
+#print axioms Varuna.Instances.SeedCache.evict_unreferenced_step_preserves_inv
+#print axioms Varuna.Instances.SeedCache.evict_unreferenced_step_decreases_cache
+#print axioms Varuna.Instances.SeedCache.evict_unreferenced_loop_reaches_room
 #print axioms Varuna.Instances.SeedCache.cache_only_pressure_reaches_room
 #print axioms Varuna.Instances.SeedCache.bug_remove_torrent_forgets_buffer_causes_deadlock
 
