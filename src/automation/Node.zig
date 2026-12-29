@@ -77,7 +77,7 @@ pub fn addUnchecked(self: *Node, fixture: Fixture) !void {
     const shell = self.shell;
     try shell.exec(&.{
         "curl",                                                                              "-sf",
-        "-b",                                                                                try shell.fmt("SID={s}", .{self.sid}),
+        "-b",                                                                                try harness.cookieHeader(shell, self.sid),
         "-F",                                                                                try shell.fmt("torrents=@{s}", .{fixture.torrent}),
         "-F",                                                                                try shell.fmt("savepath={s}", .{self.data_dir}),
         "-F",                                                                                "skip_checking=true",

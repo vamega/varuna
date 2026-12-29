@@ -66,7 +66,7 @@ const Daemon = struct {
 
     fn list(self: *Daemon) ![]const std.json.Value {
         const url = try self.shell.fmt("http://127.0.0.1:{d}/api/v2/torrents/info", .{self.api_port});
-        const result = try self.shell.execCapture(&.{ "curl", "-s", "-b", try self.shell.fmt("SID={s}", .{self.sid}), url }, .{});
+        const result = try self.shell.execCapture(&.{ "curl", "-s", "-b", try harness.cookieHeader(self.shell, self.sid), url }, .{});
         defer result.deinit(self.shell.allocator);
         const arena = self.shell.arena.allocator();
         // The values point into the text.
@@ -162,7 +162,7 @@ fn checkPreferences(shell: *Shell) !void {
 
 fn postSavedPreference(daemon: *const Daemon, path: []const u8, body: []const u8) !void {
     const url = try daemon.shell.fmt("http://127.0.0.1:{d}{s}", .{ daemon.api_port, path });
-    const cookie = try daemon.shell.fmt("SID={s}", .{daemon.sid});
+    const cookie = try harness.cookieHeader(daemon.shell, daemon.sid);
     try daemon.shell.exec(&.{ "curl", "--fail-with-body", "--silent", "--show-error", "-b", cookie, url, "-d", body }, .{});
 }
 

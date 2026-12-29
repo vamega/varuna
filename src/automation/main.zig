@@ -1768,7 +1768,7 @@ fn waitForState(shell: *Shell, port: u16, sid: []const u8, info_path: []const u8
 /// The reply lives until the program ends.
 fn apiGet(shell: *Shell, port: u16, sid: []const u8, path: []const u8) !std.json.Value {
     const url = try shell.fmt("http://127.0.0.1:{d}{s}", .{ port, path });
-    const result = try shell.execCapture(&.{ "curl", "-s", "-b", try shell.fmt("SID={s}", .{sid}), url }, .{});
+    const result = try shell.execCapture(&.{ "curl", "-s", "-b", try harness.cookieHeader(shell, sid), url }, .{});
     defer result.deinit(shell.allocator);
     return std.json.parseFromSliceLeaky(std.json.Value, shell.arena.allocator(), result.stdout, .{ .allocate = .alloc_always });
 }

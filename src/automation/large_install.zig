@@ -7,6 +7,7 @@ const printReport = @import("logging").report;
 const Shell = @import("shell.zig");
 const Node = @import("Node.zig");
 const Fixture = @import("fixture.zig");
+const harness = @import("harness.zig");
 const perf_history = @import("perf_history.zig");
 const thread = @import("thread_compat");
 const sync = @import("sync_compat");
@@ -103,7 +104,7 @@ fn measure(shell: *Shell, dir: []const u8, options: Options) !void {
     printFdUsage(&node, "before adding torrents");
     errdefer printFdUsage(&node, "on failure");
     if (options.queueing) try node.post("/api/v2/app/setPreferences", "json={\"queueing_enabled\":true}");
-    const cookie = try shell.fmt("SID={s}", .{node.sid});
+    const cookie = try harness.cookieHeader(shell, node.sid);
 
     var prober: Prober = .{ .client = .{ .port = node.config.ports.api, .cookie = cookie } };
     const probing = try std.Thread.spawn(.{}, Prober.run, .{&prober});

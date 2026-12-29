@@ -326,41 +326,65 @@ pub fn apiLoginHostRequired(shell: *Shell, host: []const u8, port: u16, username
     return (try apiLoginHost(shell, host, port, username, password)) orelse error.LoginFailed;
 }
 
+pub fn parseSessionCookie(cookie_jar: []const u8) ?struct { name: []const u8, value: []const u8 } {
+    var it = std.mem.splitScalar(u8, cookie_jar, '\n');
+    while (it.next()) |line| {
+        if (line.len == 0) continue;
+        // Netscape cookie-jar lines start with `#HttpOnly_` for HttpOnly cookies,
+        // while ordinary comments begin with `# ` or `#`.
+        if (line[0] == '#' and !std.mem.startsWith(u8, line, "#HttpOnly_")) continue;
+        var fields = std.mem.tokenizeAny(u8, line, " \t\r\n");
+        var prev: ?[]const u8 = null;
+        var last: ?[]const u8 = null;
+        while (fields.next()) |field| {
+            prev = last;
+            last = field;
+        }
+        const name = prev orelse continue;
+        const value = last orelse continue;
+        if (std.mem.eql(u8, name, "SID") or std.mem.startsWith(u8, name, "QBT_SID_")) {
+            return .{ .name = name, .value = value };
+        }
+    }
+    return null;
+}
+
+/// Formats a `Cookie` argument for `curl -b` or an HTTP `Cookie:` header.
+/// Preserves `name=value` cookies returned by `apiLoginHost` (such as
+/// `SID=...` or qBittorrent 5.3.2's `QBT_SID_<port>=...`), and prefixes bare
+/// tokens with `SID=`.
+pub fn cookieHeader(shell: *Shell, sid: []const u8) ![]const u8 {
+    if (std.mem.indexOfScalar(u8, sid, '=') != null) return sid;
+    return try shell.fmt("SID={s}", .{sid});
+}
+
 pub fn apiLoginHost(shell: *Shell, host: []const u8, port: u16, username: []const u8, password: []const u8) !?[]const u8 {
     const url = try shell.fmt("http://{s}:{d}/api/v2/auth/login", .{ host, port });
     const username_arg = try shell.fmt("username={s}", .{username});
     const password_arg = try shell.fmt("password={s}", .{password});
     const result = try shell.execCapture(&.{ "curl", "-s", "-c", "-", url, "--data-urlencode", username_arg, "--data-urlencode", password_arg }, .{});
     defer result.deinit(shell.allocator);
-    var it = std.mem.splitScalar(u8, result.stdout, '\n');
-    while (it.next()) |line| {
-        if (std.mem.indexOf(u8, line, "SID")) |_| {
-            var fields = std.mem.tokenizeAny(u8, line, " \t\r\n");
-            var last: ?[]const u8 = null;
-            while (fields.next()) |field| last = field;
-            if (last) |sid| return try shell.fmt("{s}", .{sid});
-        }
-    }
-    return null;
+    const cookie = parseSessionCookie(result.stdout) orelse return null;
+    return try shell.fmt("{s}={s}", .{ cookie.name, cookie.value });
 }
 
 pub fn apiPostTorrent(shell: *Shell, port: u16, sid: []const u8, torrent_path: []const u8, encoded_save_path: []const u8) !void {
     const url = try shell.fmt("http://127.0.0.1:{d}/api/v2/torrents/add?savepath={s}", .{ port, encoded_save_path });
-    const cookie = try shell.fmt("SID={s}", .{sid});
+    const cookie = try cookieHeader(shell, sid);
     const data_arg = try shell.fmt("@{s}", .{torrent_path});
     try shell.exec(&.{ "curl", "-s", "-b", cookie, url, "--data-binary", data_arg }, .{});
 }
 
 pub fn apiPostForm(shell: *Shell, port: u16, sid: []const u8, path: []const u8, body: []const u8) !void {
     const url = try shell.fmt("http://127.0.0.1:{d}{s}", .{ port, path });
-    const cookie = try shell.fmt("SID={s}", .{sid});
+    const cookie = try cookieHeader(shell, sid);
     try shell.exec(&.{ "curl", "-s", "-b", cookie, url, "-d", body }, .{});
 }
 
 /// Returns the body of the response, whatever its status. The caller frees it.
 pub fn apiGet(shell: *Shell, port: u16, sid: []const u8, path: []const u8) ![]u8 {
     const url = try shell.fmt("http://127.0.0.1:{d}{s}", .{ port, path });
-    const cookie = try shell.fmt("SID={s}", .{sid});
+    const cookie = try cookieHeader(shell, sid);
     const result = try shell.execCapture(&.{ "curl", "-s", "-b", cookie, url }, .{ .quiet = true });
     shell.allocator.free(result.stderr);
     return result.stdout;
@@ -435,7 +459,7 @@ pub fn freeSnapshots(allocator: std.mem.Allocator, snapshots: []TorrentSnapshot)
 
 pub fn apiPostTorrentMultipart(shell: *Shell, host: []const u8, port: u16, sid: []const u8, torrent_path: []const u8, save_path: []const u8) !void {
     const url = try shell.fmt("http://{s}:{d}/api/v2/torrents/add", .{ host, port });
-    const cookie = try shell.fmt("SID={s}", .{sid});
+    const cookie = try cookieHeader(shell, sid);
     const torrent_form = try shell.fmt("torrents=@{s}", .{torrent_path});
     const save_form = try shell.fmt("savepath={s}", .{save_path});
     try shell.exec(&.{ "curl", "-s", "-b", cookie, url, "-F", torrent_form, "-F", save_form }, .{});
@@ -631,4 +655,24 @@ pub fn clearDir(path: []const u8) !void {
     while (try it.next()) |entry| {
         try dir.deleteTree(entry.name);
     }
+}
+
+test "parseSessionCookie handles both SID and qBittorrent 5.3.2 QBT_SID_<port>" {
+    const legacy = "# Netscape HTTP Cookie File\n#HttpOnly_127.0.0.1\tFALSE\t/\tFALSE\t0\tSID\tabc123\n";
+    const c1 = parseSessionCookie(legacy).?;
+    try std.testing.expectEqualStrings("SID", c1.name);
+    try std.testing.expectEqualStrings("abc123", c1.value);
+
+    const qbt53 =
+        "# Netscape HTTP Cookie File\n" ++
+        "# This comment mentions SID but is ignored\n" ++
+        "#HttpOnly_127.0.0.1\tFALSE\t/\tFALSE\t1798511682\tQBT_SID_16224\t1SP+YnRVNUlcJyzY1YkLQVPnx/BGwCx+\n";
+    const c2 = parseSessionCookie(qbt53).?;
+    try std.testing.expectEqualStrings("QBT_SID_16224", c2.name);
+    try std.testing.expectEqualStrings("1SP+YnRVNUlcJyzY1YkLQVPnx/BGwCx+", c2.value);
+
+    var shell = try Shell.initForTest(std.testing.allocator, std.testing.io);
+    defer shell.deinit();
+    try std.testing.expectEqualStrings("QBT_SID_16224=tok", try cookieHeader(&shell, "QBT_SID_16224=tok"));
+    try std.testing.expectEqualStrings("SID=rawhex", try cookieHeader(&shell, "rawhex"));
 }
