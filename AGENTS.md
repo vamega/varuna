@@ -275,6 +275,7 @@ When adding daemon I/O, use the ring or event loop and run `zig build test-sysca
 See [docs/io_uring_static_violation_analysis.md](docs/io_uring_static_violation_analysis.md) for the static analysis of current and historical violations.
 
 ## Key Docs
+- [Optional pinned storage roots](progress-reports/2026-12-28-storage-allowed-roots.md) - `[storage] allowed_roots`, pinned directory descriptors, fail-closed Linux `openat2(RESOLVE_BENEATH)` / macOS component-wise `O_NOFOLLOW` containment across IO backends, `PieceStore`/`MoveJob`/`DeleteJob`/file-pool/preferences enforcement
 - [Fast edit-compile-test loop and 5-tier test hierarchy](progress-reports/2026-12-28-fast-dev-loop.md) - sharded Zig global cache, prebuilt Nix & Mise C deps (`llhttp`, `c-ares`, `sim_cares`, `BoringSSL`), tiered/runtime-filtered/parallel `--listen=-` test runner, deduplicated `check-all`, fast `test-mutants`, parallel TLC/Z3, isolated Ghostty PTY harness, and slow-test fixes
 - [Canonical version identity](progress-reports/2026-12-28-version-identity.md) - `build.zig.zon` as the single version source for binaries, peer IDs, HTTP `User-Agent` and BEP 10 client identification
 - [varuna-tui HTTPS](progress-reports/2026-12-28-tui-https.md) - URL targets, path prefixes, custom CA bundles, fail-closed certificate and host verification, and live reverse-proxy tests
