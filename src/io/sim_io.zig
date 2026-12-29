@@ -1119,6 +1119,55 @@ pub const SimIO = struct {
         sf.device = device;
     }
 
+    /// The configured virtual device identity of `fd`'s file, or null when
+    /// none is configured or the descriptor is not known to the simulator.
+    /// Never touches the host kernel.
+    pub fn fileDevice(self: *const SimIO, fd: posix.fd_t) ?u64 {
+        if (self.closed_fds.contains(fd)) return null;
+        if (self.fd_paths.get(fd)) |path| {
+            const sf = self.path_file_state.get(path) orelse return null;
+            return sf.device;
+        }
+        const sf = self.file_state.get(fd) orelse return null;
+        return sf.device;
+    }
+
+    /// The simulated `statx` view of a descriptor that SimIO itself opened
+    /// or tracks, or null when the descriptor belongs to the host kernel.
+    pub fn fileStatx(self: *const SimIO, fd: posix.fd_t) ?linux.Statx {
+        if (self.closed_fds.contains(fd)) return null;
+        var info = std.mem.zeroes(linux.Statx);
+        info.mask = linux.STATX.BASIC_STATS;
+        info.blksize = 4096;
+        info.nlink = 1;
+        info.blocks = self.config.file_blocks;
+        if (self.fd_paths.get(fd)) |path| {
+            const kind = self.fs_nodes.get(path) orelse return null;
+            const metadata = self.fs_metadata.get(path) orelse SimMetadata.default(kind);
+            info.uid = metadata.uid;
+            info.gid = metadata.gid;
+            info.mode = switch (kind) {
+                .file => linux.S.IFREG | metadata.mode,
+                .dir => linux.S.IFDIR | metadata.mode,
+                .symlink => linux.S.IFLNK | metadata.mode,
+            };
+            info.ino = std.hash.Wyhash.hash(0, path);
+            const file_state = self.path_file_state.get(path);
+            info.size = if (kind == .file)
+                @intCast(if (file_state) |sf| sf.visibleLen() else 0)
+            else
+                0;
+            if (file_state) |sf| setStatxDevice(&info, sf.device);
+            return info;
+        }
+        const sf = self.file_state.get(fd) orelse return null;
+        info.mode = linux.S.IFREG | 0o644;
+        info.ino = @as(u64, @intCast(@max(0, @as(i64, fd)))) +% 1;
+        info.size = @intCast(sf.pending_len orelse sf.durable.items.len);
+        setStatxDevice(&info, sf.device);
+        return info;
+    }
+
     /// Install a file the simulated kernel exposes by absolute path, such
     /// as a network interface's current index or link state in sysfs.
     pub fn setPathBytes(self: *SimIO, path: []const u8, bytes: []const u8) !void {

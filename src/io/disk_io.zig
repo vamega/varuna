@@ -205,13 +205,13 @@ pub fn deviceForFile(el: anytype, tc: *const types.TorrentContext, file_index: ?
 }
 
 fn deviceAtIndex(el: anytype, tc: *const types.TorrentContext, index: usize) ?u64 {
+    if (index < tc.shared_file_devices.len) return tc.shared_file_devices[index];
     const fd = tc.shared_fds[index];
     if (fd < -1) {
         if (@hasField(@TypeOf(el.*), "data_files") and @hasDecl(@TypeOf(el.data_files), "deviceOf")) {
             if (el.data_files.deviceOf(fd)) |device| return device;
         }
     }
-    if (index < tc.shared_file_devices.len) return tc.shared_file_devices[index];
     return null;
 }
 
@@ -253,21 +253,16 @@ pub fn failDevice(el: anytype, device: u64, failure: Failure, origin_tid: ?Torre
         for (el.rechecks.items) |rc| {
             _ = rc.failDevice(device, failure);
         }
-        var previous_len = el.rechecks.items.len;
-        var i: usize = 0;
-        while (i < el.rechecks.items.len) {
-            const rc = el.rechecks.items[i];
-            if (rc.failure == null or rc.done) {
-                i += 1;
-                continue;
+        while (true) {
+            var progressed = false;
+            for (el.rechecks.items) |rc| {
+                if (rc.failure == null or rc.done) continue;
+                if (rc.completeFailed()) {
+                    progressed = true;
+                    break; // restart after any synchronous list mutation
+                }
             }
-            rc.completeFailed();
-            if (el.rechecks.items.len != previous_len) {
-                previous_len = el.rechecks.items.len;
-                i = 0;
-            } else if (i < el.rechecks.items.len and el.rechecks.items[i] == rc) {
-                i += 1;
-            }
+            if (!progressed) break;
         }
     }
 }

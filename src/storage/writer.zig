@@ -118,13 +118,13 @@ pub fn PieceStoreOf(comptime IO: type) type {
             for (files, file_devices, created, entries) |*file, *device, *ours, entry| {
                 ours.* = false;
                 file.* = try openOrCreate(session.roots, io, entry.full_path, ours);
-                device.* = disk_space.deviceOf(file.handle);
+                device.* = deviceOfIo(io, file.handle);
                 opened += 1;
             }
 
             // The kernel takes all that is free before it reports that a
             // file does not fit, so check first.
-            try requireSpace(files, entries, file_priorities, session.roots.entries.len != 0);
+            try requireSpace(io, files, entries, file_priorities, session.roots.entries.len != 0);
             try sizeFiles(allocator, io, files, entries, file_priorities, &in_flight);
 
             return .{
@@ -174,17 +174,29 @@ pub fn PieceStoreOf(comptime IO: type) type {
                 var opened: usize = 0;
                 var in_flight = false;
                 defer if (!in_flight) for (batch[0..opened]) |file| file.close();
-                for (batch, batch_entries, batch_identities, created[start..][0..len]) |*file, entry, *identity, *ours| {
+                for (batch, batch_entries, batch_identities, created[start..][0..len], file_devices[start..][0..len]) |*file, entry, *identity, *ours, *device| {
                     file.* = try openOrCreate(session.roots, io, entry.full_path, ours);
                     opened += 1;
+                    device.* = deviceOfIo(io, file.handle);
                     if (session.roots.entries.len != 0) {
                         if (!@hasDecl(IO, "statx")) return error.OperationNotSupported;
                         var info: linux.Statx = undefined;
                         try confinement.run(.{}, io, .{ .statx = .{ .dir_fd = file.handle, .path = "", .flags = linux.AT.EMPTY_PATH, .buf = &info } });
                         identity.* = try identityFromStat(info);
-                    } else identity.* = try fileIdentity(file.handle);
+                    } else if (comptime @hasDecl(IO, "fileStatx")) {
+                        if (io.fileStatx(file.handle)) |info|
+                            identity.* = try identityFromStat(info)
+                        else if (comptime posix.sim != null)
+                            identity.* = try fileIdentityViaIo(io, file.handle)
+                        else
+                            identity.* = try fileIdentity(file.handle);
+                    } else if (comptime posix.sim != null) {
+                        identity.* = try fileIdentityViaIo(io, file.handle);
+                    } else {
+                        identity.* = try fileIdentity(file.handle);
+                    }
                 }
-                try requireSpace(batch, batch_entries, priorities, session.roots.entries.len != 0);
+                try requireSpace(io, batch, batch_entries, priorities, session.roots.entries.len != 0);
                 try sizeFiles(allocator, io, batch, batch_entries, priorities, &in_flight);
                 if (drop_page_cache) {
                     try syncFiles(allocator, io, batch, null, &in_flight);
@@ -192,12 +204,11 @@ pub fn PieceStoreOf(comptime IO: type) type {
                 }
                 for (batch, batch_entries, batch_identities, 0..) |file, entry, *identity, index| {
                     if (isSkipped(priorities, index)) {
-                        identity.missing = if (disk_space.missing(file.handle, entry.length)) |m| m.bytes else entry.length;
+                        identity.missing = if (missingOfIo(io, file.handle, entry.length)) |m| m.bytes else entry.length;
                     }
                 }
                 start += len;
             }
-            for (file_devices, identities) |*device, identity| device.* = identity.device;
             return .{
                 .allocator = allocator,
                 .session = session,
@@ -526,6 +537,54 @@ fn fileIdentity(fd: posix.fd_t) !Identity {
     return identityFromStat(info);
 }
 
+/// Device identity from the backend's own view where it has one (SimIO),
+/// so a synthetic descriptor never reaches a host stat call.
+fn deviceOfIo(io: anytype, fd: posix.fd_t) ?u64 {
+    if (comptime @hasDecl(@TypeOf(io.*), "fileDevice")) return io.fileDevice(fd);
+    return disk_space.deviceOf(fd);
+}
+
+/// Disk space still missing for `fd`, using the backend's own metadata when it
+/// tracks synthetically opened descriptors.
+fn missingOfIo(io: anytype, fd: posix.fd_t, length: u64) ?disk_space.Missing {
+    if (comptime @hasDecl(@TypeOf(io.*), "fileStatx")) {
+        if (io.fileStatx(fd)) |info| {
+            const present = @min(info.size, info.blocks *| 512);
+            return .{
+                .device = @as(u64, info.dev_major) << 32 | info.dev_minor,
+                .bytes = length -| present,
+            };
+        }
+    }
+    if (comptime posix.sim != null) return null;
+    return disk_space.missing(fd, length);
+}
+
+const StatxWait = struct {
+    completion: io_interface.Completion = .{},
+    pending: usize = 1,
+    result: ?anyerror = null,
+
+    fn done(userdata: ?*anyopaque, _: *io_interface.Completion, result: io_interface.Result) io_interface.CallbackAction {
+        const self: *StatxWait = @ptrCast(@alignCast(userdata.?));
+        self.result = if (result.statx) |_| null else |err| err;
+        self.pending -= 1;
+        return .disarm;
+    }
+};
+
+/// Identify a descriptor through the IO backend when no host syscall may be
+/// made on it (the whole-daemon simulator).
+fn fileIdentityViaIo(io: anytype, fd: posix.fd_t) !Identity {
+    if (comptime !@hasDecl(@TypeOf(io.*), "statx")) return error.OperationNotSupported;
+    var info: linux.Statx = undefined;
+    var wait: StatxWait = .{};
+    try io.statx(.{ .dir_fd = fd, .path = "", .flags = linux.AT.EMPTY_PATH, .buf = &info }, &wait.completion, &wait, StatxWait.done);
+    if (drain(io, &wait.pending)) |err| return err;
+    if (wait.result) |err| return err;
+    return identityFromStat(info);
+}
+
 fn identityFromStat(info: linux.Statx) !Identity {
     if (!info.mask.TYPE or !info.mask.INO) return error.OperationNotSupported;
     if (info.mode & linux.S.IFMT != linux.S.IFREG) return error.SourceNotRegularFile;
@@ -561,17 +620,18 @@ fn isSkipped(priorities: ?[]const FilePriority, index: usize) bool {
 
 /// Fails when the wanted files need more than is free. Where the free space is
 /// not known, only the allocation itself can tell.
-fn requireSpace(files: []const fs.File, entries: []const Manifest.File, priorities: ?[]const FilePriority, confined: bool) error{NoSpaceLeft}!void {
+fn requireSpace(io: anytype, files: []const fs.File, entries: []const Manifest.File, priorities: ?[]const FilePriority, confined: bool) error{NoSpaceLeft}!void {
     var device: ?u64 = null;
     var needed: u64 = 0;
     for (files, entries, 0..) |file, entry, index| {
         if (isSkipped(priorities, index)) continue;
-        const missing = disk_space.missing(file.handle, entry.length) orelse continue;
+        const missing = missingOfIo(io, file.handle, entry.length) orelse continue;
         // Links can put the files of one torrent on several file systems.
         if (device != missing.device) needed = 0;
         device = missing.device;
         needed +|= missing.bytes;
         if (needed == 0) continue;
+        if (confined and @hasDecl(@TypeOf(io.*), "fileStatx")) continue;
         const free = (if (confined) disk_space.availableFd(file.handle) else disk_space.available(entry.full_path)) orelse continue;
         if (needed > free) return error.NoSpaceLeft;
     }

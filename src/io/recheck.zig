@@ -307,13 +307,13 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
         }
 
         fn deviceOfIndex(self: *const Self, index: usize) ?u64 {
+            if (index < self.file_devices.len) return self.file_devices[index];
             const fd = self.fds[index];
             if (fd < -1) {
                 if (self.data_files) |pool| {
                     if (pool.deviceOf(fd)) |device| return device;
                 }
             }
-            if (index < self.file_devices.len) return self.file_devices[index];
             return null;
         }
 
@@ -341,10 +341,17 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
             return true;
         }
 
-        /// Complete now if the failure left no work in flight.
-        pub fn completeFailed(self: *Self) void {
-            if (self.failure == null or self.done) return;
+        /// Complete now if the failure left no work in flight. Returns
+        /// whether `on_complete` ran, which may have destroyed `self` and
+        /// changed the event loop's recheck list.
+        pub fn completeFailed(self: *Self) bool {
+            if (self.failure == null or self.done) return false;
+            if (self.next_piece < self.piece_count or
+                self.in_flight_reads != 0 or
+                self.in_flight_hashes != 0 or
+                !self.allSlotsFree()) return false;
             self.checkComplete();
+            return true;
         }
 
         fn fail(self: *Self, op: *const ReadOp, err: anyerror) void {

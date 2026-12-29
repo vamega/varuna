@@ -614,6 +614,54 @@ test "a file that an older version put outside its folder is left alone and not 
     try testing.expectEqual(piece_count, t.stats().pieces_have);
 }
 
+const RecheckMutation = struct {
+    const Ctx = struct {
+        state: *RecheckMutation,
+    };
+
+    el: *EventLoop,
+    session: *const varuna.torrent.session.Session,
+    fds: []const posix.fd_t,
+    replacement_devices: []const ?u64,
+    earlier_ctx: ?*anyopaque = null,
+    replacement_ctx: ?*anyopaque = null,
+    completed: usize = 0,
+    mutated: bool = false,
+    replacement_started: bool = false,
+    len_preserved: bool = false,
+    failed: bool = false,
+
+    fn count(rc: *EventLoop.AsyncRecheck) void {
+        const ctx: *Ctx = @ptrCast(@alignCast(rc.caller_ctx.?));
+        ctx.state.completed += 1;
+    }
+
+    fn middle(rc: *EventLoop.AsyncRecheck) void {
+        const ctx: *Ctx = @ptrCast(@alignCast(rc.caller_ctx.?));
+        const self = ctx.state;
+        self.completed += 1;
+        if (self.mutated) return;
+        self.mutated = true;
+        const before = self.el.rechecks.items.len;
+        _ = self.el.cancelRechecksOf(self.earlier_ctx.?);
+        self.el.startRecheckOf(
+            self.session,
+            self.fds,
+            self.replacement_devices,
+            4,
+            null,
+            null,
+            null,
+            self.replacement_ctx.?,
+        ) catch {
+            self.failed = true;
+            return;
+        };
+        self.replacement_started = true;
+        self.len_preserved = self.el.rechecks.items.len == before;
+    }
+};
+
 fn addDeviceContext(el: *EventLoop, fds: []const posix.fd_t, devices: []const ?u64, seed: u8) !TorrentId {
     return el.addTorrentContext(.{
         .shared_fds = fds,
@@ -845,9 +893,15 @@ test "a startup recheck is matched by its file device, not its placeholder torre
     var w: World = undefined;
     try w.init();
     defer w.deinit();
+    // The first attached torrent owns torrent id 0, but sits on another device.
+    const unrelated = try w.add("other.bin");
+    try w.setDevice(unrelated, 2);
+    try testing.expectEqual(@as(TorrentId, 0), unrelated.session.torrent_id_in_shared.?);
     const t = try w.add("startup.bin");
     try w.setDevice(t, 1);
-    w.el.io.config.faults.read_latency_ns = 5 * std.time.ns_per_s;
+    try testing.expect(t.session.torrent_id_in_shared.? != 0);
+
+    w.el.recheck_budget.max_reads = 0;
     try w.el.startRecheckOf(
         &t.session.session.?,
         t.session.shared_fds.?,
@@ -866,6 +920,60 @@ test "a startup recheck is matched by its file device, not its placeholder torre
     try testing.expectEqual(error.NoSpaceLeft, rc.failure.?.err);
     try testing.expectEqual(@as(?u32, 0), rc.failure.?.file_index);
     try testing.expectEqual(@as(?u32, null), rc.failure.?.piece_index);
+    // The attached torrent that owns id 0 is on device 2 and must stay healthy.
+    try testing.expectEqual(@as(?disk_failure.Failure, null), w.el.getTorrentContext(0).?.disk.failure);
+    try testing.expectEqual(error.NoSpaceLeft, w.el.getTorrentContext(t.session.torrent_id_in_shared.?).?.disk.failure.?.err);
+
+    try w.pump(1);
+    try testing.expectEqual(.@"error", t.stats().state);
+    try testing.expectEqual(@as(?disk_failure.Failure, null), w.el.getTorrentContext(0).?.disk.failure);
+    try testing.expect(unrelated.stats().state != .@"error");
+    try testing.expectEqual(@as(?[]const u8, null), unrelated.stats().error_msg);
+    w.el.cancelAllRechecks();
+}
+
+test "device failure wakes marked rechecks when a completion mutates the recheck list" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const t = try w.add("mutate.bin");
+    try w.setDevice(t, 1);
+    w.el.recheck_budget.max_reads = 0;
+    const replacement_devices = [_]?u64{2};
+    var state = RecheckMutation{
+        .el = &w.el,
+        .session = &t.session.session.?,
+        .fds = t.session.shared_fds.?,
+        .replacement_devices = &replacement_devices,
+    };
+    var ctx_earlier = RecheckMutation.Ctx{ .state = &state };
+    var ctx_middle = RecheckMutation.Ctx{ .state = &state };
+    var ctx_later = RecheckMutation.Ctx{ .state = &state };
+    var ctx_replacement = RecheckMutation.Ctx{ .state = &state };
+    const replacement_ctx: ?*anyopaque = &ctx_replacement;
+    state.earlier_ctx = &ctx_earlier;
+    state.replacement_ctx = replacement_ctx;
+
+    try w.el.startRecheckOf(&t.session.session.?, t.session.shared_fds.?, t.session.shared_file_devices.?, 1, null, null, RecheckMutation.count, &ctx_earlier);
+    try w.el.startRecheckOf(&t.session.session.?, t.session.shared_fds.?, t.session.shared_file_devices.?, 2, null, null, RecheckMutation.middle, &ctx_middle);
+    try w.el.startRecheckOf(&t.session.session.?, t.session.shared_fds.?, t.session.shared_file_devices.?, 3, null, null, RecheckMutation.count, &ctx_later);
+    try testing.expectEqual(@as(usize, 3), w.el.rechecks.items.len);
+
+    disk_io.failDevice(&w.el, 1, .{ .operation = .read, .err = error.NoDevice, .file_index = 0 }, null);
+    try testing.expectEqual(@as(usize, 3), state.completed);
+    try testing.expect(state.mutated);
+    try testing.expect(state.replacement_started);
+    try testing.expect(!state.failed);
+    try testing.expect(state.len_preserved);
+
+    var replacement_found = false;
+    for (w.el.rechecks.items) |rc| {
+        if (rc.caller_ctx == replacement_ctx) {
+            replacement_found = true;
+            try testing.expectEqual(@as(?disk_failure.Failure, null), rc.failure);
+        }
+    }
+    try testing.expect(replacement_found);
     w.el.cancelAllRechecks();
 }
 

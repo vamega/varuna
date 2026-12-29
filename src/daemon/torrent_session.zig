@@ -2932,8 +2932,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 };
                 const ids = started.store.?.identities;
                 started.shared_fds = try self.allocator.alloc(posix.fd_t, ids.len);
-                started.shared_file_devices = try self.allocator.alloc(?u64, ids.len);
-                for (started.shared_file_devices.?, ids) |*device, id| device.* = id.device;
+                started.shared_file_devices = try self.allocator.dupe(?u64, started.store.?.file_devices);
                 if (priorities) |fp| {
                     started.file_space = try self.allocator.alloc(FileSpace, ids.len);
                     for (started.file_space, ids, session.manifest.files, fp) |*state, id, file, priority| {
