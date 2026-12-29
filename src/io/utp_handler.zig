@@ -103,10 +103,16 @@ fn acquireUtpRecvSlot(self: anytype) ?u16 {
 }
 
 fn findUtpRecvSlotByCompletion(self: anytype, completion: *io_interface.Completion) ?u16 {
-    for (&self.utp_recv_slots, 0..) |*slot, i| {
-        if (&slot.completion == completion) return @intCast(i);
-    }
-    return null;
+    const Slot = @TypeOf(self.utp_recv_slots[0]);
+    const slot: *Slot = @fieldParentPtr("completion", completion);
+    const base_addr = @intFromPtr(&self.utp_recv_slots[0]);
+    const slot_addr = @intFromPtr(slot);
+    if (slot_addr < base_addr) return null;
+    const offset = slot_addr - base_addr;
+    if (offset % @sizeOf(Slot) != 0) return null;
+    const idx = offset / @sizeOf(Slot);
+    if (idx >= self.utp_recv_slots.len) return null;
+    return @intCast(idx);
 }
 
 /// Submit a SENDMSG SQE to send a uTP packet over UDP.
@@ -216,10 +222,16 @@ fn acquireUtpSendSlot(self: anytype) ?u16 {
 }
 
 fn findUtpSendSlotByCompletion(self: anytype, completion: *io_interface.Completion) ?u16 {
-    for (&self.utp_send_slots, 0..) |*slot, i| {
-        if (&slot.completion == completion) return @intCast(i);
-    }
-    return null;
+    const Slot = @TypeOf(self.utp_send_slots[0]);
+    const slot: *Slot = @fieldParentPtr("completion", completion);
+    const base_addr = @intFromPtr(&self.utp_send_slots[0]);
+    const slot_addr = @intFromPtr(slot);
+    if (slot_addr < base_addr) return null;
+    const offset = slot_addr - base_addr;
+    if (offset % @sizeOf(Slot) != 0) return null;
+    const idx = offset / @sizeOf(Slot);
+    if (idx >= self.utp_send_slots.len) return null;
+    return @intCast(idx);
 }
 
 fn releaseUtpSendSlot(self: anytype, maybe_slot_idx: ?u16) void {
@@ -415,9 +427,12 @@ pub fn handleDatagram(self: anytype, data: []const u8, remote: net.Address) void
         deliverUtpData(self, slot, generation, utp_data);
     }
     // Drain any payloads that the reorder buffer flushed in this call
-    // (out-of-order packets whose gap was just filled). The connection owns
-    // them, so they are gone when it ends.
+    // (out-of-order packets whose gap was just filled). `reorder_data`
+    // views the socket's ReorderState, so check the slot generation before
+    // reading each entry: delivering one chunk may close/reset and free
+    // the socket before the next chunk is read.
     for (0..result.reorder_delivered) |i| {
+        if (mgr.generations[slot] != generation) break;
         if (result.reorder_data[i]) |buf| {
             deliverUtpData(self, slot, generation, buf);
         }

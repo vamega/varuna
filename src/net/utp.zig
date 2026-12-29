@@ -234,12 +234,31 @@ pub const OutPacket = struct {
 /// buffer (`event_loop.utp_recv_buf`) is reused on every datagram, so a
 /// borrowed slice would be a use-after-free by the time the gap is
 /// filled and the deliverer reads it back. `bufferReorder` allocates,
-/// `deliverReordered` transfers ownership to `UtpSocket.delivered_payloads`,
+/// `deliverReordered` transfers ownership to `ReorderState.delivered_payloads`,
 /// and `deinit` cleans up any leftover slots.
 pub const ReorderEntry = struct {
     seq_nr: u16,
     data: ?[]u8 = null,
     present: bool = false,
+};
+
+/// Cold receive-side state for sockets that actually saw out-of-order data.
+///
+/// Kept behind a pointer on `UtpSocket` so an ordinary in-order socket stays
+/// small (well under 1 KiB) and its ACK path (`buildSelectiveAck`) does no
+/// reorder scan at all.
+pub const ReorderState = struct {
+    reorder_buf: [max_reorder_buf]ReorderEntry = @as([max_reorder_buf]ReorderEntry, @splat(.{ .seq_nr = 0, .data = null, .present = false })),
+    /// Number of entries in `reorder_buf` with `present == true`.
+    reorder_count: u16 = 0,
+
+    /// Owned copies of the most recent batch of reorder-buffered payloads
+    /// flushed by `deliverReordered`. The slices in `ProcessResult.reorder_data`
+    /// reference these. Freed at the start of the next `deliverReordered`
+    /// call (so the caller can read them during result handling) and on
+    /// `UtpSocket.deinit`.
+    delivered_payloads: [max_reorder_buf]?[]u8 = @as([max_reorder_buf]?[]u8, @splat(null)),
+    delivered_count: u16 = 0,
 };
 
 /// uTP socket: represents one logical connection, identified by
@@ -291,16 +310,9 @@ pub const UtpSocket = struct {
     /// Sequence number of the oldest unacknowledged packet.
     out_seq_start: u16 = 1,
 
-    /// Receive reorder buffer.
-    reorder_buf: [max_reorder_buf]ReorderEntry = @as([max_reorder_buf]ReorderEntry, @splat(.{ .seq_nr = 0, .data = null, .present = false })),
-
-    /// Owned copies of the most recent batch of reorder-buffered payloads
-    /// flushed by `deliverReordered`. The slices in `ProcessResult.reorder_data`
-    /// reference these. Freed at the start of the next `deliverReordered`
-    /// call (so the caller can read them during result handling) and on
-    /// `deinit`.
-    delivered_payloads: [max_reorder_buf]?[]u8 = @as([max_reorder_buf]?[]u8, @splat(null)),
-    delivered_count: u16 = 0,
+    /// Cold receive reorder state, allocated on the first out-of-order packet.
+    /// `null` on sockets that only ever received in-order data.
+    reorder: ?*ReorderState = null,
 
     /// Ordered application byte-stream data waiting for congestion/window
     /// space. `utp_handler` drains this into DATA packets as ACKs open
@@ -351,17 +363,22 @@ pub const UtpSocket = struct {
         const alloc = self.allocator orelse return;
         for (self.out_buf.items) |*pkt| pkt.deinit(self.packet_pool);
         self.out_buf.deinit(alloc);
-        for (&self.reorder_buf) |*entry| {
-            if (entry.data) |buf| {
-                alloc.free(buf);
-                entry.data = null;
+        if (self.reorder) |r| {
+            for (&r.reorder_buf) |*entry| {
+                if (entry.data) |buf| {
+                    alloc.free(buf);
+                    entry.data = null;
+                }
+                entry.present = false;
             }
-            entry.present = false;
+            for (r.delivered_payloads[0..r.delivered_count]) |maybe| {
+                if (maybe) |buf| alloc.free(buf);
+            }
+            r.delivered_count = 0;
+            r.reorder_count = 0;
+            alloc.destroy(r);
+            self.reorder = null;
         }
-        for (self.delivered_payloads[0..self.delivered_count]) |maybe| {
-            if (maybe) |buf| alloc.free(buf);
-        }
-        self.delivered_count = 0;
         self.pending_send.deinit(alloc);
         self.pending_send_offset = 0;
     }
@@ -1005,12 +1022,14 @@ pub const UtpSocket = struct {
     }
 
     fn buildSelectiveAck(self: *const UtpSocket) ?SelectiveAck {
+        const r = self.reorder orelse return null;
+        if (r.reorder_count == 0) return null;
         var sack = SelectiveAck{
             .next_extension = .none,
             .len = ack_sack_bytes,
         };
         var any = false;
-        for (self.reorder_buf) |entry| {
+        for (r.reorder_buf) |entry| {
             if (!entry.present) continue;
             const bit_index = seqDiff(entry.seq_nr, self.ack_nr +% 2);
             if (bit_index < 0) continue;
@@ -1127,12 +1146,23 @@ pub const UtpSocket = struct {
 
         const alloc = self.allocator orelse return;
 
+        const r = self.reorder orelse blk: {
+            const created = alloc.create(ReorderState) catch return;
+            created.* = .{};
+            self.reorder = created;
+            break :blk created;
+        };
+
         // Free any prior occupant of this slot. A duplicate retransmit at
         // the same sequence number, or a stale entry left over after a
         // delivery cycle that didn't visit this slot, would otherwise leak.
-        if (self.reorder_buf[idx].data) |old| {
+        if (r.reorder_buf[idx].data) |old| {
             alloc.free(old);
-            self.reorder_buf[idx].data = null;
+            r.reorder_buf[idx].data = null;
+        }
+        if (r.reorder_buf[idx].present) {
+            r.reorder_buf[idx].present = false;
+            r.reorder_count -= 1;
         }
 
         // Copy the payload into per-slot owned storage. The source slice
@@ -1140,48 +1170,53 @@ pub const UtpSocket = struct {
         // datagram — a borrowed slice would be a use-after-free by the
         // time the gap is filled and the deliverer reads it.
         const owned = alloc.alloc(u8, data.len) catch {
-            self.reorder_buf[idx].present = false;
+            r.reorder_buf[idx].present = false;
             return;
         };
         @memcpy(owned, data);
 
-        self.reorder_buf[idx] = .{
+        r.reorder_buf[idx] = .{
             .seq_nr = seq,
             .data = owned,
             .present = true,
         };
+        r.reorder_count += 1;
     }
 
     fn deliverReordered(self: *UtpSocket, result: *ProcessResult) u16 {
-        // Free the previous batch's delivered payloads. Slices the caller
-        // received via `ProcessResult.reorder_data` are valid up to (but
-        // not including) the next `deliverReordered` call on the same
-        // socket — that's the contract documented on `ProcessResult`.
+        const r = self.reorder orelse return 0;
+        // Free the previous batch's delivered payloads even when nothing is
+        // currently buffered. Slices the caller received via
+        // `ProcessResult.reorder_data` are valid up to (but not including)
+        // the next `deliverReordered` call on the same socket — that's the
+        // contract documented on `ProcessResult`.
         if (self.allocator) |alloc| {
-            for (self.delivered_payloads[0..self.delivered_count]) |maybe| {
+            for (r.delivered_payloads[0..r.delivered_count]) |maybe| {
                 if (maybe) |buf| alloc.free(buf);
             }
         }
-        @memset(self.delivered_payloads[0..self.delivered_count], null);
-        self.delivered_count = 0;
+        @memset(r.delivered_payloads[0..r.delivered_count], null);
+        r.delivered_count = 0;
+        if (r.reorder_count == 0) return 0;
 
         var count: u16 = 0;
-        while (count < max_reorder_buf) {
+        while (count < max_reorder_buf and r.reorder_count > 0) {
             const next_seq = self.ack_nr +% 1;
             const idx: usize = next_seq % max_reorder_buf;
-            if (!self.reorder_buf[idx].present or self.reorder_buf[idx].seq_nr != next_seq) break;
+            if (!r.reorder_buf[idx].present or r.reorder_buf[idx].seq_nr != next_seq) break;
             self.ack_nr = next_seq;
             // Transfer ownership: the slice stays alive in
             // `delivered_payloads` so the caller can read it through
             // `result.reorder_data` for the duration of result handling.
-            const owned = self.reorder_buf[idx].data;
-            self.delivered_payloads[count] = owned;
-            result.reorder_data[count] = owned;
-            self.reorder_buf[idx].data = null;
-            self.reorder_buf[idx].present = false;
+            const owned = r.reorder_buf[idx].data;
+            r.delivered_payloads[count] = owned;
+            r.reorder_buf[idx].data = null;
+            r.reorder_buf[idx].present = false;
+            r.reorder_count -= 1;
             count += 1;
         }
-        self.delivered_count = count;
+        r.delivered_count = count;
+        if (count > 0) result.reorder_data = r.delivered_payloads[0..count];
         return count;
     }
 };
@@ -1199,12 +1234,13 @@ pub const ProcessResult = struct {
     reorder_delivered: u16 = 0,
     /// Slices to the payloads delivered from the reorder buffer.
     /// Indexed `[0, reorder_delivered)`, in ascending sequence order.
-    /// Each slice references socket-owned storage (`UtpSocket.delivered_payloads`)
-    /// and remains valid until the next call to `processPacket` on the
-    /// same socket, after which the storage may be freed and reused.
+    /// Each slice references socket-owned storage
+    /// (`ReorderState.delivered_payloads`) and remains valid until the next
+    /// call to `processPacket` on the same socket, after which the storage
+    /// may be freed and reused. Empty when nothing was delivered.
     /// The caller must consume (or copy) these payloads before the next
-    /// processPacket invocation.
-    reorder_data: [max_reorder_buf]?[]const u8 = @as([max_reorder_buf]?[]const u8, @splat(null)),
+    /// processPacket invocation, or before the socket is destroyed.
+    reorder_data: []const ?[]u8 = &.{},
 
     pub fn setResponse(self: *ProcessResult, packet: AckPacket) void {
         self.response = packet.bytes;
@@ -1771,15 +1807,15 @@ test "reorder buffer rejects out-of-window seq numbers" {
 
     // Buffer a legitimate seq 5.
     _ = sock.processPacket(makeReorderHdr(5), "legit", 200);
-    try std.testing.expect(sock.reorder_buf[5].present);
-    try std.testing.expectEqualStrings("legit", sock.reorder_buf[5].data.?);
+    try std.testing.expect(sock.reorder.?.reorder_buf[5].present);
+    try std.testing.expectEqualStrings("legit", sock.reorder.?.reorder_buf[5].data.?);
 
     // Send a seq beyond the reorder window with the same slot index. This
     // must not displace the legitimate seq 5 entry.
     _ = sock.processPacket(makeReorderHdr(5 + max_reorder_buf), "evilevil", 200);
-    try std.testing.expect(sock.reorder_buf[5].present);
-    try std.testing.expectEqualStrings("legit", sock.reorder_buf[5].data.?);
-    try std.testing.expectEqual(@as(u16, 5), sock.reorder_buf[5].seq_nr);
+    try std.testing.expect(sock.reorder.?.reorder_buf[5].present);
+    try std.testing.expectEqualStrings("legit", sock.reorder.?.reorder_buf[5].data.?);
+    try std.testing.expectEqual(@as(u16, 5), sock.reorder.?.reorder_buf[5].seq_nr);
 }
 
 test "FIN transitions to closed" {
@@ -2907,4 +2943,157 @@ test "an active UDP send keeps the datagram immutable through timeout and ACK" {
     try std.testing.expectEqual(handle.capacity, pool.stats().used_bytes);
     pool.free(entries[0].handle);
     try std.testing.expectEqual(0, pool.stats().used_bytes);
+}
+
+test "uTP socket and process result stay compact" {
+    try std.testing.expect(@sizeOf(UtpSocket) < 1024);
+    try std.testing.expect(@sizeOf(ProcessResult) < 256);
+}
+
+test "in-order data never allocates reorder state or selective ACK" {
+    const allocator = std.testing.allocator;
+    var sock = UtpSocket{};
+    sock.allocator = allocator;
+    sock.state = .connected;
+    sock.send_id = 10;
+    sock.ack_nr = 0;
+    defer sock.deinit();
+
+    for (1..10) |i| {
+        const result = sock.processPacket(makeReorderHdr(@intCast(i)), "data", 200);
+        try std.testing.expect(result.data != null);
+        try std.testing.expectEqual(@as(u16, 0), result.reorder_delivered);
+        try std.testing.expectEqual(@as(usize, 0), result.reorder_data.len);
+        try std.testing.expectEqual(@as(u8, Header.size), result.response_len);
+        try std.testing.expectEqual(Extension.none, Header.decode(result.response.?[0..Header.size]).?.extension);
+        try std.testing.expect(sock.reorder == null);
+    }
+    try std.testing.expect(sock.buildSelectiveAck() == null);
+}
+
+test "reorder count stays exact on duplicate replacement and OOM" {
+    const allocator = std.testing.allocator;
+    var sock = UtpSocket{};
+    sock.allocator = allocator;
+    sock.state = .connected;
+    sock.send_id = 10;
+    sock.ack_nr = 0;
+    defer sock.deinit();
+
+    _ = sock.processPacket(makeReorderHdr(3), "one", 200);
+    try std.testing.expectEqual(@as(u16, 1), sock.reorder.?.reorder_count);
+    _ = sock.processPacket(makeReorderHdr(3), "two", 200);
+    try std.testing.expectEqual(@as(u16, 1), sock.reorder.?.reorder_count);
+    _ = sock.processPacket(makeReorderHdr(2), "two-gap", 200);
+    try std.testing.expectEqual(@as(u16, 2), sock.reorder.?.reorder_count);
+
+    // OOM on a duplicate replacement: the prior occupant was freed, so the
+    // slot and its count contribution must be dropped cleanly.
+    var failing: std.testing.FailingAllocator = .init(allocator, .{});
+    sock.allocator = failing.allocator();
+    failing.fail_index = failing.alloc_index;
+    _ = sock.processPacket(makeReorderHdr(3), "oom", 200);
+    try std.testing.expectEqual(@as(u16, 1), sock.reorder.?.reorder_count);
+    try std.testing.expect(!sock.reorder.?.reorder_buf[3].present);
+    sock.allocator = allocator;
+
+    // Fill the gap: only seq 2 survives to be delivered.
+    const result = sock.processPacket(makeReorderHdr(1), "one-gap", 200);
+    try std.testing.expectEqual(@as(u16, 1), result.reorder_delivered);
+    try std.testing.expectEqual(@as(usize, 1), result.reorder_data.len);
+    try std.testing.expectEqualStrings("two-gap", result.reorder_data[0].?);
+    try std.testing.expectEqual(@as(u16, 0), sock.reorder.?.reorder_count);
+    try std.testing.expectEqual(@as(u16, 2), sock.ack_nr);
+}
+
+test "reorder delivered batch is freed on next in-order packet" {
+    const allocator = std.testing.allocator;
+    var sock = UtpSocket{};
+    sock.allocator = allocator;
+    sock.state = .connected;
+    sock.send_id = 10;
+    sock.ack_nr = 0;
+    defer sock.deinit();
+
+    _ = sock.processPacket(makeReorderHdr(2), "buffered", 200);
+    const first = sock.processPacket(makeReorderHdr(1), "gap", 200);
+    try std.testing.expectEqual(@as(u16, 1), first.reorder_delivered);
+    try std.testing.expectEqualStrings("buffered", first.reorder_data[0].?);
+    const r = sock.reorder.?;
+    try std.testing.expectEqual(@as(u16, 0), r.reorder_count);
+    try std.testing.expectEqual(@as(u16, 1), r.delivered_count);
+    try std.testing.expect(r.delivered_payloads[0] != null);
+
+    // The next in-order packet sees reorder_count == 0, but must still free
+    // the previous batch's delivered payloads.
+    const second = sock.processPacket(makeReorderHdr(3), "next", 300);
+    try std.testing.expectEqual(@as(u16, 0), second.reorder_delivered);
+    try std.testing.expectEqual(@as(usize, 0), second.reorder_data.len);
+    try std.testing.expectEqual(@as(u16, 0), r.delivered_count);
+    try std.testing.expectEqual(@as(?[]u8, null), r.delivered_payloads[0]);
+}
+
+test "reorder handles sequence wrap 65534, 65535, 0, 1" {
+    const allocator = std.testing.allocator;
+    var sock = UtpSocket{};
+    sock.allocator = allocator;
+    sock.state = .connected;
+    sock.send_id = 10;
+    sock.ack_nr = 65533;
+    defer sock.deinit();
+
+    _ = sock.processPacket(makeReorderHdr(65535), "a", 200);
+    const r0 = sock.processPacket(makeReorderHdr(0), "b", 200);
+    const resp = r0.response.?;
+    try std.testing.expectEqual(Extension.selective_ack, Header.decode(resp[0..Header.size]).?.extension);
+    const sack = SelectiveAck.decode(resp[Header.size..r0.response_len]).?;
+    try std.testing.expect(sack.isAcked(0));
+    try std.testing.expect(sack.isAcked(1));
+    try std.testing.expect(!sack.isAcked(2));
+    _ = sock.processPacket(makeReorderHdr(1), "c", 200);
+
+    const result = sock.processPacket(makeReorderHdr(65534), "gap", 200);
+    try std.testing.expectEqualStrings("gap", result.data.?);
+    try std.testing.expectEqual(@as(u16, 3), result.reorder_delivered);
+    try std.testing.expectEqualStrings("a", result.reorder_data[0].?);
+    try std.testing.expectEqualStrings("b", result.reorder_data[1].?);
+    try std.testing.expectEqualStrings("c", result.reorder_data[2].?);
+    try std.testing.expectEqual(@as(u16, 1), sock.ack_nr);
+    try std.testing.expectEqual(@as(u16, 0), sock.reorder.?.reorder_count);
+    try std.testing.expect(sock.buildSelectiveAck() == null);
+    const final_hdr = Header.decode(result.response.?[0..Header.size]).?;
+    try std.testing.expectEqual(Extension.none, final_hdr.extension);
+    try std.testing.expectEqual(@as(u16, 1), final_hdr.ack_nr);
+}
+
+test "FIN and RESET with buffered reorder entries return empty reorder data" {
+    const allocator = std.testing.allocator;
+    for ([_]PacketType{ .st_fin, .st_reset }) |kind| {
+        var sock = UtpSocket{};
+        sock.allocator = allocator;
+        sock.state = .connected;
+        sock.send_id = 10;
+        sock.ack_nr = 0;
+        _ = sock.processPacket(makeReorderHdr(5), "xxx", 200);
+        _ = sock.processPacket(makeReorderHdr(7), "yyy", 200);
+        try std.testing.expectEqual(@as(u16, 2), sock.reorder.?.reorder_count);
+
+        const hdr = Header{
+            .packet_type = kind,
+            .extension = .none,
+            .connection_id = 10,
+            .timestamp_us = 300,
+            .timestamp_diff_us = 0,
+            .wnd_size = 0,
+            .seq_nr = 1,
+            .ack_nr = 0,
+        };
+        const result = sock.processPacket(hdr, &.{}, 300);
+        try std.testing.expectEqual(@as(u16, 0), result.reorder_delivered);
+        try std.testing.expectEqual(@as(usize, 0), result.reorder_data.len);
+        try std.testing.expect(sock.state == .closed or sock.state == .reset);
+        try std.testing.expect(sock.reorder != null);
+        sock.deinit();
+        try std.testing.expect(sock.reorder == null);
+    }
 }

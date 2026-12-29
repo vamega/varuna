@@ -184,16 +184,16 @@ pub const UtpManager = struct {
         };
 
         // Check for connection close. Note: freeSlot destroys the
-        // socket and frees `sock.delivered_payloads`, so any slices
-        // we copied into `packet_result.reorder_data` would dangle.
-        // The protocol guarantees no data is delivered for a closed/
-        // reset socket — `processPacket` short-circuits in `.st_fin`
-        // and `.st_reset` before reaching the data path — so an
-        // empty `reorder_data` is the only safe outcome here.
+        // socket and frees its ReorderState including `delivered_payloads`,
+        // which `result.reorder_data` views. The protocol guarantees no
+        // data is delivered for a closed/reset socket — `processPacket`
+        // short-circuits in `.st_fin` and `.st_reset` before reaching the
+        // data path — so an empty `reorder_data` is the only safe outcome
+        // here. Clear it before freeSlot so it never dangles.
         if (sock.state == .closed or sock.state == .reset) {
             packet_result.closed = true;
             packet_result.reorder_delivered = 0;
-            packet_result.reorder_data = @as([utp.max_reorder_buf]?[]const u8, @splat(null));
+            packet_result.reorder_data = &.{};
             self.freeSlot(slot);
         }
 
@@ -487,9 +487,10 @@ pub const PacketResult = struct {
     reorder_delivered: u16 = 0,
     /// Slices to payloads delivered from the reorder buffer (in
     /// ascending sequence order). Each slice points into per-socket
-    /// owned storage and is only valid until the next call to
-    /// `UtpManager.processPacket` on the same connection.
-    reorder_data: [utp.max_reorder_buf]?[]const u8 = @as([utp.max_reorder_buf]?[]const u8, @splat(null)),
+    /// owned storage and is only valid while the slot generation is
+    /// unchanged and until the next call to `UtpManager.processPacket`
+    /// on the same connection. Empty when nothing was delivered.
+    reorder_data: []const ?[]u8 = &.{},
     remote: net.Address,
     new_connection: bool,
     /// The other side ended the connection. `slot` is free for another one.
@@ -1058,4 +1059,77 @@ test "manager rejects datagram with truncated extension chain" {
     // Manager should drop the malformed datagram cleanly (no crash).
     const result = mgr.processPacket(&pkt, remote, 2_000_000);
     try std.testing.expect(result == null);
+}
+
+test "uTP packet result stays compact" {
+    try std.testing.expect(@sizeOf(PacketResult) < 384);
+}
+
+test "manager reorder result views delivered payloads and clears on close" {
+    var mgr = UtpManager.init(std.testing.allocator);
+    defer mgr.deinit();
+    const remote = net.Address.initIp4(.{ 10, 0, 0, 1 }, 6881);
+
+    const syn_hdr = Header{
+        .packet_type = .st_syn,
+        .extension = .none,
+        .connection_id = 500,
+        .timestamp_us = 1_000_000,
+        .timestamp_diff_us = 0,
+        .wnd_size = 65536,
+        .seq_nr = 1,
+        .ack_nr = 0,
+    };
+    const syn_buf = syn_hdr.encode();
+    _ = mgr.processPacket(&syn_buf, remote, 1_000_000).?;
+    const slot = mgr.accept().?;
+    const conn_id = mgr.getSocket(slot).?.recv_id;
+
+    var pkt_buf: [Header.size + 16]u8 = undefined;
+    for ([_]struct { seq: u16, text: []const u8 }{
+        .{ .seq = 4, .text = "four" },
+        .{ .seq = 3, .text = "three" },
+        .{ .seq = 2, .text = "two" },
+    }, 0..) |item, i| {
+        const now: u32 = 1_001_000 + @as(u32, @intCast(i)) * 100;
+        const hdr = Header{
+            .packet_type = .st_data,
+            .extension = .none,
+            .connection_id = conn_id,
+            .timestamp_us = now,
+            .timestamp_diff_us = 0,
+            .wnd_size = 65536,
+            .seq_nr = item.seq,
+            .ack_nr = 0,
+        };
+        @memcpy(pkt_buf[0..Header.size], &hdr.encode());
+        @memcpy(pkt_buf[Header.size..][0..item.text.len], item.text);
+        const res = mgr.processPacket(pkt_buf[0 .. Header.size + item.text.len], remote, now).?;
+        if (item.seq == 2) {
+            try std.testing.expectEqualStrings("two", res.data.?);
+            try std.testing.expectEqual(@as(u16, 2), res.reorder_delivered);
+            try std.testing.expectEqual(@as(usize, 2), res.reorder_data.len);
+            try std.testing.expectEqualStrings("three", res.reorder_data[0].?);
+            try std.testing.expectEqualStrings("four", res.reorder_data[1].?);
+        }
+    }
+
+    // FIN closes the socket; the manager must drop the reorder view before
+    // freeing the socket's ReorderState.
+    const fin_hdr = Header{
+        .packet_type = .st_fin,
+        .extension = .none,
+        .connection_id = conn_id,
+        .timestamp_us = 1_002_000,
+        .timestamp_diff_us = 0,
+        .wnd_size = 0,
+        .seq_nr = 5,
+        .ack_nr = 0,
+    };
+    const fin_buf = fin_hdr.encode();
+    const fin_res = mgr.processPacket(&fin_buf, remote, 1_002_000).?;
+    try std.testing.expect(fin_res.closed);
+    try std.testing.expectEqual(@as(u16, 0), fin_res.reorder_delivered);
+    try std.testing.expectEqual(@as(usize, 0), fin_res.reorder_data.len);
+    try std.testing.expect(mgr.getSocket(slot) == null);
 }
