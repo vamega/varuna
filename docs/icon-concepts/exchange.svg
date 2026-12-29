@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <title>Varuna — Exchange</title>
+  <defs>
+    <linearGradient id="exchange-up" gradientUnits="userSpaceOnUse" x1="52" y1="39" x2="74" y2="121">
+      <stop stop-color="#00c9fb"/>
+      <stop offset=".55" stop-color="#1576ff"/>
+      <stop offset="1" stop-color="#3c2bf1"/>
+    </linearGradient>
+    <linearGradient id="exchange-down" gradientUnits="userSpaceOnUse" x1="61" y1="9" x2="84" y2="99">
+      <stop stop-color="#c346ff"/>
+      <stop offset=".52" stop-color="#9332f4"/>
+      <stop offset="1" stop-color="#6220d9"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#exchange-up)" d="M51 40L64 66L54 63
+    C46 74 44 83 51 93C62 108 88 111 105 84
+    C102 105 85 120 64 120C41 120 23 102 23 80
+    Q23 70 34 59L24 61Z"/>
+  <path fill="url(#exchange-down)" d="M64 7
+    C76 32 105 55 105 77L77 99L64 73L74 76
+    C78 65 68 53 57 42C50 35 49 30 54 23Q60 14 64 7Z"/>
+</svg>

@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <title>Varuna — Current</title>
+  <defs>
+    <linearGradient id="current-fall" gradientUnits="userSpaceOnUse" x1="23" y1="28" x2="55" y2="107">
+      <stop stop-color="#2f48f4"/>
+      <stop offset=".54" stop-color="#6326ee"/>
+      <stop offset="1" stop-color="#a33bff"/>
+    </linearGradient>
+    <linearGradient id="current-rise" gradientUnits="userSpaceOnUse" x1="57" y1="118" x2="101" y2="17">
+      <stop stop-color="#5625df"/>
+      <stop offset=".3" stop-color="#175bff"/>
+      <stop offset=".69" stop-color="#00b7ff"/>
+      <stop offset="1" stop-color="#10e5d6"/>
+    </linearGradient>
+    <linearGradient id="current-curl" gradientUnits="userSpaceOnUse" x1="86" y1="25" x2="77" y2="65">
+      <stop stop-color="#1252bf"/>
+      <stop offset="1" stop-color="#0bd5ff"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#current-fall)" d="M6 29h25c10 0 13 4 17 15
+    C54 61 59 74 65 81C57 89 53 96 52.75 104L57 107L52 108
+    C38 92 19 46 6 29Z"/>
+  <path fill="url(#current-curl)" d="M67 43C76 31 90 34 89 46
+    C88 53 81 63 75 71C88 65 105 48 100 34C95 21 72 23 67 43Z"/>
+  <path fill="url(#current-rise)" d="M67 43C68 27 80 15 95 15
+    C114 15 127 34 117 54C110 68 85 100 72 111
+    C63 119 59 116 52 108C51 98 64 88 76 77
+    C89 65 100 51 98 39C96 26 76 24 67 43Z"/>
+</svg>

@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <title>Varuna — Piecewave</title>
+  <path fill="#2855f6" d="M8 83C30 58 18 14 76 14V35H93V65
+    C78 36 42 65 67 84C77 92 94 93 119 73
+    C108 120 34 134 8 83Z"/>
+  <path fill="#0baeff" d="M8 83C30 58 18 14 76 14V35
+    C43 35 53 77 8 83Z"/>
+  <path fill="#7739ee" d="M8 83C38 55 62 118 119 73
+    C108 120 34 134 8 83Z"/>
+  <path fill="#10d6cf" d="M82 13h16v16H82Z"/>
+  <path fill="#0baeff" d="M99 35h16v16H99Z"/>
+  <path fill="#10d6cf" d="M99 57h13v13H99Z"/>
+</svg>
