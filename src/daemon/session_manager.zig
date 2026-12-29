@@ -3943,12 +3943,17 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 while (el.urgent_torrents.pop()) |torrent_id| {
                     const tc = el.getTorrentContext(torrent_id) orelse continue;
                     const hex = std.fmt.bytesToHex(tc.info_hash, .lower);
-                    const session = self.sessions.get(&hex) orelse blk: {
+                    const session = blk: {
+                        if (self.sessions.get(&hex)) |candidate| {
+                            if (candidate.torrent_id_in_shared == torrent_id) break :blk candidate;
+                        }
                         const v2 = tc.info_hash_v2 orelse continue;
                         const v2_hex = std.fmt.bytesToHex(v2, .lower);
-                        break :blk self.sessions.get(&v2_hex) orelse continue;
+                        if (self.sessions.get(&v2_hex)) |candidate| {
+                            if (candidate.torrent_id_in_shared == torrent_id) break :blk candidate;
+                        }
+                        continue;
                     };
-                    if (session.torrent_id_in_shared != torrent_id) continue;
                     if (self.stepSession(session, &completing_move)) new_seed = true;
                     if (isBusy(session)) self.noteBusy(session);
                 }
@@ -5502,7 +5507,7 @@ test "a hybrid torrent keyed by its v2 hash steps immediately on an urgent notif
     defer sm.sessions.clearRetainingCapacity();
     sm.shared_event_loop = &loop;
 
-    const count = SessionScan.per_pass_max + 1;
+    const count = SessionScan.per_pass_max + 2;
     const sessions = try a.alloc(SimSession, count);
     defer a.free(sessions);
     var v2: [32]u8 = undefined;
@@ -5529,6 +5534,9 @@ test "a hybrid torrent keyed by its v2 hash steps immediately on an urgent notif
             // its truncated v2 hash, which differs from its v1 info hash.
             session.info_hash_v2 = v2;
             session.info_hash_hex = std.fmt.bytesToHex(v2_truncated, .lower);
+        } else if (i == 1) {
+            // A paused v1-only magnet shares the hybrid's v1 info hash.
+            session.info_hash_hex = std.fmt.bytesToHex(session.info_hash, .lower);
         } else {
             var suffix: [8]u8 = undefined;
             std.mem.writeInt(u64, &suffix, i, .big);
@@ -5542,7 +5550,10 @@ test "a hybrid torrent keyed by its v2 hash steps immediately on an urgent notif
     try std.testing.expectEqual(@as(usize, 0), sm.step_steps);
 
     const hybrid = &sessions[0];
+    const v1_twin = &sessions[1];
     try std.testing.expect(!std.mem.eql(u8, &hybrid.info_hash, &v2_truncated));
+    try std.testing.expectEqual(hybrid.info_hash, v1_twin.info_hash);
+    try std.testing.expect(v1_twin.torrent_id_in_shared == null);
     const tid = try loop.addTorrentContext(.{
         .shared_fds = &.{},
         .info_hash = hybrid.info_hash,
