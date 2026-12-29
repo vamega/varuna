@@ -5760,8 +5760,8 @@
     .{
         .name = "store-batch-drains-while-corked",
         .file = "src/storage/torrent_store_writer.zig",
-        .old = "        while (self.waiting.changes.items.len == 0 or (self.batch_depth > 0 and !self.stopping)) {\n            if (self.waiting.changes.items.len == 0 and self.stopping) return null;\n            self.changed.wait(&self.mutex);\n        }",
-        .new = "        while (self.waiting.changes.items.len == 0) {\n            if (self.stopping) return null;\n            self.changed.wait(&self.mutex);\n        }",
+        .old = "        if (self.batch_depth == 0 or self.stopping) return true;\n        return self.waiting.changes.items.len >= batch_drain_changes or\n            self.waiting.arena.queryCapacity() >= self.options.backlog_bytes_max / 2;",
+        .new = "        return true;",
     },
     .{
         .name = "delete-job-stalls-on-non-io-stage",
