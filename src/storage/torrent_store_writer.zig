@@ -7,8 +7,10 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+const posix_sim = @import("posix_compat").sim;
 const sync = @import("sync_compat");
 const thread = @import("thread_compat");
+const Waker = @import("../io/io_interface.zig").Waker;
 const store_mod = @import("torrent_store.zig");
 const TorrentStore = store_mod.TorrentStore;
 const Change = store_mod.Change;
@@ -37,6 +39,8 @@ pub const Options = struct {
     retry_delay_ms: u64 = 1000,
     /// Attempts after `stop`, before the changes are given up.
     stop_attempts_max: u32 = 5,
+    /// Log a warning when a single commit takes at least this long (0 disables).
+    slow_commit_warn_ms: u64 = 2000,
 };
 
 pub const TorrentStoreWriter = struct {
@@ -47,6 +51,8 @@ pub const TorrentStoreWriter = struct {
 
     mutex: sync.Mutex = .{},
     changed: sync.Condition = .{},
+    waker: ?Waker = null,
+    has_waker: std.atomic.Value(bool) = .init(false),
     waiting: Batch,
     submitted: Ticket = 0,
     /// All tickets up to this one are saved or rejected.
@@ -141,6 +147,26 @@ pub const TorrentStoreWriter = struct {
         return self.settled == self.submitted;
     }
 
+    /// Attach a backend waker so the event loop wakes immediately when a ticket
+    /// settles instead of waiting for its next periodic timeout.
+    pub fn setWaker(self: *TorrentStoreWriter, waker: Waker) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.waker = waker;
+        self.has_waker.store(true, .release);
+    }
+
+    pub fn clearWaker(self: *TorrentStoreWriter) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.waker = null;
+        self.has_waker.store(false, .release);
+    }
+
+    pub fn hasWaker(self: *const TorrentStoreWriter) bool {
+        return self.has_waker.load(.acquire);
+    }
+
     /// Wait until all changes so far are saved or rejected. Not for the
     /// event-loop thread: it waits as long as the database is unusable.
     pub fn flush(self: *TorrentStoreWriter) void {
@@ -199,6 +225,9 @@ pub const TorrentStoreWriter = struct {
         var attempts_after_stop: u32 = 0;
         var failures: u32 = 0;
         while (true) {
+            const started = if (comptime posix_sim == null)
+                std.Io.Timestamp.now(std.Io.Threaded.global_single_threaded.io(), .awake)
+            else {};
             self.store.apply(changes) catch |err| switch (err) {
                 error.SqliteRejected => return error.SqliteRejected,
                 error.SqliteUnavailable => {
@@ -213,6 +242,18 @@ pub const TorrentStoreWriter = struct {
                     return error.GivenUp;
                 },
             };
+            if (comptime posix_sim == null) {
+                if (self.options.slow_commit_warn_ms > 0) {
+                    const finished = std.Io.Timestamp.now(std.Io.Threaded.global_single_threaded.io(), .awake);
+                    const ns = started.durationTo(finished).nanoseconds;
+                    if (ns > 0) {
+                        const elapsed_ms: u64 = @intCast(@divTrunc(ns, std.time.ns_per_ms));
+                        if (elapsed_ms >= self.options.slow_commit_warn_ms) {
+                            log.warn("slow resume DB commit", .{ .elapsed_ms = elapsed_ms, .changes = changes.len });
+                        }
+                    }
+                }
+            }
             if (failures > 0) {
                 self.setDiskFull(false);
                 log.info("torrents are saved again", .{});
@@ -243,19 +284,57 @@ pub const TorrentStoreWriter = struct {
     }
 
     fn settle(self: *TorrentStoreWriter, count: u64, result: Status) void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
-        for (0..count) |_| {
-            self.settled += 1;
-            if (result == .rejected) self.rejected.append(self.allocator, self.settled) catch {
-                self.unrecorded_rejections += 1;
-                if (self.rejection_tracking_lost_from == null) self.rejection_tracking_lost_from = self.settled;
-            };
-        }
-        assert(self.settled <= self.submitted);
-        self.changed.broadcast();
+        const waker = blk: {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            for (0..count) |_| {
+                self.settled += 1;
+                if (result == .rejected) self.rejected.append(self.allocator, self.settled) catch {
+                    self.unrecorded_rejections += 1;
+                    if (self.rejection_tracking_lost_from == null) self.rejection_tracking_lost_from = self.settled;
+                };
+            }
+            assert(self.settled <= self.submitted);
+            self.changed.broadcast();
+            break :blk self.waker;
+        };
+        if (waker) |w| w.wake();
     }
 };
+
+test "settling a store ticket wakes the attached waker" {
+    var wakes: usize = 0;
+    const waker: Waker = .{
+        .ctx = &wakes,
+        .wake_fn = struct {
+            fn wake(ctx: ?*anyopaque) void {
+                const count: *usize = @ptrCast(@alignCast(ctx.?));
+                count.* += 1;
+            }
+        }.wake,
+    };
+    var writer = TorrentStoreWriter{
+        .allocator = std.testing.allocator,
+        .store = undefined,
+        .options = .{},
+        .thread = undefined,
+        .waiting = .init(std.testing.allocator),
+        .submitted = 2,
+    };
+    defer writer.waiting.arena.deinit();
+
+    try std.testing.expect(!writer.hasWaker());
+    writer.setWaker(waker);
+    try std.testing.expect(writer.hasWaker());
+
+    writer.settle(1, .saved);
+    try std.testing.expectEqual(@as(usize, 1), wakes);
+
+    writer.clearWaker();
+    try std.testing.expect(!writer.hasWaker());
+    writer.settle(1, .saved);
+    try std.testing.expectEqual(@as(usize, 1), wakes);
+}
 
 test "a rejected store ticket cannot appear saved after allocation failure" {
     var storage: [0]u8 = .{};

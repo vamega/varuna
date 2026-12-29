@@ -5703,4 +5703,16 @@
         .old = "if (response.status == 200) return .{ .status = 204, .content_type = \"text/plain\" };",
         .new = "if (response.status == 200) return response;",
     },
+    .{
+        .name = "store-settle-does-not-wake-loop",
+        .file = "src/storage/torrent_store_writer.zig",
+        .old = "if (waker) |w| w.wake();",
+        .new = "_ = waker;",
+    },
+    .{
+        .name = "delete-job-stalls-on-non-io-stage",
+        .file = "src/storage/delete_job.zig",
+        .old = "if (self.io_pending or self.event_stage == prev_stage) return;",
+        .new = "_ = prev_stage; return;",
+    },
 }

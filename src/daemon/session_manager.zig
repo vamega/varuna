@@ -742,6 +742,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             self.restoring.deinit();
             self.removed.deinit();
             if (self.store_writer) |writer| {
+                writer.clearWaker();
                 const lost = writer.destroy();
                 if (lost > 0) log.warn("resume DB changes lost", .{ .changes = lost });
             }
@@ -3039,8 +3040,17 @@ pub fn SessionManagerOf(comptime IO: type) type {
             return self.moves_saved_first.count() > 0;
         }
 
+        fn attachStoreWaker(self: *Self, el: *EventLoop) void {
+            // `SimIO.waker` mutates a non-atomic flag on the loop thread; only
+            // attach real cross-thread backend wakers to the SQLite writer thread.
+            if (comptime IO == @import("../io/sim_io.zig").SimIO) return;
+            const writer = self.store_writer orelse return;
+            if (!writer.hasWaker()) writer.setWaker(el.io.waker());
+        }
+
         pub fn tickMoveJobs(self: *Self) void {
             const el = self.shared_event_loop orelse return;
+            self.attachStoreWaker(el);
             self.tickActiveMoveJobs(el);
             while (self.takeFinishedMove()) |id| {
                 self.commitMoveJob(id) catch |err| {
@@ -3264,6 +3274,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             self.mutex.lock();
             defer self.mutex.unlock();
             const el = self.shared_event_loop orelse return;
+            self.attachStoreWaker(el);
 
             var terminal_ids = std.ArrayList(DeleteJobId).empty;
             defer terminal_ids.deinit(self.allocator);
@@ -3284,7 +3295,18 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 }
             }
 
-            for (waiting.items) |id| self.startDeletionLocked(id);
+            for (waiting.items) |id| {
+                self.startDeletionLocked(id);
+                if (self.delete_jobs.get(id)) |deletion| {
+                    if (deletion.job.isEventLoopRunning()) {
+                        deletion.job.tickOnEventLoop(&el.io);
+                        const p = deletion.job.progress();
+                        if (isTerminalDeleteJobState(p.state) and !deletion.job.hasPendingEventLoopIo()) {
+                            terminal_ids.append(self.allocator, id) catch {};
+                        }
+                    }
+                }
+            }
             for (terminal_ids.items) |id| {
                 const p = self.delete_jobs.get(id).?.job.progress();
                 if (p.errors_seen > 0) {

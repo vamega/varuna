@@ -286,34 +286,36 @@ pub const DeleteJob = struct {
             self.io_result = null;
             try self.handleEventLoopResult(result);
         }
-        if (self.progress().state != .running or self.io_pending) return;
-
-        if (self.cancel_requested.load(.acquire)) {
-            if (self.padding_fd >= 0) {
-                self.event_stage = .close_padding;
-                return self.submitClose(io, self.padding_fd);
+        while (self.progress().state == .running and !self.io_pending) {
+            if (self.cancel_requested.load(.acquire)) {
+                if (self.padding_fd >= 0) {
+                    self.event_stage = .close_padding;
+                    return self.submitClose(io, self.padding_fd);
+                }
+                const idx = self.lastOpenFrame() orelse return self.completeEventLoop(.canceled);
+                self.event_stage = .close_canceled;
+                return self.submitClose(io, self.dir_frames.items[idx].fd);
             }
-            const idx = self.lastOpenFrame() orelse return self.completeEventLoop(.canceled);
-            self.event_stage = .close_canceled;
-            return self.submitClose(io, self.dir_frames.items[idx].fd);
-        }
 
-        switch (self.event_stage) {
-            .idle => {},
-            .unlink_file => try self.submitUnlinkFile(io),
-            .stat_padding, .open_padding, .read_padding, .unlink_padding => try self.submitPadding(io),
-            .close_padding => try self.submitClose(io, self.padding_fd),
-            .ask_owner => if (self.owner.?.spare(self.owner.?.context, self)) {
-                self.padding_index = 0;
-                self.event_stage = .unlink_padding;
-            },
-            .prepare_cleanup_root => try self.prepareCleanupRoot(),
-            .open_dir => try self.submitOpenDir(io),
-            .read_dir => try self.submitReadDir(io),
-            .close_dir => try self.submitCloseDir(io),
-            .remove_dir => try self.submitRemoveDir(io),
-            .close_canceled => {}, // Only after a cancel, which is above.
-            .done => self.completeEventLoop(.succeeded),
+            const prev_stage = self.event_stage;
+            switch (self.event_stage) {
+                .idle => return,
+                .unlink_file => try self.submitUnlinkFile(io),
+                .stat_padding, .open_padding, .read_padding, .unlink_padding => try self.submitPadding(io),
+                .close_padding => try self.submitClose(io, self.padding_fd),
+                .ask_owner => if (self.owner.?.spare(self.owner.?.context, self)) {
+                    self.padding_index = 0;
+                    self.event_stage = .unlink_padding;
+                } else return,
+                .prepare_cleanup_root => try self.prepareCleanupRoot(),
+                .open_dir => try self.submitOpenDir(io),
+                .read_dir => try self.submitReadDir(io),
+                .close_dir => try self.submitCloseDir(io),
+                .remove_dir => try self.submitRemoveDir(io),
+                .close_canceled => return, // Only after a cancel, which is above.
+                .done => self.completeEventLoop(.succeeded),
+            }
+            if (self.io_pending or self.event_stage == prev_stage) return;
         }
     }
 
@@ -826,6 +828,58 @@ test "DeleteJob: single-file delete keeps save root" {
 
     try simExpectMissing(&io, "/downloads/piece.bin");
     try simExpectExists(&io, "/downloads");
+}
+
+test "DeleteJob: non-IO stage transitions advance without extra idle ticks" {
+    const testing = std.testing;
+
+    var io = try SimIO.init(testing.allocator, .{});
+    defer io.deinit();
+
+    try simMkdir(&io, "/downloads");
+    try simSeedFile(&io, "/downloads/single.bin", "data");
+    try simMkdir(&io, "/downloads/folder");
+    try simSeedFile(&io, "/downloads/folder/only.bin", "data");
+
+    // Single-file delete: tick 1 submits unlinkat; after unlinkat completes,
+    // tick 2 advances through stat_padding -> prepare_cleanup_root -> done
+    // without waiting for extra idle passes.
+    {
+        var files = [_]DeleteJob.File{.{ .relative_path = "single.bin" }};
+        const job = try DeleteJob.createForFiles(testing.allocator, 10, "/downloads", &files);
+        defer job.destroy();
+        try job.startOnEventLoop(null, null);
+
+        job.tickOnEventLoop(&io);
+        try testing.expect(job.hasPendingEventLoopIo());
+        try io.tick(1);
+
+        job.tickOnEventLoop(&io);
+        try testing.expectEqual(State.succeeded, job.progress().state);
+        try testing.expect(!job.hasPendingEventLoopIo());
+        try simExpectMissing(&io, "/downloads/single.bin");
+    }
+
+    // Folder delete: after unlinkat completes, one tick advances through
+    // stat_padding -> prepare_cleanup_root -> open_dir and immediately submits openat.
+    {
+        var files = [_]DeleteJob.File{.{ .relative_path = "folder/only.bin" }};
+        const job = try DeleteJob.createForFiles(testing.allocator, 11, "/downloads", &files);
+        defer job.destroy();
+        try job.startOnEventLoop(null, null);
+
+        job.tickOnEventLoop(&io);
+        try testing.expect(job.hasPendingEventLoopIo());
+        try io.tick(1);
+
+        job.tickOnEventLoop(&io);
+        try testing.expectEqual(State.running, job.progress().state);
+        try testing.expectEqual(DeleteJob.EventStage.open_dir, job.event_stage);
+        try testing.expect(job.hasPendingEventLoopIo());
+
+        try expectSimEventLoopEventuallyState(job, &io, .succeeded, 16);
+        try simExpectMissing(&io, "/downloads/folder");
+    }
 }
 
 test "DeleteJob: a canceled job closes the directories that it reads" {

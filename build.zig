@@ -1668,7 +1668,7 @@ pub fn build(b: *std.Build) void {
         // Short seeds in which every kind of event happens (`--pick` names them),
         // each run twice: the same seed must give the same run.
         const sim_short_cmd = b.addRunArtifact(sim_daemon_exe);
-        sim_short_cmd.addArgs(&.{ "--seeds", "462,634,376,110,132,16,823,892,713,957,102,3,960,38,177,9,10,66,57,2,5,19,78,100,663,1142,1938,1342,2024", "--jobs", "4", "--twice", "--require" });
+        sim_short_cmd.addArgs(&.{ "--seeds", "462,634,376,110,132,16,823,892,713,957,102,3,960,38,177,9,10,66,57,2,5,19,78,100,663,1142,1938,1342,2024,299", "--jobs", "4", "--twice", "--require" });
         b.step("test-sim-daemon", "Simulate whole daemons with a few fixed seeds").dependOn(&sim_short_cmd.step);
         test_extra_step.dependOn(&sim_short_cmd.step);
 
