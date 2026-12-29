@@ -5763,4 +5763,10 @@
         .old = "if (self.io_pending or self.event_stage == prev_stage) return;",
         .new = "_ = prev_stage; return;",
     },
+    .{
+        .name = "candidate-index-moved-entry-not-reindexed",
+        .file = "src/io/peer_candidates.zig",
+        .old = "                    const slot = self.index.getPtr(moved_key) orelse unreachable;\n                    slot.* = @intCast(evict_idx);",
+        .new = "                    const slot = self.index.getPtr(moved_key) orelse unreachable;\n                    _ = slot;",
+    },
 }

@@ -135,6 +135,7 @@ canceled-resize-leaks-mapping	tests.all	io_backend_parity_test.test.closeSocket 
 canceled-resize-unmaps-under-older-sync	tests.all	io_backend_parity_test.test.closeSocket leaves the mapping of a canceled resize to a sync that still reads it
 cancelled-response-keeps-buffer	src.root	io.protocol.test.cancel removes matching queued response
 cancelled-start-waits-for-others	src.root	io.worker_pool.test.a job that has not begun is taken back without a wait for the others
+candidate-index-moved-entry-not-reindexed	src.root	io.peer_candidates.test.eviction keeps index bookkeeping and hints consistent after swapRemove
 carrier-network-is-public	src.root	net.address.test.local addresses are known in every form
 category-name-allows-dot-components	tests.all	api_categories_test.test.category names that look like path components are refused
 checked-piece-checked-again	src.root	io.seed_handler.test.a v2 piece that nobody checked is sent only if its hash is right
