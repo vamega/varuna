@@ -29,6 +29,7 @@ test {
     _ = @import("importer_test.zig");
     _ = @import("io_backend_parity_test.zig");
     _ = @import("io_random_test.zig");
+    _ = @import("io_uring_policy_test.zig");
     _ = @import("kqueue_mmap_io_test.zig");
     _ = @import("kqueue_posix_io_test.zig");
     _ = @import("magnet_test.zig");
