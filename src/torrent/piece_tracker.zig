@@ -365,6 +365,41 @@ pub const PieceTracker = struct {
         return field.bits[byte] & (@as(u8, 255) << @intCast(8 - remaining));
     }
 
+    fn tailByteMask(piece_count: u32) u8 {
+        const rem = piece_count % 8;
+        if (rem == 0) return 0xFF;
+        return @as(u8, 0xFF) << @intCast(8 - rem);
+    }
+
+    /// Pieces in `byte` that are unclaimed, not complete, and allowed by the
+    /// wanted and checkable masks, in MSB-first wire order.
+    fn eligibleByte(self: *const PieceTracker, byte: usize) u8 {
+        var mask = ~(self.complete.bits[byte] | self.in_progress.bits[byte]);
+        if (self.wanted) |wanted| mask &= maskByte(&wanted, byte);
+        if (self.checkable) |checkable| mask &= maskByte(checkable, byte);
+        if (byte + 1 == self.complete.bits.len) mask &= tailByteMask(self.piece_count);
+        return mask;
+    }
+
+    /// First globally eligible unclaimed piece at or after `start`, or
+    /// `piece_count` when there is none.
+    fn nextEligibleFrom(self: *const PieceTracker, start: u32) u32 {
+        if (start >= self.piece_count) return self.piece_count;
+        const bits = self.complete.bits;
+        const start_byte: usize = @intCast(start / 8);
+        const start_mask: u8 = @as(u8, 0xFF) >> @intCast(start % 8);
+        var byte: usize = start_byte;
+        while (byte < bits.len) : (byte += 1) {
+            var mask = self.eligibleByte(byte);
+            if (byte == start_byte) mask &= start_mask;
+            if (mask != 0) {
+                const bit: u3 = @intCast(@clz(mask));
+                return @intCast(byte * 8 + bit);
+            }
+        }
+        return self.piece_count;
+    }
+
     /// Rarest-first selection (the original algorithm, extended with wanted mask).
     fn claimRarestFirstLocked(self: *PieceTracker, peer_has: ?*const Bitfield) ?u32 {
         var best_index: ?u32 = null;
@@ -407,9 +442,7 @@ pub const PieceTracker = struct {
         if (best_index) |idx| {
             self.in_progress.set(idx) catch return null;
             if (idx == new_hint) {
-                var next = idx + 1;
-                while (next < self.piece_count and (!self.mayClaim(next) or self.in_progress.has(next) or self.complete.has(next))) : (next += 1) {}
-                self.scan_hint = next;
+                self.scan_hint = self.nextEligibleFrom(idx + 1);
             } else {
                 self.scan_hint = new_hint;
             }
@@ -425,29 +458,47 @@ pub const PieceTracker = struct {
 
     /// Sequential selection: pick the lowest-index eligible unclaimed piece.
     fn claimSequentialLocked(self: *PieceTracker, peer_has: ?*const Bitfield) ?u32 {
-        var index: u32 = self.scan_hint;
+        if (self.scan_hint >= self.piece_count) return null;
+        const bits = self.complete.bits;
+        const start_byte: usize = @intCast(self.scan_hint / 8);
+        const start_mask: u8 = @as(u8, 0xFF) >> @intCast(self.scan_hint % 8);
         // The first piece that this peer does not have, but others may.
         var skipped: ?u32 = null;
-        while (index < self.piece_count) : (index += 1) {
-            if (!self.mayClaim(index)) continue;
-            if (self.in_progress.has(index)) continue;
+        var byte: usize = start_byte;
+        while (byte < bits.len) : (byte += 1) {
+            var mask = self.eligibleByte(byte);
+            if (byte == start_byte) mask &= start_mask;
+            if (mask == 0) continue;
 
+            var pick = mask;
             if (peer_has) |bf| {
-                if (!bf.has(index)) {
+                const have = mask & maskByte(bf, byte);
+                if (have == 0) {
+                    const bit: u3 = @intCast(@clz(mask));
+                    const index: u32 = @intCast(byte * 8 + bit);
                     if (skipped == null) skipped = index;
                     continue;
                 }
+                if (skipped == null) {
+                    const first_eligible: u3 = @intCast(@clz(mask));
+                    const first_have: u3 = @intCast(@clz(have));
+                    if (first_eligible != first_have) {
+                        const index: u32 = @intCast(byte * 8 + first_eligible);
+                        if (skipped == null) skipped = index;
+                    }
+                }
+                pick = have;
             }
 
+            const bit: u3 = @intCast(@clz(pick));
+            const index: u32 = @intCast(byte * 8 + bit);
             self.in_progress.set(index) catch return null;
             if (skipped) |first| {
                 self.scan_hint = first;
                 return index;
             }
             // Advance scan_hint past this piece.
-            var next = index + 1;
-            while (next < self.piece_count and (!self.mayClaim(next) or self.in_progress.has(next) or self.complete.has(next))) : (next += 1) {}
-            self.scan_hint = next;
+            self.scan_hint = self.nextEligibleFrom(index + 1);
             return index;
         }
 
@@ -559,12 +610,7 @@ pub const PieceTracker = struct {
     pub fn countCompleteInRange(self: *PieceTracker, start: u32, end_exclusive: u32) u32 {
         self.mutex.lock();
         defer self.mutex.unlock();
-        var count: u32 = 0;
-        var idx = start;
-        while (idx < end_exclusive) : (idx += 1) {
-            if (self.complete.has(idx)) count += 1;
-        }
-        return count;
+        return self.complete.countRange(start, end_exclusive);
     }
 
     /// Returns true when all *wanted* pieces are complete.
@@ -622,12 +668,7 @@ pub const PieceTracker = struct {
     /// wanted-mask transitions and rechecks. Caller must hold `self.mutex`.
     fn computeWantedCompletedCount(self: *const PieceTracker) u32 {
         const w = self.wanted orelse return self.complete.count;
-        var count: u32 = 0;
-        var i: u32 = 0;
-        while (i < self.piece_count) : (i += 1) {
-            if (w.has(i) and self.complete.has(i)) count += 1;
-        }
-        return count;
+        return self.complete.countIntersection(w);
     }
 
     /// Number of wanted pieces still remaining (not yet complete).
@@ -1490,4 +1531,199 @@ test "rarest-first mask respects partial bytes and leaves a skipped piece for an
     try std.testing.expectEqual(@as(?u32, 7), tracker.claimPiece(null));
     try std.testing.expectEqual(@as(?u32, 9), tracker.claimPiece(null));
     try std.testing.expectEqual(@as(?u32, null), tracker.claimPiece(null));
+}
+
+fn refMayClaim(
+    complete: Bitfield,
+    wanted: ?Bitfield,
+    checkable: ?*const Bitfield,
+    index: u32,
+) bool {
+    if (complete.has(index)) return false;
+    if (wanted) |w| {
+        if (!w.has(index)) return false;
+    }
+    if (checkable) |c| {
+        if (!c.has(index)) return false;
+    }
+    return true;
+}
+
+fn refClaimSequential(
+    piece_count: u32,
+    complete: Bitfield,
+    in_progress: *Bitfield,
+    wanted: ?Bitfield,
+    checkable: ?*const Bitfield,
+    scan_hint: *u32,
+    peer_has: ?*const Bitfield,
+) ?u32 {
+    var index: u32 = scan_hint.*;
+    var skipped: ?u32 = null;
+    while (index < piece_count) : (index += 1) {
+        if (!refMayClaim(complete, wanted, checkable, index)) continue;
+        if (in_progress.has(index)) continue;
+
+        if (peer_has) |bf| {
+            if (!bf.has(index)) {
+                if (skipped == null) skipped = index;
+                continue;
+            }
+        }
+
+        in_progress.set(index) catch unreachable;
+        if (skipped) |first| {
+            scan_hint.* = first;
+            return index;
+        }
+        var next = index + 1;
+        while (next < piece_count and
+            (!refMayClaim(complete, wanted, checkable, next) or in_progress.has(next) or complete.has(next))) : (next += 1)
+        {}
+        scan_hint.* = next;
+        return index;
+    }
+    return null;
+}
+
+fn refCountCompleteInRange(complete: Bitfield, start: u32, end_exclusive: u32) u32 {
+    var count: u32 = 0;
+    var idx = start;
+    while (idx < end_exclusive) : (idx += 1) {
+        if (complete.has(idx)) count += 1;
+    }
+    return count;
+}
+
+fn refCountIntersection(a: Bitfield, b: Bitfield) u32 {
+    const limit = @min(a.piece_count, b.piece_count);
+    var count: u32 = 0;
+    var i: u32 = 0;
+    while (i < limit) : (i += 1) {
+        if (a.has(i) and b.has(i)) count += 1;
+    }
+    return count;
+}
+
+fn testDirtySpareBits(bf: *Bitfield) void {
+    const rem = bf.piece_count % 8;
+    if (rem != 0 and bf.bits.len > 0) {
+        const valid: u8 = @as(u8, 0xFF) << @intCast(8 - rem);
+        bf.bits[bf.bits.len - 1] |= ~valid;
+    }
+}
+
+test "sequential claim matches the scalar reference with masks, peers, and hints" {
+    const allocator = std.testing.allocator;
+    const piece_counts = [_]u32{ 0, 1, 7, 8, 9, 15, 16, 17, 63, 64, 65, 130 };
+    for (piece_counts) |count| {
+        for (0..4) |seed| {
+            var prng = std.Random.DefaultPrng.init(0x1000_0000 + @as(u64, count) * 100 + seed);
+            const rng = prng.random();
+
+            var complete = try Bitfield.init(allocator, count);
+            defer complete.deinit(allocator);
+            for (0..count) |idx| {
+                if (rng.uintLessThan(u8, 100) < 35) try complete.set(@intCast(idx));
+            }
+            testDirtySpareBits(&complete);
+
+            var tracker = try PieceTracker.init(allocator, count, 1, count, &complete, 0);
+            defer tracker.deinit(allocator);
+            tracker.setSequential(true);
+            testDirtySpareBits(&tracker.complete);
+
+            for (0..count) |idx| {
+                if (rng.uintLessThan(u8, 100) < 20) try tracker.in_progress.set(@intCast(idx));
+            }
+
+            if (seed % 2 == 0) {
+                var wanted = try Bitfield.init(allocator, count);
+                for (0..count) |idx| {
+                    if (rng.uintLessThan(u8, 100) < 55) try wanted.set(@intCast(idx));
+                }
+                testDirtySpareBits(&wanted);
+                tracker.setWanted(wanted);
+            }
+
+            var allowed_opt: ?Bitfield = null;
+            defer if (allowed_opt) |*allowed| allowed.deinit(allocator);
+            if (seed % 3 == 1) {
+                const allowed_count = if (count >= 3) count - 2 else count;
+                var allowed = try Bitfield.init(allocator, allowed_count);
+                for (0..allowed_count) |idx| {
+                    if (rng.uintLessThan(u8, 100) < 60) try allowed.set(@intCast(idx));
+                }
+                testDirtySpareBits(&allowed);
+                allowed_opt = allowed;
+            }
+            if (allowed_opt) |*allowed| tracker.setCheckable(allowed) else tracker.setCheckable(null);
+
+            tracker.scan_hint = if (count == 0) 0 else rng.uintLessThan(u32, count + 1);
+            var ref_hint = tracker.scan_hint;
+            var ref_in_progress = try Bitfield.init(allocator, count);
+            defer ref_in_progress.deinit(allocator);
+            @memcpy(ref_in_progress.bits, tracker.in_progress.bits);
+            ref_in_progress.count = tracker.in_progress.count;
+
+            var peer0 = try Bitfield.init(allocator, count);
+            defer peer0.deinit(allocator);
+            for (0..count) |idx| {
+                if (rng.uintLessThan(u8, 100) < 40) try peer0.set(@intCast(idx));
+            }
+            testDirtySpareBits(&peer0);
+
+            const smaller_count = if (count > 0) count - 1 else 0;
+            var peer1 = try Bitfield.init(allocator, smaller_count);
+            defer peer1.deinit(allocator);
+            for (0..smaller_count) |idx| {
+                if (rng.uintLessThan(u8, 100) < 50) try peer1.set(@intCast(idx));
+            }
+            testDirtySpareBits(&peer1);
+
+            const larger_count = count + 5;
+            var peer2 = try Bitfield.init(allocator, larger_count);
+            defer peer2.deinit(allocator);
+            for (0..larger_count) |idx| {
+                if (rng.uintLessThan(u8, 100) < 30) try peer2.set(@intCast(idx));
+            }
+            testDirtySpareBits(&peer2);
+
+            const peer_variants = [_]?*const Bitfield{ &peer0, &peer1, &peer2, null };
+            for (0..count + 2) |step| {
+                const peer = peer_variants[step % peer_variants.len];
+                const expected = refClaimSequential(
+                    count,
+                    tracker.complete,
+                    &ref_in_progress,
+                    tracker.wanted,
+                    tracker.checkable,
+                    &ref_hint,
+                    peer,
+                );
+                const actual = tracker.claimPiece(peer);
+                try std.testing.expectEqual(expected, actual);
+                try std.testing.expectEqual(ref_hint, tracker.scan_hint);
+                try std.testing.expectEqualSlices(u8, ref_in_progress.bits, tracker.in_progress.bits);
+                try std.testing.expectEqual(ref_in_progress.count, tracker.in_progress.count);
+            }
+
+            // countCompleteInRange and wanted completion match scalar scans,
+            // including dirty spare bits and out-of-range bounds.
+            for ([_]u32{ 0, 1, 7, 8, 15, 16, 63, 64, count -| 1, count, count + 1 }) |start| {
+                for ([_]u32{ 0, 1, 7, 8, 15, 16, 63, 64, count -| 1, count, count + 1 }) |end| {
+                    try std.testing.expectEqual(
+                        refCountCompleteInRange(tracker.complete, start, end),
+                        tracker.countCompleteInRange(start, end),
+                    );
+                }
+            }
+            const expected_wanted_complete = if (tracker.wanted) |w|
+                refCountIntersection(tracker.complete, w)
+            else
+                tracker.complete.count;
+            try std.testing.expectEqual(expected_wanted_complete, tracker.wantedCompletedCount());
+            try std.testing.expectEqual(expected_wanted_complete, tracker.computeWantedCompletedCount());
+        }
+    }
 }
