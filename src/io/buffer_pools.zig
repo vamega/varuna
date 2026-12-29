@@ -537,7 +537,10 @@ pub const PendingSend = struct {
 /// will be retried on the next refill cycle).
 pub const PendingSendPool = struct {
     storage: []PendingSend,
-    free_head: ?u32, // index into storage; null if exhausted
+    free_head: ?u32, // index into storage; null if none released yet
+    /// First slot that has never been claimed. Slots are initialized only when
+    /// claimed, so an idle daemon does not touch this whole pool.
+    fresh: usize = 0,
     in_use: u32 = 0,
     peak: u32 = 0,
     exhausted: u64 = 0,
@@ -547,14 +550,9 @@ pub const PendingSendPool = struct {
 
     pub fn init(allocator: std.mem.Allocator, capacity: u32) !PendingSendPool {
         const slots = try allocator.alloc(PendingSend, capacity);
-        // Build the initial free list: slot 0 -> 1 -> 2 -> ... -> N-1 -> tail.
-        for (slots, 0..) |*s, i| {
-            const next: u32 = if (i + 1 < capacity) @intCast(i + 1) else free_tail;
-            s.* = .{ .storage = .{ .free = next } };
-        }
         return .{
             .storage = slots,
-            .free_head = if (capacity > 0) 0 else null,
+            .free_head = null,
         };
     }
 
@@ -564,21 +562,27 @@ pub const PendingSendPool = struct {
     }
 
     pub fn claim(self: *PendingSendPool) ?*PendingSend {
-        const head = self.free_head orelse {
+        const head: u32 = if (self.free_head) |h| blk: {
+            const released = &self.storage[h];
+            const next = switch (released.storage) {
+                .free => |n| n,
+                else => unreachable, // slot in free-list head must be free
+            };
+            self.free_head = if (next == free_tail) null else next;
+            break :blk h;
+        } else if (self.fresh < self.storage.len) blk: {
+            const index: u32 = @intCast(self.fresh);
+            self.fresh += 1;
+            break :blk index;
+        } else {
             self.exhausted +|= 1;
             return null;
         };
-        const slot = &self.storage[head];
-        const next = switch (slot.storage) {
-            .free => |n| n,
-            else => unreachable, // slot in free-list head must be free
-        };
-        self.free_head = if (next == free_tail) null else next;
         self.in_use += 1;
         self.peak = @max(self.peak, self.in_use);
         // Caller will overwrite `storage` to its active variant and reset
         // `sent` / `slot` / `send_id` / `completion`.
-        return slot;
+        return &self.storage[head];
     }
 
     pub fn release(self: *PendingSendPool, ps: *PendingSend) void {
@@ -586,7 +590,7 @@ pub const PendingSendPool = struct {
         const offset = @intFromPtr(ps) - base;
         std.debug.assert(offset % @sizeOf(PendingSend) == 0);
         const idx: u32 = @intCast(offset / @sizeOf(PendingSend));
-        std.debug.assert(idx < self.storage.len);
+        std.debug.assert(idx < self.fresh);
         std.debug.assert(ps.storage != .free);
         std.debug.assert(!ps.in_flight);
         const next: u32 = if (self.free_head) |h| h else free_tail;
@@ -636,6 +640,34 @@ test "PendingSendPool returns null when exhausted" {
     pool.release(b);
     try std.testing.expectEqual(2, pool.peak);
     try std.testing.expectEqual(1, pool.exhausted);
+}
+
+test "PendingSendPool fresh cursor advances and release reuses slots LIFO" {
+    var pool = try PendingSendPool.init(std.testing.allocator, 3);
+    defer pool.deinit(std.testing.allocator);
+
+    try std.testing.expectEqual(@as(usize, 0), pool.fresh);
+    const a = try claimForTest(&pool);
+    try std.testing.expectEqual(@as(usize, 1), pool.fresh);
+    const b = try claimForTest(&pool);
+    try std.testing.expectEqual(@as(usize, 2), pool.fresh);
+    const c = try claimForTest(&pool);
+    try std.testing.expectEqual(@as(usize, 3), pool.fresh);
+    try std.testing.expect(a != b and b != c and a != c);
+    try std.testing.expectEqual(@as(?*PendingSend, null), pool.claim());
+
+    // Released slots come back before the cursor would run out.
+    pool.release(b);
+    try std.testing.expectEqual(b, try claimForTest(&pool));
+    pool.release(c);
+    try std.testing.expectEqual(c, try claimForTest(&pool));
+    try std.testing.expectEqual(@as(?*PendingSend, null), pool.claim());
+    try std.testing.expectEqual(@as(usize, 3), pool.fresh);
+
+    pool.release(a);
+    pool.release(b);
+    pool.release(c);
+    try std.testing.expectEqual(@as(u32, 0), pool.in_use);
 }
 
 pub const SmallSendPool = struct {

@@ -881,7 +881,7 @@ pub fn findPeerByUtpSlot(self: anytype, utp_slot: u16) ?u16 {
     if (utp_slot >= owners.len) return null;
     const owner = owners[utp_slot];
     if (!owner.occupied) return null;
-    if (owner.peer_slot >= self.peers.len) return null;
+    if (owner.peer_slot >= self.peer_initialized) return null;
     if (self.slot_generations[owner.peer_slot] != owner.peer_generation) return null;
     if (self.utp_manager) |mgr| {
         const generation = mgr.generations[utp_slot];

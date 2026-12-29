@@ -202,7 +202,7 @@ fn runDaemonWithBackend(
         log.err("failed to allocate event loop", .{ .reason = err });
         return err;
     };
-    shared_el_heap.* = EventLoop.initBare(allocator, cfg.performance.hasher_threads) catch |err| {
+    shared_el_heap.* = EventLoop.initBareLazy(allocator, cfg.performance.hasher_threads) catch |err| {
         log.err("failed to create event loop", .{ .reason = err });
         allocator.destroy(shared_el_heap);
         return err;

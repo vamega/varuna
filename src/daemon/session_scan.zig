@@ -17,6 +17,10 @@ pub const SessionScan = struct {
 
     /// This many sessions are visited in one pass, or more if passes are few.
     pub const part_size = 512;
+    /// A small collection can be visited on every pass; beyond this a
+    /// collection is visited once per `period_ms` so the idle work does not
+    /// grow tenfold with every added torrent.
+    pub const per_pass_max = 64;
 
     /// How many sessions this pass visits. The first scan begins one period
     /// after the first call.

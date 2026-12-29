@@ -193,6 +193,7 @@ pub fn markFailed(el: anytype, torrent_id: TorrentId, failure: Failure) void {
     if (@hasDecl(@TypeOf(el.*), "invalidateSeedCacheForTorrent")) {
         el.invalidateSeedCacheForTorrent(torrent_id);
     }
+    if (@hasDecl(@TypeOf(el.*), "noteSessionAttention")) el.noteSessionAttention(torrent_id);
 }
 
 /// Device identity of file `file_index` of `tc`, from the pool for pooled

@@ -266,6 +266,10 @@ pub fn EventLoopOf(comptime IO: type) type {
         allocator: std.mem.Allocator,
         peers: []Peer,
         peer_times: []types.PeerTimes,
+        /// Number of peer slots initialized so far. A daemon initializes each
+        /// slot when it is first used, so an idle loop does not touch (and make
+        /// resident) the whole peer array.
+        peer_initialized: usize = 0,
         peer_count: u16 = 0,
         /// A non-local inbound peer completed its BitTorrent handshake since the
         /// listeners last changed. Passive evidence that remote peers can reach
@@ -508,6 +512,11 @@ pub fn EventLoopOf(comptime IO: type) type {
         announce_results: std.ArrayList(AnnounceResult),
         announce_mutex: sync.Mutex = .{},
 
+        /// Torrents whose session needs a step before the next periodic scan,
+        /// such as after a disk failure or the final piece. The main loop is
+        /// empty, and checking it costs one length read.
+        urgent_torrents: std.ArrayList(TorrentId) = .empty,
+
         // Global rate limiter (applies across all torrents, 0 = unlimited)
         global_rate_limiter: RateLimiter = RateLimiter.initComptime(0, 0),
         /// The place in `active_peer_slots` of the peer that is asked next when
@@ -620,6 +629,18 @@ pub fn EventLoopOf(comptime IO: type) type {
             return initBareWithIO(allocator, io, hasher_threads);
         }
 
+        /// Like `initBare`, but peer and tracked-send slots become resident only
+        /// when first used. The daemon uses this: most daemons have few peers,
+        /// and initializing thousands of idle slots costs many MiB of RSS.
+        pub fn initBareLazy(allocator: std.mem.Allocator, hasher_threads: u32) !@This() {
+            const io = try backend.initEventLoopFor(IO, allocator);
+            return initBareWithIOLazy(allocator, io, hasher_threads);
+        }
+
+        pub fn initBareWithIOLazy(allocator: std.mem.Allocator, io: IO, hasher_threads: u32) !@This() {
+            return initBareWithIOCapacityInternal(allocator, io, hasher_threads, max_peers, false);
+        }
+
         /// Create a bare event loop with a pre-built IO backend instance.
         /// The caller is responsible for constructing the IO appropriate
         /// for the instantiation: `RealIO.init(...)` for the daemon path
@@ -638,15 +659,27 @@ pub fn EventLoopOf(comptime IO: type) type {
             hasher_threads: u32,
             peer_capacity: usize,
         ) !@This() {
+            return initBareWithIOCapacityInternal(allocator, io, hasher_threads, peer_capacity, true);
+        }
+
+        fn initBareWithIOCapacityInternal(
+            allocator: std.mem.Allocator,
+            io: IO,
+            hasher_threads: u32,
+            peer_capacity: usize,
+            eager_peers: bool,
+        ) !@This() {
             std.debug.assert(peer_capacity > 0 and peer_capacity <= max_peers);
             var owned_io = io;
             errdefer owned_io.deinit();
             const peers = try allocator.alloc(Peer, peer_capacity);
             errdefer allocator.free(peers);
-            @memset(peers, Peer{});
             const peer_times = try allocator.alloc(types.PeerTimes, peer_capacity);
             errdefer allocator.free(peer_times);
-            @memset(peer_times, .{});
+            if (eager_peers) {
+                @memset(peers, Peer{});
+                @memset(peer_times, .{});
+            }
 
             var torrents = try std.ArrayList(?TorrentContext).initCapacity(allocator, default_torrent_capacity);
             errdefer torrents.deinit(allocator);
@@ -678,6 +711,7 @@ pub fn EventLoopOf(comptime IO: type) type {
                 .allocator = allocator,
                 .peers = peers,
                 .peer_times = peer_times,
+                .peer_initialized = if (eager_peers) peer_capacity else 0,
                 .random = Random.realRandom(),
                 .torrents = torrents,
                 .free_torrent_ids = std.ArrayList(TorrentId).empty,
@@ -961,7 +995,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             self.timer_callbacks.clearRetainingCapacity();
             if (self.timeout_pending) self.cancelForShutdown(&self.wake_timeout_completion, &self.shutdown_timer_cancels[0]);
             if (self.timer_pending) self.cancelForShutdown(&self.tick_timeout_completion, &self.shutdown_timer_cancels[1]);
-            for (self.peers, 0..) |*peer, slot_index| {
+            for (self.peerSlots(), 0..) |*peer, slot_index| {
                 // A peer without a socket may wait for one, which is closed
                 // when it comes. The kernel has a part of the peer until then.
                 if (peer.fd < 0 and !peer.connect_pending) continue;
@@ -1073,7 +1107,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             }
             self.torrents_with_peers.deinit(self.allocator);
             self.hash_result_swap.deinit(self.allocator);
-            for (self.peers) |*peer| {
+            for (self.peerSlots()) |*peer| {
                 // fd already closed in Phase 1; free remaining heap buffers
                 if (peer.proxy_handshake) |handshake| self.allocator.destroy(handshake);
                 if (peer.proxy_tls) |tunnel| tunnel.release();
@@ -1143,6 +1177,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             self.mse_req2_to_hash.deinit();
             for (self.announce_results.items) |result| self.allocator.free(result.peers);
             self.announce_results.deinit(self.allocator);
+            self.urgent_torrents.deinit(self.allocator);
             // Clean up uTP resources
             if (self.utp_manager) |mgr| mgr.release();
             self.utp_send_queue.deinit(self.allocator);
@@ -1154,7 +1189,7 @@ pub fn EventLoopOf(comptime IO: type) type {
         }
 
         pub fn attachUtpPeerOwner(self: *Self, utp_slot: u16, peer_slot: u16) void {
-            if (utp_slot >= self.utp_peer_owners.len or peer_slot >= self.peers.len) return;
+            if (utp_slot >= self.utp_peer_owners.len or peer_slot >= self.peer_initialized) return;
             self.utp_peer_owners[utp_slot] = .{
                 .peer_slot = peer_slot,
                 .peer_generation = self.slot_generations[peer_slot],
@@ -1177,7 +1212,7 @@ pub fn EventLoopOf(comptime IO: type) type {
         /// Tell the peers on uTP that we leave, before their socket is closed.
         fn resetAllUtpConnections(self: *Self) void {
             self.clearAllUtpPeerOwners();
-            for (self.peers) |*peer| {
+            for (self.peerSlots()) |*peer| {
                 if (peer.state == .free or peer.transport != .utp) continue;
                 const utp_slot = peer.utp_slot orelse continue;
                 peer.utp_slot = null;
@@ -1227,7 +1262,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             for ([_]bool{ self.file_space.current != null, self.timeout_pending, self.timer_pending, self.accept_pending, self.signal_pending }) |pending| {
                 count += @intFromBool(pending);
             }
-            for (self.peers) |*peer| count += peerEmbeddedCompletionCount(peer);
+            for (self.peerSlotsConst()) |*peer| count += peerEmbeddedCompletionCount(peer);
             return count;
         }
 
@@ -1391,6 +1426,12 @@ pub fn EventLoopOf(comptime IO: type) type {
             self.complete_pieces = cp;
         }
 
+        /// Ask the session manager to step this torrent on its next pass,
+        /// without waiting for the periodic scan of all sessions.
+        pub fn noteSessionAttention(self: *Self, torrent_id: TorrentId) void {
+            self.urgent_torrents.append(self.allocator, torrent_id) catch {};
+        }
+
         /// See `UncheckedPieces`. The caller keeps them until it sets another
         /// value or removes the torrent.
         pub fn setUncheckedPieces(self: *Self, torrent_id: TorrentId, unchecked: ?*UncheckedPieces) void {
@@ -1521,7 +1562,7 @@ pub fn EventLoopOf(comptime IO: type) type {
 
             // Membership indexing can fail under allocation pressure. Scan
             // the fixed peer array so teardown never misses an attached peer.
-            for (self.peers, 0..) |*peer, i| {
+            for (self.peerSlots(), 0..) |*peer, i| {
                 if (peer.state == .free or peer.state == .disconnecting) continue;
                 if (peer.torrent_id == torrent_id) self.removePeer(@intCast(i));
             }
@@ -2117,7 +2158,7 @@ pub fn EventLoopOf(comptime IO: type) type {
         /// unused. `is_banned` consults the shared `BanList` if one is
         /// installed, else reports false.
         pub fn getPeerView(self: *Self, slot: u16) ?PeerView {
-            if (slot >= self.peers.len) return null;
+            if (slot >= self.peer_initialized) return null;
             const peer = &self.peers[slot];
             if (peer.state == .free) return null;
             const banned = if (self.ban_list) |bl| bl.isBanned(peer.address) else false;
@@ -2434,7 +2475,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             const fd = self.udp_fd;
             self.udp_fd = -1;
             // The next connections get the same slots of the next manager.
-            for (self.peers, 0..) |*peer, slot| {
+            for (self.peerSlots(), 0..) |*peer, slot| {
                 if (peer.state != .free and peer.transport == .utp) self.removePeer(@intCast(slot));
             }
             self.utp_send_queue.len = 0;
@@ -2589,7 +2630,7 @@ pub fn EventLoopOf(comptime IO: type) type {
                 if (self.owned_bind_device) |device| self.allocator.free(device);
                 self.owned_bind_device = new_device_owned;
                 if (self.proxy == null) @import("dns.zig").reportBinding(&self.source, &self.status_log, self.clock.now());
-                for (self.peers, 0..) |*peer, slot| {
+                for (self.peerSlots(), 0..) |*peer, slot| {
                     if (peer.state != .free) self.removePeer(@intCast(slot));
                 }
             }
@@ -3801,7 +3842,7 @@ pub fn EventLoopOf(comptime IO: type) type {
         /// Called from tick() when the ban_list_dirty flag is set.
         pub fn enforceBans(self: *Self) void {
             const bl = self.ban_list orelse return;
-            for (self.peers, 0..) |*peer, i| {
+            for (self.peerSlots(), 0..) |*peer, i| {
                 if (peer.state == .free) continue;
                 if (bl.isBanned(peer.address)) {
                     log.info("disconnecting banned peer", .{ .address = peer.address });
@@ -4342,7 +4383,7 @@ pub fn EventLoopOf(comptime IO: type) type {
         fn retryStalledSends(self: *Self) void {
             if (!self.has_stalled_sends) return;
             self.has_stalled_sends = false;
-            for (self.peers, 0..) |*peer, slot| {
+            for (self.peerSlots(), 0..) |*peer, slot| {
                 if (!peer.send_stalled) continue;
                 peer.send_stalled = false;
                 self.submitNextPendingSend(@intCast(slot)) catch self.removePeer(@intCast(slot));
@@ -4553,14 +4594,28 @@ pub fn EventLoopOf(comptime IO: type) type {
             return self.info_hash_to_torrent.get(key);
         }
 
+        /// Peer slots that have been initialized and may hold peers.
+        pub fn peerSlots(self: *Self) []Peer {
+            return self.peers[0..self.peer_initialized];
+        }
+
+        pub fn peerSlotsConst(self: *const Self) []const Peer {
+            return self.peers[0..self.peer_initialized];
+        }
+
         pub fn allocSlot(self: *Self) ?u16 {
-            for (self.peers, 0..) |*peer, i| {
+            for (self.peerSlots(), 0..) |*peer, i| {
                 if (peer.state == .free) {
                     self.peer_times[i] = .{};
                     return @intCast(i);
                 }
             }
-            return null;
+            if (self.peer_initialized >= self.peers.len) return null;
+            const i = self.peer_initialized;
+            self.peers[i] = .{};
+            self.peer_times[i] = .{};
+            self.peer_initialized = i + 1;
+            return @intCast(i);
         }
 
         /// Room for the message that `peer` starts to send.
@@ -6028,4 +6083,39 @@ test "event loop teardown frees live peer crypto state" {
     try el.peers[slot].installCrypto(allocator, crypto_state);
     try std.testing.expect(el.peers[slot].crypto != null);
     el.deinit();
+}
+
+test "lazy daemon event loop initializes peer slots only when used" {
+    const SimIO = @import("sim_io.zig").SimIO;
+    const EL = EventLoopOf(SimIO);
+    const allocator = std.testing.allocator;
+    var el = try EL.initBareWithIOLazy(allocator, try SimIO.init(allocator, .{}), 0);
+    defer el.deinit();
+
+    try std.testing.expectEqual(@as(usize, 0), el.peer_initialized);
+    try std.testing.expectEqual(@as(usize, 0), el.peerSlots().len);
+    try std.testing.expectEqual(@as(usize, 0), el.pending_send_pool.fresh);
+
+    // Storage exists, but slot 0 is not a peer until allocSlot initializes it.
+    el.peers[0].state = .active_recv_header;
+    el.peers[0].address = net.Address.initIp4(.{ 127, 0, 0, 1 }, 6881);
+    try std.testing.expect(el.getPeerView(0) == null);
+
+    const first = el.allocSlot() orelse return error.OutOfMemory;
+    try std.testing.expectEqual(@as(u16, 0), first);
+    try std.testing.expectEqual(@as(usize, 1), el.peer_initialized);
+    try std.testing.expectEqual(@as(usize, 1), el.peerSlots().len);
+    try std.testing.expect(el.getPeerView(0) == null);
+    el.peers[first].state = .active_recv_header;
+    el.peers[first].address = net.Address.initIp4(.{ 127, 0, 0, 1 }, 6882);
+    const view = el.getPeerView(first) orelse return error.MissingPeerView;
+    try std.testing.expectEqual(@as(u16, 6882), view.address.getPort());
+
+    const second = el.allocSlot() orelse return error.OutOfMemory;
+    try std.testing.expectEqual(@as(u16, 1), second);
+    try std.testing.expectEqual(@as(usize, 2), el.peer_initialized);
+    el.peers[second].state = .free;
+    el.peers[first].state = .free;
+    try std.testing.expectEqual(@as(?u16, 0), el.allocSlot());
+    try std.testing.expectEqual(@as(usize, 2), el.peer_initialized);
 }

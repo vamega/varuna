@@ -1181,7 +1181,7 @@ fn detachAllPeersExcept(self: anytype, dp: *DownloadingPiece, except_slot: u16) 
     if (dp.holder_count != 0 and dp.holder_count <= dp.holders.len and dp.peer_count <= dp.holder_count) {
         for (dp.holders[0..dp.holder_count]) |slot| detachPieceSlot(self, dp, slot, except_slot);
     } else {
-        for (0..self.peers.len) |i| detachPieceSlot(self, dp, @intCast(i), except_slot);
+        for (0..self.peerSlots().len) |i| detachPieceSlot(self, dp, @intCast(i), except_slot);
     }
 }
 
@@ -1775,11 +1775,17 @@ pub fn onPieceVerifiedAndPersisted(
     // Skipped files may be wanted later, so the hashes go only when every
     // piece is there. A running recheck still reads them, and may yet find
     // pieces missing; it frees them itself.
-    if (pt.isFullComplete() and !self.isRechecking(sess)) sess.freePieces();
+    const full_complete = pt.isFullComplete();
+    if (full_complete and !self.isRechecking(sess)) sess.freePieces();
 
     // The wanted files are done: put them on disk now, not at the next
-    // periodic sync.
-    if (pt.isComplete()) {
+    // periodic sync, and step the session without waiting for a scan of a
+    // large collection.
+    const wanted_complete = pt.isComplete();
+    if (wanted_complete or full_complete) {
+        if (@hasDecl(@TypeOf(self.*), "noteSessionAttention")) self.noteSessionAttention(torrent_id);
+    }
+    if (wanted_complete) {
         // Don't leave a cache of large pieces on a seeder.
         if (self.download_budget.assembling == 0 and self.download_budget.downstream() == 0)
             self.download_pool.clearPayloads(self.allocator);
@@ -1813,7 +1819,7 @@ pub fn smartBanCorruptPeers(self: anytype, bad_peers: []const net.Address) void 
         log.warn("smart ban for sending corrupt blocks", .{ .address = addr });
 
         // Disconnect any currently-connected peer with this address.
-        for (self.peers, 0..) |*p, i| {
+        for (self.peerSlots(), 0..) |*p, i| {
             if (p.state == .free) continue;
             if (p.address.eql(addr)) {
                 self.removePeer(@intCast(i));
@@ -1973,6 +1979,10 @@ test "tryFillPipeline prefetches enough small pieces to fill request depth" {
 
         fn getTorrentContext(self: *@This(), _: u32) ?*FakeTorrentContext {
             return &self.torrent_context;
+        }
+
+        fn peerSlots(self: *@This()) []Peer {
+            return self.peers;
         }
 
         fn nextSendId(_: *@This()) u64 {

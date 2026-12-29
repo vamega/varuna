@@ -332,6 +332,8 @@ pub fn SessionManagerOf(comptime IO: type) type {
         busy_next: usize = 0,
         /// How many sessions `tickSessions` has looked at, for tests.
         busy_steps: usize = 0,
+        /// How many sessions `stepSession` has stepped, for tests.
+        step_steps: usize = 0,
         step_scan: SessionScan = .{ .period_ms = 0 },
         active_scan: SessionScan = .{ .period_ms = 5 * std.time.ms_per_s },
         share_limit_scan: SessionScan = .{ .period_ms = 30 * std.time.ms_per_s },
@@ -1281,10 +1283,16 @@ pub fn SessionManagerOf(comptime IO: type) type {
 
         /// Start a session, or queue it. A forced start ignores the queue. A
         /// torrent whose files are moving starts when the move ends.
-        fn startSessionLocked(self: *Self, session: *TorrentSession, forced: bool) void {
-            session.force_start = forced;
+        /// Make sure the next pass steps this session, without waiting for the
+        /// periodic scan of a large collection. The caller holds `self.mutex`.
+        fn noteBusy(self: *Self, session: *const TorrentSession) void {
             // Without memory for this, the scan finds it.
             self.busy.put(self.allocator, session.info_hash_hex, {}) catch {};
+        }
+
+        fn startSessionLocked(self: *Self, session: *TorrentSession, forced: bool) void {
+            session.force_start = forced;
+            self.noteBusy(session);
             if (self.torrent_move_jobs.contains(session.info_hash_hex)) {
                 session.resume_after_move = true;
                 return;
@@ -2453,14 +2461,17 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 log.warn("live recheck failed, restarting torrent", .{ .reason = err });
                 break :blk false;
             };
-            if (took_live) return;
+            if (took_live) {
+                self.noteBusy(session);
+                return;
+            }
 
             self.recheckFromStart(session, stopped);
         }
 
         /// Full session teardown + re-init. The user asks for a fresh look, so
         /// missing files are created again.
-        fn recheckFromStart(_: *Self, session: *TorrentSession, stopped: bool) void {
+        fn recheckFromStart(self: *Self, session: *TorrentSession, stopped: bool) void {
             session.forgetMove();
             session.stop();
             session.startup_recheck_requested = true;
@@ -2471,6 +2482,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 .run_state = if (stopped) .stopped else if (session.force_start) .forced else .running,
             });
             session.start();
+            self.noteBusy(session);
             session.pause_requested = stopped;
             if (stopped) session.dropActiveInterval();
         }
@@ -3925,19 +3937,42 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 if (!isBusy(session)) self.busy.swapRemoveAt(i);
             }
 
+            // Disk failures and completed downloads asked to be stepped at
+            // once, even when the periodic scan waits a second.
+            if (self.shared_event_loop) |el| {
+                while (el.urgent_torrents.pop()) |torrent_id| {
+                    const tc = el.getTorrentContext(torrent_id) orelse continue;
+                    const hex = std.fmt.bytesToHex(tc.info_hash, .lower);
+                    const session = blk: {
+                        if (self.sessions.get(&hex)) |candidate| {
+                            if (candidate.torrent_id_in_shared == torrent_id) break :blk candidate;
+                        }
+                        const v2 = tc.info_hash_v2 orelse continue;
+                        const v2_hex = std.fmt.bytesToHex(v2, .lower);
+                        if (self.sessions.get(&v2_hex)) |candidate| {
+                            if (candidate.torrent_id_in_shared == torrent_id) break :blk candidate;
+                        }
+                        continue;
+                    };
+                    if (self.stepSession(session, &completing_move)) new_seed = true;
+                    if (isBusy(session)) self.noteBusy(session);
+                }
+            }
+
             const total = self.sessions.count();
-            self.step_scan.period_ms = if (total <= SessionScan.part_size) 0 else std.time.ms_per_s;
+            self.step_scan.period_ms = if (total <= SessionScan.per_pass_max) 0 else std.time.ms_per_s;
             var budget = self.step_scan.begin(total, self.nowMs());
             while (budget > 0) : (budget -= 1) {
                 const session = self.step_scan.next(&self.sessions) orelse break;
                 if (self.busy.contains(session.info_hash_hex)) continue;
                 if (self.stepSession(session, &completing_move)) new_seed = true;
-                if (isBusy(session)) self.busy.put(self.allocator, session.info_hash_hex, {}) catch {};
+                if (isBusy(session)) self.noteBusy(session);
             }
             return new_seed;
         }
 
         fn stepSession(self: *Self, session: *TorrentSession, completing_move: *bool) bool {
+            self.step_steps += 1;
             session.advance();
             _ = session.checkSeedTransition();
             session.observeUpload();
@@ -4753,9 +4788,10 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 result.deinit(allocator);
             }
 
-            for (el.peers, el.peer_times) |*peer, times| {
+            for (el.peerSlots(), 0..) |*peer, slot| {
                 if (peer.state == .free) continue;
                 if (peer.torrent_id != tid) continue;
+                const times = el.peer_times[slot];
 
                 // Format IP address (just the IP, no port). See `formatPeerIp`
                 // for why this used to be a `{any}` struct-dump bug.
@@ -5302,6 +5338,232 @@ test "the walk that starts waiting torrents takes a part of the queue in each pa
     sm.queue_manager.removeTorrent(sm.queue_manager.queue.items[0]);
     for (0..2) |_| sm.tickStarts();
     try std.testing.expect(sm.starts_waiting);
+}
+
+test "many sessions are stepped once a second, not on every pass" {
+    const a = std.testing.allocator;
+    const SimIO = @import("../io/sim_io.zig").SimIO;
+    const SimLoop = event_loop_mod.EventLoopOf(SimIO);
+    const SimSession = torrent_session_mod.TorrentSessionOf(SimIO);
+    const SimManager = SessionManagerOf(SimIO);
+    var loop = try SimLoop.initBareWithIOCapacity(a, try SimIO.init(a, .{}), 0, 1);
+    defer loop.deinit();
+    loop.clock = Clock.simAtMs(0);
+    var sm = SimManager.init(a);
+    defer sm.deinit();
+    defer sm.sessions.clearRetainingCapacity();
+    sm.shared_event_loop = &loop;
+
+    const count = SessionScan.per_pass_max + 1;
+    const sessions = try a.alloc(SimSession, count);
+    defer a.free(sessions);
+    for (sessions, 0..) |*session, i| {
+        session.* = .{
+            .allocator = a,
+            .state = .paused,
+            .torrent_bytes = "",
+            .save_path = "",
+            .info_hash = @splat(0),
+            .info_hash_hex = undefined,
+            .name = "",
+            .total_size = 0,
+            .piece_count = 0,
+            .added_on = 0,
+            .peer_id = @splat(0),
+            .tracker_key = @splat(0),
+            .shared_event_loop = &loop,
+        };
+        var suffix: [8]u8 = undefined;
+        std.mem.writeInt(u64, &suffix, i, .big);
+        @memcpy(session.info_hash[12..20], &suffix);
+        session.info_hash_hex = std.fmt.bytesToHex(session.info_hash, .lower);
+        try sm.sessions.put(&session.info_hash_hex, session);
+    }
+
+    // Start the one-second schedule; nothing has been stepped yet.
+    _ = sm.tickSessions();
+    try std.testing.expectEqual(@as(i64, std.time.ms_per_s), sm.step_scan.period_ms);
+    try std.testing.expectEqual(@as(usize, 0), sm.step_steps);
+
+    // The first pass after a period steps every session once.
+    loop.clock.advanceMs(std.time.ms_per_s);
+    _ = sm.tickSessions();
+    try std.testing.expectEqual(@as(usize, count), sm.step_steps);
+
+    // The next pass at the same millisecond steps no idle session.
+    _ = sm.tickSessions();
+    try std.testing.expectEqual(@as(usize, count), sm.step_steps);
+
+    // One period later they are stepped again.
+    loop.clock.advanceMs(std.time.ms_per_s);
+    _ = sm.tickSessions();
+    try std.testing.expectEqual(@as(usize, 2 * count), sm.step_steps);
+
+    // A small collection is still stepped on every pass.
+    for (sessions[1..]) |*session| _ = sm.sessions.remove(&session.info_hash_hex);
+    _ = sm.tickSessions();
+    try std.testing.expectEqual(@as(i64, 0), sm.step_scan.period_ms);
+    const before = sm.step_steps;
+    _ = sm.tickSessions();
+    try std.testing.expectEqual(before + 1, sm.step_steps);
+}
+
+test "disk failure and completion step a large collection on the next pass" {
+    const a = std.testing.allocator;
+    const SimIO = @import("../io/sim_io.zig").SimIO;
+    const SimLoop = event_loop_mod.EventLoopOf(SimIO);
+    const SimSession = torrent_session_mod.TorrentSessionOf(SimIO);
+    const SimManager = SessionManagerOf(SimIO);
+    var loop = try SimLoop.initBareWithIOCapacity(a, try SimIO.init(a, .{}), 0, 1);
+    defer loop.deinit();
+    loop.clock = Clock.simAtMs(0);
+    var sm = SimManager.init(a);
+    defer sm.deinit();
+    defer sm.sessions.clearRetainingCapacity();
+    sm.shared_event_loop = &loop;
+
+    const count = SessionScan.per_pass_max + 1;
+    const sessions = try a.alloc(SimSession, count);
+    defer a.free(sessions);
+    for (sessions, 0..) |*session, i| {
+        session.* = .{
+            .allocator = a,
+            .state = .paused,
+            .torrent_bytes = "",
+            .save_path = "",
+            .info_hash = @splat(0),
+            .info_hash_hex = undefined,
+            .name = "",
+            .total_size = 0,
+            .piece_count = 0,
+            .added_on = 0,
+            .peer_id = @splat(0),
+            .tracker_key = @splat(0),
+            .shared_event_loop = &loop,
+        };
+        var suffix: [8]u8 = undefined;
+        std.mem.writeInt(u64, &suffix, i, .big);
+        @memcpy(session.info_hash[12..20], &suffix);
+        session.info_hash_hex = std.fmt.bytesToHex(session.info_hash, .lower);
+        try sm.sessions.put(&session.info_hash_hex, session);
+    }
+    // Start the one-second schedule.
+    _ = sm.tickSessions();
+    try std.testing.expectEqual(@as(usize, 0), sm.step_steps);
+    defer if (sessions[0].error_message) |message| a.free(message);
+
+    // A disk failure steps its torrent at once, not after the period.
+    const failed = &sessions[0];
+    const failed_tid = try loop.addTorrentContext(.{
+        .shared_fds = &.{},
+        .info_hash = failed.info_hash,
+        .peer_id = @splat(0),
+    });
+    failed.torrent_id_in_shared = failed_tid;
+    @import("../io/disk_io.zig").failTorrent(&loop, failed_tid, .{
+        .operation = .write,
+        .err = error.AccessDenied,
+        .piece_index = 0,
+    });
+    try std.testing.expectEqual(@as(usize, 1), loop.urgent_torrents.items.len);
+    _ = sm.tickSessions();
+    try std.testing.expectEqual(@as(usize, 1), sm.step_steps);
+    try std.testing.expectEqual(TorrentState.@"error", failed.state);
+
+    // A completed download asks for the same immediate step.
+    const completed = &sessions[1];
+    const completed_tid = try loop.addTorrentContext(.{
+        .shared_fds = &.{},
+        .info_hash = completed.info_hash,
+        .peer_id = @splat(0),
+    });
+    completed.torrent_id_in_shared = completed_tid;
+    loop.noteSessionAttention(completed_tid);
+    _ = sm.tickSessions();
+    try std.testing.expectEqual(@as(usize, 2), sm.step_steps);
+
+    // Busy sessions (such as forced rechecks) also step before the period.
+    sm.noteBusy(&sessions[2]);
+    _ = sm.tickSessions();
+    try std.testing.expectEqual(@as(usize, 3), sm.step_steps);
+
+    // The other idle sessions wait until the one-second scan.
+    loop.clock.advanceMs(std.time.ms_per_s);
+    _ = sm.tickSessions();
+    try std.testing.expectEqual(@as(usize, 3 + count), sm.step_steps);
+}
+
+test "a hybrid torrent keyed by its v2 hash steps immediately on an urgent notification" {
+    const a = std.testing.allocator;
+    const SimIO = @import("../io/sim_io.zig").SimIO;
+    const SimLoop = event_loop_mod.EventLoopOf(SimIO);
+    const SimSession = torrent_session_mod.TorrentSessionOf(SimIO);
+    const SimManager = SessionManagerOf(SimIO);
+    var loop = try SimLoop.initBareWithIOCapacity(a, try SimIO.init(a, .{}), 0, 1);
+    defer loop.deinit();
+    loop.clock = Clock.simAtMs(0);
+    var sm = SimManager.init(a);
+    defer sm.deinit();
+    defer sm.sessions.clearRetainingCapacity();
+    sm.shared_event_loop = &loop;
+
+    const count = SessionScan.per_pass_max + 2;
+    const sessions = try a.alloc(SimSession, count);
+    defer a.free(sessions);
+    var v2: [32]u8 = undefined;
+    for (&v2, 0..) |*byte, i| byte.* = @truncate(0x80 + i);
+    const v2_truncated: [20]u8 = v2[0..20].*;
+    for (sessions, 0..) |*session, i| {
+        session.* = .{
+            .allocator = a,
+            .state = .paused,
+            .torrent_bytes = "",
+            .save_path = "",
+            .info_hash = @splat(0x33),
+            .info_hash_hex = undefined,
+            .name = "",
+            .total_size = 0,
+            .piece_count = 0,
+            .added_on = 0,
+            .peer_id = @splat(0),
+            .tracker_key = @splat(0),
+            .shared_event_loop = &loop,
+        };
+        if (i == 0) {
+            // A hybrid torrent added through a v2-only magnet is keyed by
+            // its truncated v2 hash, which differs from its v1 info hash.
+            session.info_hash_v2 = v2;
+            session.info_hash_hex = std.fmt.bytesToHex(v2_truncated, .lower);
+        } else if (i == 1) {
+            // A paused v1-only magnet shares the hybrid's v1 info hash.
+            session.info_hash_hex = std.fmt.bytesToHex(session.info_hash, .lower);
+        } else {
+            var suffix: [8]u8 = undefined;
+            std.mem.writeInt(u64, &suffix, i, .big);
+            @memcpy(session.info_hash[12..20], &suffix);
+            session.info_hash_hex = std.fmt.bytesToHex(session.info_hash, .lower);
+        }
+        try sm.sessions.put(&session.info_hash_hex, session);
+    }
+    // Start the one-second schedule.
+    _ = sm.tickSessions();
+    try std.testing.expectEqual(@as(usize, 0), sm.step_steps);
+
+    const hybrid = &sessions[0];
+    const v1_twin = &sessions[1];
+    try std.testing.expect(!std.mem.eql(u8, &hybrid.info_hash, &v2_truncated));
+    try std.testing.expectEqual(hybrid.info_hash, v1_twin.info_hash);
+    try std.testing.expect(v1_twin.torrent_id_in_shared == null);
+    const tid = try loop.addTorrentContext(.{
+        .shared_fds = &.{},
+        .info_hash = hybrid.info_hash,
+        .peer_id = @splat(0),
+        .info_hash_v2 = v2_truncated,
+    });
+    hybrid.torrent_id_in_shared = tid;
+    loop.noteSessionAttention(tid);
+    _ = sm.tickSessions();
+    try std.testing.expectEqual(@as(usize, 1), sm.step_steps);
 }
 
 test "torrents that wait for a check get their steps a part in each pass" {
