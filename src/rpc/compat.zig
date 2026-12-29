@@ -209,12 +209,11 @@ pub fn wantedSize(stat: TorrentStats) u64 {
     return stat.wanted_size orelse stat.total_size;
 }
 
-/// Serialize a torrent stats object as a JSON object. Used by both
-/// the /torrents/info endpoint (handlers.zig) and /sync/maindata (sync.zig).
+/// Write a torrent stats object as a JSON object directly to `writer`.
 ///
 /// When `include_partial_seed` is true, the "partial_seed" field is included
 /// in the output (required by /torrents/info but not by /sync/maindata).
-pub fn serializeTorrentJson(allocator: std.mem.Allocator, json: *std.ArrayList(u8), stat: TorrentStats, include_partial_seed: bool) !void {
+pub fn writeTorrentJson(allocator: std.mem.Allocator, writer: *std.json.Stringify, stat: TorrentStats, include_partial_seed: bool) !void {
     const time_active: i64 = stat.time_active;
     const size = wantedSize(stat);
     const amount_left: u64 = if (size > stat.bytes_downloaded) size - stat.bytes_downloaded else 0;
@@ -234,7 +233,7 @@ pub fn serializeTorrentJson(allocator: std.mem.Allocator, json: *std.ArrayList(u
     const magnet_uri = try buildMagnetUri(allocator, v1_str, v2_str, stat.name, magnet_size, stat.trackers);
     defer allocator.free(magnet_uri);
 
-    try json_body.append(allocator, json, TorrentJsonBody{
+    try writer.write(TorrentJsonBody{
         .stat = stat,
         .include_partial_seed = include_partial_seed,
         .content_path = content_path,
@@ -247,6 +246,18 @@ pub fn serializeTorrentJson(allocator: std.mem.Allocator, json: *std.ArrayList(u
         .amount_left = amount_left,
         .completion_on = completion_on,
     });
+}
+
+/// Serialize a torrent stats object as a JSON object. Used by both
+/// the /torrents/info endpoint (handlers.zig) and /sync/maindata (sync.zig).
+///
+/// When `include_partial_seed` is true, the "partial_seed" field is included
+/// in the output (required by /torrents/info but not by /sync/maindata).
+pub fn serializeTorrentJson(allocator: std.mem.Allocator, json: *std.ArrayList(u8), stat: TorrentStats, include_partial_seed: bool) !void {
+    var writer: std.Io.Writer.Allocating = .fromArrayList(allocator, json);
+    defer json.* = writer.toArrayList();
+    var stringify: std.json.Stringify = .{ .writer = &writer.writer, .options = .{} };
+    try writeTorrentJson(allocator, &stringify, stat, include_partial_seed);
 }
 
 // ── Tests ─────────────────────────────────────────────────
@@ -397,4 +408,71 @@ test "formatInfoHashV2 returns 64-char hex for non-null hash" {
 test "formatInfoHashV2 returns null for null hash" {
     const hex = formatInfoHashV2(null);
     try std.testing.expect(hex == null);
+}
+
+test "writeTorrentJson matches serializeTorrentJson output" {
+    const allocator = std.testing.allocator;
+    const stat = TorrentStats{
+        .state = .downloading,
+        .progress = 0.375,
+        .total_size = 4096,
+        .bytes_downloaded = 1024,
+        .name = "weird \"name\"\\ \n\x01 \xc3\xa9 \xff",
+        .info_hash_hex = "abcdef0123456789abcdef0123456789abcdef01".*,
+        .save_path = "/downloads/a \"b\"",
+        .download_path = "/downloads",
+        .content_name = "file \"x\".bin",
+        .root_name = "root\\dir",
+        .has_metadata = true,
+        .comment = "line1\nline2\x00",
+        .created_by = "creator \"me\"",
+        .category = "cat\\1",
+        .tags = "tag1, \"tag2\"",
+        .trackers = &.{ "http://tracker.example/announce?x=\"y\"", "udp://b:80" },
+        .partial_seed = true,
+        .error_msg = "boom\n",
+    };
+
+    for ([_]bool{ true, false }) |include_partial_seed| {
+        var expected: std.ArrayList(u8) = .empty;
+        defer expected.deinit(allocator);
+        try serializeTorrentJson(allocator, &expected, stat, include_partial_seed);
+
+        var out: std.Io.Writer.Allocating = .init(allocator);
+        defer out.deinit();
+        var writer: std.json.Stringify = .{ .writer = &out.writer, .options = .{} };
+        try writeTorrentJson(allocator, &writer, stat, include_partial_seed);
+
+        try std.testing.expectEqualStrings(expected.items, out.written());
+    }
+}
+
+test "writeTorrentJson slots into a parent object as an object field" {
+    const allocator = std.testing.allocator;
+    const stat = TorrentStats{
+        .state = .seeding,
+        .progress = 1.0,
+        .total_size = 16,
+        .bytes_downloaded = 16,
+        .name = "swarm",
+        .info_hash_hex = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".*,
+        .save_path = "/tmp",
+        .has_metadata = true,
+        .partial_seed = true,
+    };
+
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    var writer: std.json.Stringify = .{ .writer = &out.writer, .options = .{} };
+    try writer.beginObject();
+    try writer.objectField(&stat.info_hash_hex);
+    try writeTorrentJson(allocator, &writer, stat, false);
+    try writer.endObject();
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, out.written(), .{});
+    defer parsed.deinit();
+    const torrent = parsed.value.object.get(&stat.info_hash_hex).?.object;
+    try std.testing.expectEqualStrings("swarm", torrent.get("name").?.string);
+    try std.testing.expect(torrent.get("partial_seed") == null);
+    try std.testing.expect(torrent.get("has_tracker_error") != null);
 }
