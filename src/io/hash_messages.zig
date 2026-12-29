@@ -3,7 +3,6 @@
 
 const std = @import("std");
 const posix = @import("posix_compat");
-const thread = @import("thread_compat");
 const hash_exchange = @import("../net/hash_exchange.zig");
 const merkle = @import("../torrent/merkle.zig");
 const missing_hashes = @import("../torrent/missing_hashes.zig");
@@ -13,7 +12,13 @@ const Bitfield = @import("../bitfield.zig").Bitfield;
 const PieceTracker = @import("../torrent/piece_tracker.zig").PieceTracker;
 const Session = @import("../torrent/session.zig").Session;
 const EventLoop = @import("event_loop.zig").EventLoop;
-const TorrentContext = @import("types.zig").TorrentContext;
+const EventLoopOf = @import("event_loop.zig").EventLoopOf;
+const sim_io_mod = @import("sim_io.zig");
+const SimIO = sim_io_mod.SimIO;
+const io_interface = @import("io_interface.zig");
+const types = @import("types.zig");
+const TorrentContext = types.TorrentContext;
+const TorrentId = types.TorrentId;
 const policy = @import("peer_policy.zig");
 const protocol = @import("protocol.zig");
 const Waiter = @import("data_files.zig").Waiter;
@@ -43,6 +48,7 @@ pub fn addTorrent(self: anytype, tc: *TorrentContext) !void {
 }
 
 pub fn forgetTorrent(self: anytype, tc: *TorrentContext) void {
+    cancelTorrentJobs(self, tc.id);
     if (tc.merkle_cache) |cache| {
         cache.deinit();
         self.allocator.destroy(cache);
@@ -214,8 +220,337 @@ fn pieceTree(tc: *TorrentContext, cache: *MerkleCache, file_index: u32) !?*const
     return try cache.buildAndCache(file_index, missing.ofFile(file_index) orelse return null);
 }
 
+/// Event-loop-driven asynchronous BEP 52 Merkle reader.
+///
+/// Pins the file in `data_files` (when pooled), reads one chunk at a time
+/// through the shared IO contract (`io_uring` / `epoll` / `kqueue` / `SimIO`),
+/// hands each filled chunk to the CPU-only `Hasher`, and answers all waiting
+/// peers once the file's piece or block hashes are complete.
+pub fn MerkleReadJob(comptime EL: type) type {
+    return struct {
+        const Self = @This();
+
+        el: *EL,
+        id: u64,
+        torrent_id: TorrentId,
+        file_index: u32,
+        blocks: ?hasher_mod.Hasher.BlockRange,
+        /// A logical descriptor pool key (< -1) or a direct fd (>= 0).
+        file_key: posix.fd_t,
+        /// The active OS/SimIO fd once pinned (or `file_key` when >= 0).
+        fd: posix.fd_t = -1,
+        file_length: u64,
+        piece_length: u32,
+        leaf_count: u32,
+        blocks_per_read: usize,
+
+        chunk_buf: []u8,
+        hashes: [][32]u8,
+
+        completion: io_interface.Completion = .{},
+        cancel_completion: io_interface.Completion = .{},
+        pin_waiter: Waiter = undefined,
+
+        pinned: bool = false,
+        pin_pending: bool = false,
+        read_in_flight: bool = false,
+        cancel_in_flight: bool = false,
+        hash_in_flight: bool = false,
+        canceled: bool = false,
+        failed: bool = false,
+        notified: bool = false,
+        lifecycle_depth: u32 = 0,
+
+        next_chunk: usize = 0,
+        chunk_hash_count: usize = 0,
+        chunk_offset: u64 = 0,
+        chunk_want: usize = 0,
+        chunk_got: usize = 0,
+
+        fn enterLifecycle(self: *Self) void {
+            self.lifecycle_depth += 1;
+        }
+
+        fn leaveLifecycle(self: *Self) void {
+            std.debug.assert(self.lifecycle_depth > 0);
+            self.lifecycle_depth -= 1;
+            if (self.lifecycle_depth == 0) {
+                self.maybeFinalize();
+            }
+        }
+
+        fn maybeFinalize(self: *Self) void {
+            if (self.lifecycle_depth != 0) return;
+            if (!self.canceled and !self.failed and !self.notified) return;
+            if (self.pin_pending or self.read_in_flight or self.cancel_in_flight or self.hash_in_flight) return;
+
+            const el = self.el;
+            for (el.merkle_readers.items, 0..) |candidate, i| {
+                if (candidate == self) {
+                    _ = el.merkle_readers.swapRemove(i);
+                    break;
+                }
+            }
+            el.merkle_jobs_running -= 1;
+            if (self.pinned) {
+                self.pinned = false;
+                el.data_files.release(self.file_key);
+            }
+            el.allocator.free(self.chunk_buf);
+            el.allocator.free(self.hashes);
+            el.allocator.destroy(self);
+        }
+
+        fn start(self: *Self) void {
+            self.enterLifecycle();
+            defer self.leaveLifecycle();
+
+            if (self.file_key >= 0) {
+                self.fd = self.file_key;
+                self.startNextChunk();
+                return;
+            }
+            self.pin_pending = true;
+            const acquired = self.el.data_files.pin(self.file_key, &self.pin_waiter, self, onPinReady) catch {
+                self.pin_pending = false;
+                self.failAndRetire();
+                return;
+            };
+            if (acquired) |fd| {
+                self.pin_pending = false;
+                self.pinned = true;
+                self.fd = fd;
+                self.startNextChunk();
+            }
+        }
+
+        fn onPinReady(userdata: *anyopaque, result: anyerror!posix.fd_t) void {
+            const self: *Self = @ptrCast(@alignCast(userdata));
+            self.enterLifecycle();
+            defer self.leaveLifecycle();
+
+            std.debug.assert(self.pin_pending);
+            self.pin_pending = false;
+
+            const fd = result catch {
+                self.failAndRetire();
+                return;
+            };
+            self.pinned = true;
+            self.fd = fd;
+
+            const el = self.el;
+            if (self.canceled or el.draining or el.getTorrentContext(self.torrent_id) == null) {
+                self.canceled = true;
+                self.notifyFailureIfNeeded();
+                return;
+            }
+            self.startNextChunk();
+        }
+
+        fn startNextChunk(self: *Self) void {
+            if (self.blocks) |range| {
+                if (self.next_chunk >= range.count) {
+                    self.completeSuccess();
+                    return;
+                }
+                const count = @min(self.blocks_per_read, range.count - self.next_chunk);
+                const offset = (@as(u64, range.first) + @as(u64, self.next_chunk)) * merkle.block_size;
+                const max_bytes: u64 = @as(u64, count) * merkle.block_size;
+                const want: usize = @intCast(@min(max_bytes, self.file_length -| offset));
+                if (want == 0) {
+                    // Remaining blocks lie past EOF; `self.hashes` is already zero-padded.
+                    self.completeSuccess();
+                    return;
+                }
+                self.chunk_hash_count = count;
+                self.chunk_offset = offset;
+                self.chunk_want = want;
+                self.chunk_got = 0;
+                self.submitRead();
+                return;
+            }
+
+            if (self.next_chunk >= self.hashes.len) {
+                self.completeSuccess();
+                return;
+            }
+            const offset = @as(u64, self.next_chunk) * @as(u64, self.piece_length);
+            const want: usize = @intCast(@min(@as(u64, self.piece_length), self.file_length -| offset));
+            if (want == 0) {
+                self.completeSuccess();
+                return;
+            }
+            self.chunk_hash_count = 1;
+            self.chunk_offset = offset;
+            self.chunk_want = want;
+            self.chunk_got = 0;
+            self.submitRead();
+        }
+
+        fn submitRead(self: *Self) void {
+            std.debug.assert(!self.read_in_flight and !self.cancel_in_flight and !self.hash_in_flight and !self.pin_pending);
+            std.debug.assert(self.chunk_got < self.chunk_want);
+            self.completion = .{};
+            self.read_in_flight = true;
+            self.el.data_files.submit(
+                &self.el.io,
+                .{ .read = .{
+                    .fd = self.fd,
+                    .buf = self.chunk_buf[self.chunk_got..self.chunk_want],
+                    .offset = self.chunk_offset + self.chunk_got,
+                } },
+                &self.completion,
+                self,
+                onReadComplete,
+            ) catch {
+                self.read_in_flight = false;
+                self.failAndRetire();
+            };
+        }
+
+        fn onReadComplete(
+            userdata: ?*anyopaque,
+            _: *io_interface.Completion,
+            result: io_interface.Result,
+        ) io_interface.CallbackAction {
+            const self: *Self = @ptrCast(@alignCast(userdata.?));
+            self.enterLifecycle();
+            defer self.leaveLifecycle();
+
+            self.read_in_flight = false;
+            const el = self.el;
+
+            if (self.canceled or el.draining or el.getTorrentContext(self.torrent_id) == null) {
+                self.canceled = true;
+                self.notifyFailureIfNeeded();
+                return .disarm;
+            }
+
+            const n = result.read catch {
+                self.failAndRetire();
+                return .disarm;
+            };
+            if (n == 0) {
+                self.failAndRetire();
+                return .disarm;
+            }
+            std.debug.assert(n <= self.chunk_want - self.chunk_got);
+            self.chunk_got += n;
+            if (self.chunk_got < self.chunk_want) {
+                self.submitRead();
+                return .disarm;
+            }
+
+            const hasher = el.hasher orelse {
+                self.failAndRetire();
+                return .disarm;
+            };
+            self.hash_in_flight = true;
+            hasher.submitMerkleChunk(.{
+                .job_id = self.id,
+                .buf = self.chunk_buf[0..self.chunk_want],
+                .out = self.hashes[self.next_chunk..][0..self.chunk_hash_count],
+                .kind = if (self.blocks != null) .blocks else .{ .piece = self.leaf_count },
+            }) catch {
+                self.hash_in_flight = false;
+                self.failAndRetire();
+                return .disarm;
+            };
+            return .disarm;
+        }
+
+        fn onCancelComplete(
+            userdata: ?*anyopaque,
+            _: *io_interface.Completion,
+            _: io_interface.Result,
+        ) io_interface.CallbackAction {
+            const self: *Self = @ptrCast(@alignCast(userdata.?));
+            self.enterLifecycle();
+            defer self.leaveLifecycle();
+
+            self.cancel_in_flight = false;
+            return .disarm;
+        }
+
+        fn onHashComplete(self: *Self) void {
+            self.enterLifecycle();
+            defer self.leaveLifecycle();
+
+            std.debug.assert(self.hash_in_flight);
+            self.hash_in_flight = false;
+            const el = self.el;
+
+            if (self.canceled or el.draining or el.getTorrentContext(self.torrent_id) == null) {
+                self.canceled = true;
+                self.notifyFailureIfNeeded();
+                return;
+            }
+
+            self.next_chunk += self.chunk_hash_count;
+            self.startNextChunk();
+        }
+
+        fn completeSuccess(self: *Self) void {
+            const el = self.el;
+            self.notified = true;
+            const tc = el.getTorrentContext(self.torrent_id) orelse return;
+            const cache = tc.merkle_cache orelse return;
+            // Without memory they stay, until their peers go.
+            const requests = cache.finishJob(.{ .file_index = self.file_index, .blocks = self.blocks }) catch return;
+            defer el.allocator.free(requests);
+            if (el.draining) return;
+
+            if (self.blocks) |range| {
+                answerWithBlocks(el, tc, self.file_index, range.first, self.hashes, requests) catch {
+                    for (requests) |pending| reject(el, pending.slot, pending.request);
+                };
+            } else if (cache.buildAndCache(self.file_index, self.hashes)) |_| {
+                for (requests) |pending| giveAnswer(el, pending.slot, pending.request);
+            } else |_| {
+                for (requests) |pending| reject(el, pending.slot, pending.request);
+            }
+        }
+
+        fn failAndRetire(self: *Self) void {
+            self.failed = true;
+            self.notifyFailureIfNeeded();
+        }
+
+        fn notifyFailureIfNeeded(self: *Self) void {
+            if (self.notified) return;
+            self.notified = true;
+            rejectCacheJob(self.el, self.torrent_id, .{ .file_index = self.file_index, .blocks = self.blocks });
+        }
+
+        fn cancel(self: *Self) void {
+            self.enterLifecycle();
+            defer self.leaveLifecycle();
+
+            self.canceled = true;
+            self.notified = true;
+            self.cancelRead();
+        }
+
+        fn cancelRead(self: *Self) void {
+            if (!self.read_in_flight or self.cancel_in_flight) return;
+            if (self.completion.op == .none) return;
+            self.cancel_completion = .{};
+            self.cancel_in_flight = true;
+            self.el.io.cancel(
+                .{ .target = &self.completion },
+                &self.cancel_completion,
+                self,
+                onCancelComplete,
+            ) catch {
+                self.cancel_in_flight = false;
+            };
+        }
+    };
+}
+
 fn submitJob(self: anytype, tc: *TorrentContext, slot: u16, request: Request, job: MerkleCache.Job) !void {
-    const hasher = self.hasher orelse return error.NoHasher;
+    if (self.hasher == null) return error.NoHasher;
     if (self.draining) return error.Canceled;
     const cache = tc.merkle_cache.?;
     const layout = &tc.session.?.layout;
@@ -223,75 +558,124 @@ fn submitJob(self: anytype, tc: *TorrentContext, slot: u16, request: Request, jo
     const file = tc.shared_fds[job.file_index];
     if (file == -1) return error.NoFile;
     if (!try cache.addPendingRequest(slot, request, job)) return;
-    const work: hasher_mod.Hasher.MerkleJob = .{
-        .torrent_id = tc.id,
+
+    const reader = createReader(
+        self,
+        tc.id,
+        file,
+        layout.files[job.file_index].length,
+        layout.piece_length,
+        job,
+    ) catch {
+        rejectCacheJob(self, tc.id, job);
+        return;
+    };
+    reader.start();
+}
+
+fn createReader(
+    self: anytype,
+    torrent_id: TorrentId,
+    file_key: posix.fd_t,
+    file_length: u64,
+    piece_length: u32,
+    job: MerkleCache.Job,
+) !*MerkleReadJob(@TypeOf(self.*)) {
+    const Reader = MerkleReadJob(@TypeOf(self.*));
+    const buf_len = @max(piece_length, merkle.block_size);
+    const hash_count: usize = if (job.blocks) |range|
+        range.count
+    else
+        std.math.cast(usize, try std.math.divCeil(u64, file_length, piece_length)) orelse return error.OutOfMemory;
+
+    try self.merkle_readers.ensureUnusedCapacity(self.allocator, 1);
+
+    const chunk_buf = try self.allocator.alloc(u8, buf_len);
+    errdefer self.allocator.free(chunk_buf);
+
+    const hashes = try self.allocator.alloc([32]u8, hash_count);
+    errdefer self.allocator.free(hashes);
+    if (job.blocks != null) @memset(hashes, merkle.zero_hash);
+
+    const reader = try self.allocator.create(Reader);
+    const job_id = self.next_merkle_job_id;
+    self.next_merkle_job_id +%= 1;
+    if (self.next_merkle_job_id == 0) self.next_merkle_job_id = 1;
+
+    reader.* = .{
+        .el = self,
+        .id = job_id,
+        .torrent_id = torrent_id,
         .file_index = job.file_index,
-        .fd = file,
-        .file_length = layout.files[job.file_index].length,
-        .piece_length = layout.piece_length,
         .blocks = job.blocks,
+        .file_key = file_key,
+        .file_length = file_length,
+        .piece_length = piece_length,
+        .leaf_count = merkle.leavesPerPiece(piece_length, file_length),
+        .blocks_per_read = buf_len / merkle.block_size,
+        .chunk_buf = chunk_buf,
+        .hashes = hashes,
     };
+
+    self.merkle_readers.appendAssumeCapacity(reader);
     self.merkle_jobs_running += 1;
-    if (file >= 0) {
-        hasher.submitMerkleJob(work) catch rejectJob(self, work);
-    } else {
-        const Pin = FilePin(@TypeOf(self.*));
-        const pin = self.allocator.create(Pin) catch return rejectJob(self, work);
-        pin.* = .{ .el = self, .work = work };
-        pin.work.file_key = file;
-        const acquired = self.data_files.pin(file, &pin.waiter, pin, Pin.onReady) catch |err| {
-            Pin.onReady(pin, err);
-            return;
-        };
-        if (acquired) |fd| Pin.onReady(pin, fd);
+    return reader;
+}
+
+fn findReader(self: anytype, job_id: u64) ?*MerkleReadJob(@TypeOf(self.*)) {
+    for (self.merkle_readers.items) |reader| {
+        if (reader.id == job_id) return reader;
     }
+    return null;
 }
 
-fn FilePin(comptime EL: type) type {
-    return struct {
-        const Self = @This();
-        el: *EL,
-        work: hasher_mod.Hasher.MerkleJob,
-        waiter: Waiter = undefined,
-
-        fn onReady(userdata: *anyopaque, result: anyerror!posix.fd_t) void {
-            const pin: *Self = @ptrCast(@alignCast(userdata));
-            const el = pin.el;
-            var work = pin.work;
-            el.allocator.destroy(pin);
-            work.fd = result catch return rejectJob(el, work);
-            const hasher = el.hasher;
-            if (!el.draining and hasher != null and el.getTorrentContext(work.torrent_id) != null) {
-                if (hasher.?.submitMerkleJob(work)) |_| return else |_| {}
-            }
-            el.data_files.release(work.file_key);
-            rejectJob(el, work);
-        }
-    };
-}
-
-fn rejectJob(self: anytype, work: hasher_mod.Hasher.MerkleJob) void {
-    self.merkle_jobs_running -= 1;
-    const tc = self.getTorrentContext(work.torrent_id) orelse return;
+fn rejectCacheJob(self: anytype, torrent_id: TorrentId, job: MerkleCache.Job) void {
+    const tc = self.getTorrentContext(torrent_id) orelse return;
     const cache = tc.merkle_cache orelse return;
-    const requests = cache.finishJob(.{ .file_index = work.file_index, .blocks = work.blocks }) catch return;
+    const requests = cache.finishJob(job) catch return;
     defer self.allocator.free(requests);
     if (self.draining) return;
     for (requests) |pending| reject(self, pending.slot, pending.request);
 }
 
+fn cancelTorrentJobs(self: anytype, torrent_id: TorrentId) void {
+    var i: usize = 0;
+    while (i < self.merkle_readers.items.len) {
+        const reader = self.merkle_readers.items[i];
+        if (reader.torrent_id == torrent_id) reader.cancel();
+        if (i < self.merkle_readers.items.len and self.merkle_readers.items[i] == reader) i += 1;
+    }
+}
+
+/// Cancel all active Merkle readers so no new chunks are submitted during shutdown.
+/// In-flight IO reads stay alive until their CQEs complete in Phase 2 drain.
+pub fn cancelAll(self: anytype) void {
+    var i: usize = 0;
+    while (i < self.merkle_readers.items.len) {
+        const reader = self.merkle_readers.items[i];
+        reader.cancel();
+        if (i < self.merkle_readers.items.len and self.merkle_readers.items[i] == reader) i += 1;
+    }
+}
+
 /// Discard any work that the event loop stopped waiting for during shutdown.
-/// The hasher joins its workers before returning their leases.
+/// The hasher joins its workers before returning chunk ownership; readers that
+/// still have an in-flight IO read or cancel stay alive until Phase 2 drains CQEs.
 pub fn abandonJobs(self: anytype) void {
+    cancelAll(self);
     const hasher = self.hasher orelse return;
     const Loop = @TypeOf(self.*);
-    const Release = struct {
-        fn release(el: *Loop, key: posix.fd_t) void {
-            el.merkle_jobs_running -= 1;
-            el.data_files.release(key);
+    const Abandon = struct {
+        fn onChunk(el: *Loop, job_id: u64) void {
+            const reader = findReader(el, job_id) orelse return;
+            reader.enterLifecycle();
+            defer reader.leaveLifecycle();
+            reader.hash_in_flight = false;
+            reader.canceled = true;
+            reader.notified = true;
         }
     };
-    hasher.abandonMerkleJobs(self, Release.release);
+    hasher.abandonMerkleJobs(self, Abandon.onChunk);
 }
 
 fn sendHashes(self: anytype, slot: u16, request: Request, tree: hash_exchange.FileTree) !void {
@@ -300,31 +684,12 @@ fn sendHashes(self: anytype, slot: u16, request: Request, tree: hash_exchange.Fi
     try protocol.submitMessage(self, slot, hash_exchange.msg_hashes, payload);
 }
 
-/// Answers the requests that waited for the hasher.
+/// Advances Merkle readers whose CPU-only chunk hash finished.
 pub fn takeResults(self: anytype) void {
     const hasher = self.hasher orelse return;
     while (hasher.popMerkleResult()) |result| {
-        defer if (result.hashes) |hashes| self.allocator.free(hashes);
-        self.merkle_jobs_running -= 1;
-        self.data_files.release(result.file_key);
-        const tc = self.getTorrentContext(result.torrent_id) orelse continue;
-        const cache = tc.merkle_cache orelse continue;
-        // Without memory they stay, until their peers go.
-        const requests = cache.finishJob(.{ .file_index = result.file_index, .blocks = result.blocks }) catch continue;
-        defer self.allocator.free(requests);
-        const hashes = result.hashes orelse {
-            for (requests) |pending| reject(self, pending.slot, pending.request);
-            continue;
-        };
-        if (result.blocks) |range| {
-            answerWithBlocks(self, tc, result.file_index, range.first, hashes, requests) catch {
-                for (requests) |pending| reject(self, pending.slot, pending.request);
-            };
-        } else if (cache.buildAndCache(result.file_index, hashes)) |_| {
-            for (requests) |pending| giveAnswer(self, pending.slot, pending.request);
-        } else |_| {
-            for (requests) |pending| reject(self, pending.slot, pending.request);
-        }
+        const reader = findReader(self, result.job_id) orelse continue;
+        reader.onHashComplete();
     }
 }
 
@@ -438,6 +803,7 @@ const Fixture = struct {
 
         self.el = try allocator.create(EventLoop);
         self.el.* = try .initBare(allocator, 1);
+        self.el.hasher.?.setWaker(self.el.io.waker());
         _ = try self.el.addTorrent(self.session, self.tracker, &self.fds, @splat(0));
         self.el.getTorrentContext(0).?.complete_pieces = self.complete;
         for (0..2) |slot| try self.addPeer(@intCast(slot));
@@ -460,7 +826,15 @@ const Fixture = struct {
 
     fn addPeer(self: *Fixture, slot: u16) !void {
         const peer = &self.el.peers[slot];
-        peer.* = .{ .state = .active_recv_header, .mode = .outbound, .torrent_id = 0, .peer_choking = false };
+        peer.* = .{
+            .state = .active_recv_header,
+            .mode = .outbound,
+            .torrent_id = 0,
+            .peer_choking = false,
+            // Dummy peer with no socket: keep framed messages in `pending_sends`
+            // without submitting `send(fd = -1)` to the ring while ticking reads.
+            .send_stalled = true,
+        };
         try self.el.getTorrentContext(0).?.peer_slots.append(testing.allocator, slot);
         self.el.markActivePeer(slot);
     }
@@ -494,12 +868,14 @@ const Fixture = struct {
         return messages.list[0..count];
     }
 
-    /// Waits for the hasher until there are so many messages.
+    /// Drives async IO and the hasher until `count` messages are queued.
     fn waitForSent(self: *Fixture, slot: u16, count: usize) ![]const []const u8 {
         for (0..2000) |_| {
+            try self.el.io.tick(0);
             takeResults(self.el);
             if (self.sent(slot).len >= count) return self.sent(slot);
-            thread.sleep(std.time.ns_per_ms);
+            try self.el.submitTimeout(std.time.ns_per_ms);
+            try self.el.io.tick(1);
         }
         return error.NoAnswer;
     }
@@ -550,7 +926,9 @@ test "a pooled Merkle job keeps its descriptor until the result is taken after t
 
     try fixture.receive(0, 21, hashes_blocks[0..48]);
     try testing.expectEqual(1, fixture.el.merkle_jobs_running);
-    while (fixture.el.data_files.changes > 0) try fixture.el.io.tick(1);
+    // Drive the pool open/statx and the async io_uring read until the chunk
+    // has been handed to the inline hasher (sitting in `merkle_results`).
+    while (fixture.el.data_files.changes > 0 or !fixture.el.hasher.?.hasPendingWork()) try fixture.el.io.tick(1);
     fixture.el.removeTorrent(0);
     fixture.el.data_files.retire(&keys);
     retired = true;
@@ -698,4 +1076,358 @@ test "a peer that reads no answers does not get any number of them" {
     for (0..2) |_| if (fixture.isConnected(0)) try fixture.receive(0, 21, hashes_all[0..48]);
     try testing.expect(!fixture.isConnected(0));
     try testing.expect(fixture.isConnected(1));
+}
+
+const SimEventLoop = EventLoopOf(SimIO);
+
+const SimFixture = struct {
+    el: *SimEventLoop,
+    session: *Session,
+    tracker: *PieceTracker,
+    complete: *Bitfield,
+    fds: [1]posix.fd_t = .{-1},
+    pooled: bool = false,
+    retired: bool = false,
+    el_deinited: bool = false,
+
+    const InitOptions = struct {
+        seed: u64 = 1,
+        faults: sim_io_mod.FaultConfig = .{},
+        hostility: sim_io_mod.Hostility = .none,
+        pooled: bool = false,
+        file_bytes: ?[]const u8 = null,
+    };
+
+    fn defaultBytes() [file_size]u8 {
+        var bytes: [file_size]u8 = undefined;
+        for (&bytes, 0..) |*byte, i| byte.* = @intCast(i % 251);
+        return bytes;
+    }
+
+    fn init(self: *SimFixture, torrent: []const u8, opts: InitOptions) !void {
+        const allocator = testing.allocator;
+        self.* = .{
+            .el = undefined,
+            .session = undefined,
+            .tracker = undefined,
+            .complete = undefined,
+            .pooled = opts.pooled,
+        };
+        self.session = try allocator.create(Session);
+        self.session.* = try Session.loadForDownload(allocator, torrent, "/srv/torrents");
+        const count = self.session.pieceCount();
+        self.complete = try allocator.create(Bitfield);
+        self.complete.* = try .init(allocator, count);
+        for (0..count) |i| try self.complete.set(@intCast(i));
+        self.tracker = try allocator.create(PieceTracker);
+        self.tracker.* = try .init(allocator, count, 32768, file_size, self.complete, self.complete.count);
+
+        const io = try SimIO.init(allocator, .{
+            .seed = opts.seed,
+            .faults = opts.faults,
+            .hostility = opts.hostility,
+        });
+        self.el = try allocator.create(SimEventLoop);
+        self.el.* = try SimEventLoop.initBareWithIOCapacity(allocator, io, 0, 8);
+        self.el.hasher = try hasher_mod.Hasher.simInit(allocator, opts.seed);
+        self.el.hasher.?.setWaker(self.el.io.waker());
+
+        const default_data = defaultBytes();
+        const data = opts.file_bytes orelse &default_data;
+
+        if (opts.pooled) {
+            try self.el.io.setPathBytes("/a", data);
+            const id = try statSimPath(&self.el.io, "/a");
+            self.el.data_files = .init(allocator, &self.el.io, 1);
+            self.fds = .{try self.el.data_files.add("/a", id)};
+        } else {
+            const direct_fd: posix.fd_t = 42;
+            try self.el.io.setFileBytes(direct_fd, data);
+            self.fds = .{direct_fd};
+        }
+
+        _ = try self.el.addTorrent(self.session, self.tracker, &self.fds, @splat(0));
+        self.el.getTorrentContext(0).?.complete_pieces = self.complete;
+        for (0..2) |slot| try self.addPeer(@intCast(slot));
+    }
+
+    fn statSimPath(io: *SimIO, path: [:0]const u8) !@import("data_files.zig").Identity {
+        const linux = std.os.linux;
+        const Probe = struct {
+            result: ?io_interface.Result = null,
+            c: io_interface.Completion = .{},
+            fn done(ud: ?*anyopaque, _: *io_interface.Completion, res: io_interface.Result) io_interface.CallbackAction {
+                const p: *@This() = @ptrCast(@alignCast(ud.?));
+                p.result = res;
+                return .disarm;
+            }
+            fn wait(p: *@This(), sim: *SimIO) !io_interface.Result {
+                for (0..100) |_| {
+                    if (p.result) |r| return r;
+                    try sim.tick(0);
+                }
+                return error.OperationStalled;
+            }
+        };
+        var open_p: Probe = .{};
+        try io.openat(.{ .dir_fd = posix.AT.FDCWD, .path = path, .flags = .{ .ACCMODE = .RDWR } }, &open_p.c, &open_p, Probe.done);
+        const fd = try (try open_p.wait(io)).openat;
+        var info: linux.Statx = undefined;
+        var stat_p: Probe = .{};
+        try io.statx(.{ .dir_fd = fd, .path = "", .flags = linux.AT.EMPTY_PATH, .buf = &info }, &stat_p.c, &stat_p, Probe.done);
+        try (try stat_p.wait(io)).statx;
+        var close_p: Probe = .{};
+        try io.close(.{ .fd = fd }, &close_p.c, &close_p, Probe.done);
+        try (try close_p.wait(io)).close;
+        return .{ .device = 0, .inode = info.ino };
+    }
+
+    fn deinit(self: *SimFixture) void {
+        const allocator = testing.allocator;
+        if (!self.el_deinited) {
+            self.el.removeTorrent(0);
+            if (self.pooled and !self.retired) {
+                self.el.data_files.retire(&self.fds);
+                self.retired = true;
+            }
+            self.el.deinit();
+            self.el_deinited = true;
+        }
+        allocator.destroy(self.el);
+        self.tracker.deinit(allocator);
+        allocator.destroy(self.tracker);
+        self.complete.deinit(allocator);
+        allocator.destroy(self.complete);
+        self.session.deinit(allocator);
+        allocator.destroy(self.session);
+    }
+
+    fn addPeer(self: *SimFixture, slot: u16) !void {
+        const peer = &self.el.peers[slot];
+        peer.* = .{
+            .state = .active_recv_header,
+            .mode = .outbound,
+            .torrent_id = 0,
+            .peer_choking = false,
+            .send_stalled = true,
+        };
+        try self.el.getTorrentContext(0).?.peer_slots.append(testing.allocator, slot);
+        self.el.markActivePeer(slot);
+    }
+
+    fn receive(self: *SimFixture, slot: u16, id: u8, payload: []const u8) !void {
+        const body = try std.mem.concat(testing.allocator, u8, &.{ &.{id}, payload });
+        defer testing.allocator.free(body);
+        self.el.peers[slot].body_buf = body;
+        protocol.processMessage(self.el, slot);
+        self.el.peers[slot].body_buf = null;
+    }
+
+    fn sent(self: *SimFixture, slot: u16) []const []const u8 {
+        const messages = struct {
+            var list: [16][]const u8 = undefined;
+        };
+        var count: usize = 0;
+        for (self.el.pending_sends.items) |send| {
+            if (send.slot != slot or send.abandoned) continue;
+            const frame = send.storage.owned.buf;
+            if (frame.len < 5 or frame[4] < 21 or frame[4] > 23) continue;
+            std.debug.assert(std.mem.readInt(u32, frame[0..4], .big) == frame.len - 4);
+            messages.list[count] = frame[4..];
+            count += 1;
+        }
+        return messages.list[0..count];
+    }
+
+    fn driveUntilSent(self: *SimFixture, slot: u16, count: usize) ![]const []const u8 {
+        for (0..10_000) |_| {
+            try self.el.io.tick(0);
+            takeResults(self.el);
+            if (self.sent(slot).len >= count) return self.sent(slot);
+            try self.el.io.tick(1);
+        }
+        return error.NoAnswer;
+    }
+};
+
+test "async Merkle reads handle hostile short reads and chained block jobs" {
+    var fixture: SimFixture = undefined;
+    try fixture.init(torrent_without_layer, .{
+        .seed = 42,
+        .pooled = true,
+        .hostility = .{
+            .short_file = 0.85,
+            .delay = 0.5,
+            .late_effect = 0.5,
+            .inline_callback = 0.5,
+        },
+    });
+    defer fixture.deinit();
+
+    // Ask for sub-piece blocks first on a torrent without piece layers:
+    // this builds the whole-file piece tree via short async reads, caches it,
+    // then chains into a follow-up block-range reader reusing the same pooled file.
+    for ([_][]const u8{ &hashes_blocks, &hashes_4_5, &hashes_0_3, &hashes_all }, 1..) |answer, count| {
+        try fixture.receive(0, 21, answer[0..48]);
+        const message = (try fixture.driveUntilSent(0, count))[count - 1];
+        try testing.expectEqual(@as(u8, 22), message[0]);
+        try testing.expectEqualSlices(u8, answer, message[1..]);
+    }
+    try testing.expectEqual(@as(u32, 0), fixture.el.merkle_jobs_running);
+    try testing.expectEqual(@as(usize, 0), fixture.el.merkle_readers.items.len);
+}
+
+test "async Merkle reads reject waiting peers on disk read error and recover" {
+    var fixture: SimFixture = undefined;
+    try fixture.init(torrent_without_layer, .{
+        .seed = 7,
+        .faults = .{ .read_error_probability = 1.0 },
+    });
+    defer fixture.deinit();
+
+    // Coalesce two peers onto the same failing job.
+    try fixture.receive(0, 21, hashes_all[0..48]);
+    try fixture.receive(1, 21, hashes_all[0..48]);
+    try testing.expectEqual(@as(u32, 1), fixture.el.merkle_jobs_running);
+
+    const reject0 = (try fixture.driveUntilSent(0, 1))[0];
+    const reject1 = (try fixture.driveUntilSent(1, 1))[0];
+    try testing.expectEqual(@as(u8, 23), reject0[0]);
+    try testing.expectEqualSlices(u8, hashes_all[0..48], reject0[1..]);
+    try testing.expectEqual(@as(u8, 23), reject1[0]);
+    try testing.expectEqualSlices(u8, hashes_all[0..48], reject1[1..]);
+    try testing.expectEqual(@as(u32, 0), fixture.el.merkle_jobs_running);
+    try testing.expectEqual(@as(usize, 0), fixture.el.merkle_readers.items.len);
+
+    // After the disk recovers, a fresh request succeeds cleanly.
+    fixture.el.io.config.faults.read_error_probability = 0.0;
+    try fixture.receive(0, 21, hashes_all[0..48]);
+    const ok = (try fixture.driveUntilSent(0, 2))[1];
+    try testing.expectEqual(@as(u8, 22), ok[0]);
+    try testing.expectEqualSlices(u8, &hashes_all, ok[1..]);
+    try testing.expectEqual(@as(u32, 0), fixture.el.merkle_jobs_running);
+}
+
+test "async Merkle reads reject truncated files on unexpected EOF" {
+    const full = SimFixture.defaultBytes();
+    var fixture: SimFixture = undefined;
+    try fixture.init(torrent_without_layer, .{
+        .seed = 9,
+        .file_bytes = full[0 .. file_size - 1],
+    });
+    defer fixture.deinit();
+
+    try fixture.receive(0, 21, hashes_all[0..48]);
+    const msg = (try fixture.driveUntilSent(0, 1))[0];
+    try testing.expectEqual(@as(u8, 23), msg[0]);
+    try testing.expectEqualSlices(u8, hashes_all[0..48], msg[1..]);
+    try testing.expectEqual(@as(u32, 0), fixture.el.merkle_jobs_running);
+}
+
+test "sub-piece block request entirely past EOF completes without issuing a zero-byte read" {
+    var fixture: SimFixture = undefined;
+    try fixture.init(torrent_with_layer, .{
+        .seed = 11,
+        // Any issued `io.read` would fail with EIO and produce a reject (23).
+        .faults = .{ .read_error_probability = 1.0 },
+    });
+    defer fixture.deinit();
+
+    const past_eof: Request = .{
+        .pieces_root = root,
+        .base_layer = 0,
+        .index = 10,
+        .length = 2,
+        .proof_layers = 3,
+    };
+    try fixture.receive(0, 21, &past_eof.encode());
+    const msg = (try fixture.driveUntilSent(0, 1))[0];
+    try testing.expectEqual(@as(u8, 22), msg[0]);
+    const decoded = try hash_exchange.Hashes.decode(msg[1..]);
+    try testing.expectEqual(@as(usize, 2), decoded.hashes.len);
+    try testing.expectEqual(merkle.zero_hash, decoded.hashes[0]);
+    try testing.expectEqual(merkle.zero_hash, decoded.hashes[1]);
+    try testing.expectEqualSlices(u8, &root, &decoded.root());
+    try testing.expectEqual(@as(u32, 0), fixture.el.merkle_jobs_running);
+}
+
+test "canceling an in-flight Merkle read on torrent removal drains loans and releases pin" {
+    for ([_]sim_io_mod.Hostility{
+        .{ .cancel_loses = 0.0, .inline_callback = 0.0 },
+        .{ .cancel_loses = 1.0, .inline_callback = 0.0 },
+        .{ .cancel_loses = 0.0, .inline_callback = 1.0 },
+    }) |hostility| {
+        var fixture: SimFixture = undefined;
+        try fixture.init(torrent_without_layer, .{
+            .seed = 13,
+            .pooled = true,
+            .faults = .{ .read_latency_ns = 10 * std.time.ns_per_ms },
+            .hostility = hostility,
+        });
+        defer fixture.deinit();
+
+        try fixture.receive(0, 21, hashes_all[0..48]);
+        try testing.expectEqual(@as(u32, 1), fixture.el.merkle_jobs_running);
+        // Advance until open+statx finish and the async read is in flight.
+        while (fixture.el.data_files.changes > 0) try fixture.el.io.tick(1);
+        try testing.expectEqual(@as(usize, 1), fixture.el.merkle_readers.items.len);
+        try testing.expect(fixture.el.merkle_readers.items[0].read_in_flight);
+
+        fixture.el.removeTorrent(0);
+        fixture.el.data_files.retire(&fixture.fds);
+        fixture.retired = true;
+
+        var ticks: usize = 0;
+        while ((fixture.el.merkle_jobs_running > 0 or fixture.el.data_files.count > 0 or fixture.el.data_files.changes > 0) and ticks < 1000) : (ticks += 1) {
+            try fixture.el.io.tick(1);
+        }
+        try testing.expectEqual(@as(u32, 0), fixture.el.merkle_jobs_running);
+        try testing.expectEqual(@as(usize, 0), fixture.el.merkle_readers.items.len);
+        try testing.expectEqual(@as(usize, 0), fixture.el.data_files.count);
+    }
+}
+
+test "event loop shutdown cancels Merkle jobs in pin_pending, read_in_flight, and hash_in_flight states" {
+    const Phase = enum { pin_pending, read_in_flight, read_in_flight_cancel_loses, hash_in_flight };
+    for ([_]Phase{ .pin_pending, .read_in_flight, .read_in_flight_cancel_loses, .hash_in_flight }) |phase| {
+        var fixture: SimFixture = undefined;
+        try fixture.init(torrent_without_layer, .{
+            .seed = 17,
+            .pooled = true,
+            .faults = .{ .read_latency_ns = 10 * std.time.ns_per_ms },
+            .hostility = if (phase == .read_in_flight_cancel_loses)
+                .{ .cancel_loses = 1.0, .inline_callback = 0.5 }
+            else
+                .{ .inline_callback = 0.5 },
+        });
+        defer fixture.deinit();
+
+        try fixture.receive(0, 21, hashes_all[0..48]);
+        try testing.expectEqual(@as(u32, 1), fixture.el.merkle_jobs_running);
+
+        switch (phase) {
+            .pin_pending => {
+                try testing.expect(fixture.el.merkle_readers.items[0].pin_pending);
+            },
+            .read_in_flight, .read_in_flight_cancel_loses => {
+                while (fixture.el.data_files.changes > 0) try fixture.el.io.tick(1);
+                try testing.expect(fixture.el.merkle_readers.items[0].read_in_flight);
+            },
+            .hash_in_flight => {
+                var steps: usize = 0;
+                while ((fixture.el.data_files.changes > 0 or !fixture.el.hasher.?.hasPendingWork()) and steps < 100) : (steps += 1) {
+                    try fixture.el.io.advance(10 * std.time.ns_per_ms);
+                }
+                try testing.expect(fixture.el.hasher.?.hasPendingWork());
+                try testing.expect(fixture.el.merkle_readers.items[0].hash_in_flight);
+            },
+        }
+
+        // Retire the pool key as `closeStore` would on teardown, then tear down
+        // the EventLoop directly while the Merkle job is mid-flight.
+        fixture.el.data_files.retire(&fixture.fds);
+        fixture.retired = true;
+        fixture.el.deinit();
+        fixture.el_deinited = true;
+    }
 }

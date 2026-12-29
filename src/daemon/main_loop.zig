@@ -55,7 +55,7 @@ pub fn MainLoopOf(comptime IO: type) type {
             // Also tick when the DHT/uTP UDP socket is open so DHT bootstrap
             // messages and incoming datagrams are processed even without TCP peers.
             // Always tick during drain so the drain timeout and completion checks run.
-            const has_io = self.event_loop.draining or self.session_manager.hasActiveMoveJobs() or self.session_manager.hasActiveDeleteJobs() or self.event_loop.peer_count > 0 or self.event_loop.listen_fd >= 0 or self.event_loop.udp_fd >= 0 or self.event_loop.rechecks.items.len > 0 or self.event_loop.retired_stores.items.len > 0 or !self.event_loop.file_space.isIdle() or self.event_loop.metadata_fetches.items.len > 0 or self.event_loop.timer_pending;
+            const has_io = self.event_loop.draining or self.session_manager.hasActiveMoveJobs() or self.session_manager.hasActiveDeleteJobs() or self.event_loop.peer_count > 0 or self.event_loop.listen_fd >= 0 or self.event_loop.udp_fd >= 0 or self.event_loop.rechecks.items.len > 0 or self.event_loop.merkle_jobs_running > 0 or self.event_loop.retired_stores.items.len > 0 or !self.event_loop.file_space.isIdle() or self.event_loop.metadata_fetches.items.len > 0 or self.event_loop.timer_pending;
             // The ring's periodic wakeup must drive journal retries even
             // when no torrent listener or peer is active.
             if (has_io or self.event_loop.log_output != null) {

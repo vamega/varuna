@@ -426,8 +426,10 @@ manifest-overlong-parent	src.root	storage.manifest.test.manifest rejects an over
 manifest-unterminated-path	src.root	storage.manifest.test.manifest reserves the terminator in the full storage path
 many-torrents-added-in-one-pass	tests.all	api_endpoints_test.test.many torrents in one request are added a few at a time
 merkle-cache-leaks-trees	src.root	torrent.merkle_cache.test.a cache frees its tables after any allocation failure
+merkle-cancel-leaves-read-in-flight	src.root	io.hash_messages.test.canceling an in-flight Merkle read on torrent removal drains loans and releases pin
 merkle-finish-job-loses-requests-on-oom	src.root	torrent.merkle_cache.test.finishJob keeps the cache whole when allocation fails
 merkle-layer-outside-list	src.root	torrent.merkle.test.a tree frees its layers after any allocation failure
+merkle-short-read-hashes-partial	src.root	io.hash_messages.test.async Merkle reads handle hostile short reads and chained block jobs
 metadata-answers-without-end	src.root	io.utp_handler.test.a uTP peer that asks for metadata and reads no answer is dropped
 metadata-asked-in-plaintext	tests.all	magnet_test.test.metadata is asked for with the encryption that is set
 metadata-asks-a-banned-peer	tests.all	metadata_utp_test.test.a banned peer is not asked for metadata

@@ -4308,7 +4308,7 @@
     .{
         .name = "pooled-merkle-keeps-pin",
         .file = "src/io/hash_messages.zig",
-        .old = "self.data_files.release(result.file_key);",
+        .old = "el.data_files.release(self.file_key);",
         .new = "",
     },
     .{
@@ -5786,5 +5786,17 @@
         .file = "src/io/peer_candidates.zig",
         .old = "                    const slot = self.index.getPtr(moved_key) orelse unreachable;\n                    slot.* = @intCast(evict_idx);",
         .new = "                    const slot = self.index.getPtr(moved_key) orelse unreachable;\n                    _ = slot;",
+    },
+    .{
+        .name = "merkle-short-read-hashes-partial",
+        .file = "src/io/hash_messages.zig",
+        .old = "            if (self.chunk_got < self.chunk_want) {\n                self.submitRead();\n                return .disarm;\n            }",
+        .new = "            if (false) {\n                self.submitRead();\n                return .disarm;\n            }",
+    },
+    .{
+        .name = "merkle-cancel-leaves-read-in-flight",
+        .file = "src/io/hash_messages.zig",
+        .old = "            self.canceled = true;\n            self.notified = true;\n            self.cancelRead();",
+        .new = "            self.canceled = true;\n            self.notified = true;",
     },
 }

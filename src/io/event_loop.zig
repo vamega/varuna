@@ -538,6 +538,9 @@ pub fn EventLoopOf(comptime IO: type) type {
         hash_result_swap: std.ArrayList(Hasher.Result) = std.ArrayList(Hasher.Result).empty,
         data_files: @import("data_files.zig").Pool(IO) = .{},
         disk_ops: disk_io.DiskOpOf(Self).Pool = .{},
+        /// Active async BEP 52 Merkle file-hash readers.
+        merkle_readers: std.ArrayList(*hash_messages.MerkleReadJob(Self)) = .empty,
+        next_merkle_job_id: u64 = 1,
         /// Jobs that read files of a torrent, which may be gone by now.
         merkle_jobs_running: u32 = 0,
         hashes_asked_at: i64 = 0,
@@ -873,11 +876,12 @@ pub fn EventLoopOf(comptime IO: type) type {
             self.dht_engine = null;
             // `peer_policy.completePieceDownload` submits no hash from here on.
             self.is_deiniting = true;
-            // A pending recheck read may complete in any shutdown tick.
-            // Stop its callback from submitting through the hasher below.
+            // A pending recheck or Merkle read may complete in any shutdown tick.
+            // Stop callbacks from submitting new work through the hasher below.
             self.cancelAllRechecks();
             if (self.start_workers) |workers| workers.destroy();
             self.start_workers = null;
+            hash_messages.cancelAll(self);
 
             // ── Phase -1: Drain hasher → pending_writes ──────────────
             // Before tearing down the hasher, give any verified piece
@@ -898,6 +902,7 @@ pub fn EventLoopOf(comptime IO: type) type {
                 {
                     self.io.tick(0) catch break;
                     peer_policy.processHashResults(self);
+                    hash_messages.takeResults(self);
                     self.io.tick(0) catch break;
                 }
                 hash_messages.abandonJobs(self);
@@ -1122,6 +1127,8 @@ pub fn EventLoopOf(comptime IO: type) type {
                 }
             }
             self.torrents.deinit(self.allocator);
+            std.debug.assert(self.merkle_readers.items.len == 0);
+            self.merkle_readers.deinit(self.allocator);
             self.free_torrent_ids.deinit(self.allocator);
             self.active_torrent_ids.deinit(self.allocator);
             self.dialing_torrents.deinit(self.allocator);
@@ -1185,6 +1192,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             // Every operation was ended, so this comes to an end. The limit is
             // only there to report a bug instead of hanging.
             while (drain_rounds < 100_000 and self.pendingBufferOperations() > 0) : (drain_rounds += 1) {
+                self.data_files.pump();
                 self.io.tick(1) catch break;
             }
             // Best-effort non-blocking sweep.
@@ -1209,7 +1217,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             var count = self.pending_writes.count() + self.pending_sends.items.len + self.pending_reads.items.len;
             count += self.utp_recv_active + self.utp_send_inflight + self.data_files.changes;
             count += @intFromBool(self.proxy_udp.busy());
-            count += self.shutdown_cancels + self.ending_fetches + self.open_rechecks + self.syncs_in_flight;
+            count += self.shutdown_cancels + self.ending_fetches + self.open_rechecks + self.syncs_in_flight + self.merkle_jobs_running;
             for ([_]bool{ self.file_space.current != null, self.timeout_pending, self.timer_pending, self.accept_pending, self.signal_pending }) |pending| {
                 count += @intFromBool(pending);
             }
@@ -2984,7 +2992,8 @@ pub fn EventLoopOf(comptime IO: type) type {
             // Pending disk writes
             if (self.pending_writes.count() > 0) return true;
 
-            // Hasher has pending jobs or results
+            // Hasher has pending jobs or results, or async Merkle reads in flight
+            if (self.merkle_jobs_running > 0) return true;
             if (self.hasher) |h| {
                 if (h.hasPendingWork()) return true;
             }
