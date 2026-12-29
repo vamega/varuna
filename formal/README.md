@@ -40,7 +40,7 @@ enforces three gates:
 2. **Kernel check (`lake -d formal/lean build`)**: compiles every proof with zero errors
    and zero warnings.
 3. **Zero-`sorry` / standard-axioms-only audit (`CheckAxioms.lean`)**: forbids user
-   `axiom` declarations in `Varuna/` and verifies all 107 audited top-level theorems
+   `axiom` declarations in `Varuna/` and verifies all 113 audited top-level theorems
    depend only on Lean's core axioms (`propext`, `Classical.choice`, `Quot.sound`)
    plus built-in `bv_decide` LRAT reflection where bitvector SAT is used.
 
@@ -52,7 +52,7 @@ witness theorems** proving that removing key guards breaks the stated invariant.
 | `Varuna/IoContract.lean` | `src/io/{io_interface,real_io,sim_io,kernel_loans}.zig` | 16-item `io_uring` kernel-loan contract: unbounded scatter-gather regions, 2-CQE `deadline_parts`, multishot `F_MORE`, `closeSocket` vs bare `close`, `cancel` races, persistent `tick()` failure + bare-`close` UAF bug witness |
 | `Varuna/LoanHolder.lean` | `src/io/{io_interface,kernel_loans,buffer_pools}.zig`, `src/net/utp_packet_pool.zig` | Shared `RefPool` (arbitrary heterogeneous sizes, No-UAF, exclusive-mutation `refs==1`, zero-leak quiescence), `GenHandle` monotonic ABA rejection, and compositional `LoanHolder` Rely-Guarantee theorem |
 | `Varuna/SimRefinement.lean` | `src/io/{real_io,sim_io,io_interface}.zig` | Behavioral refinement `RealIO` vs `SimIO` (`Hostility.severe`) + 3 explicit gap witnesses (`deadline_parts` 2-CQE, `BlockingOpPool` split, SQ-full `SHUT_RDWR` fallback) |
-| `Varuna/Instances/SeedCache.lean` | `src/io/{seed_handler,event_loop,buffer_pools}.zig` | Unbounded refcounted `PieceBuffer` cache across arbitrary `N`, heterogeneous `16 KiB–8 MiB+` sizes, `read_followers`, `removeTorrent`, Phase 2→3 drain, anti-deadlock + 2 bug witnesses *(supersedes `SeedCache.tla`)* |
+| `Varuna/Instances/SeedCache.lean` | `src/io/{seed_handler,event_loop,buffer_pools}.zig` | Unbounded refcounted `PieceBuffer` cache across arbitrary `N`, heterogeneous `16 KiB–8 MiB+` sizes, exact window range keys (`PieceIndex × base × len`), uncached oversized completion, `read_followers`, `removeTorrent`, Phase 2→3 drain, anti-deadlock + 2 bug witnesses *(supersedes `SeedCache.tla`)* |
 | `Varuna/Instances/UtpSharedPacket.lean` | `src/io/utp_handler.zig`, `src/net/{utp,utp_packet_pool,utp_manager}.zig` | Unbounded manager generations, arbitrary sockets/manager, `u64` `GenHandle` ABA safety, `isShared` (`refs==1`) header-mutation safety, `sendmsg` error rollback + 3 bug witnesses *(supersedes `UtpSharedPacket.tla`)* |
 | `Varuna/Instances/FileHandles.lean` | `src/storage/writer.zig` | Refcounted `FileHandles` across `PieceStore` and arbitrarily many sequential abandoned `SyncContext` waits (No-Use-After-Close, No-Double-Close, zero fd leak) + 2 bug witnesses |
 | `Varuna/Instances/RpcClientSlot.lean` | `src/rpc/server.zig` | Arbitrary-`N`, arbitrary-generation `.free`/`.open`/`.closing` slab safety across all 4 `ClientOp`s (`recv`, `send`, `pause`, `cancel`) + bug witness |

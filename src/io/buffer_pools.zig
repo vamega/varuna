@@ -4,10 +4,22 @@ const HugePageCache = @import("../storage/huge_page_cache.zig").HugePageCache;
 
 pub const PieceBuffer = struct {
     buf: []u8,
+    /// Absolute piece offset of `buf[0]` (0 for a whole-piece buffer).
+    piece_base: u32 = 0,
     storage: []u8 = &.{},
     from_pool: bool = false,
     ref_count: u32 = 1,
     next_free: ?*PieceBuffer = null,
+
+    /// Return the bytes starting at absolute piece offset `offset` for `len`
+    /// bytes, or null when this buffer does not cover that range.
+    pub fn sliceFor(self: *const PieceBuffer, offset: u32, len: u32) ?[]const u8 {
+        if (offset < self.piece_base) return null;
+        const rel: usize = @intCast(offset - self.piece_base);
+        const end = std.math.add(usize, rel, @intCast(len)) catch return null;
+        if (end > self.buf.len) return null;
+        return self.buf[rel..end];
+    }
 };
 
 pub const PieceBufferPool = struct {

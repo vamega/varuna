@@ -1,4 +1,4 @@
--- @provenance: commit=c932d447 files=[src/io/seed_handler.zig, src/io/event_loop.zig, src/io/buffer_pools.zig] symbols=[SeedPieceCache, maxCacheBytes, dropForTorrent, dropAll, evictOneUnreferenced, dropQueuedResponses, hasUploadRoom, PieceBufferPool]
+-- @provenance: commit=c932d447 files=[src/io/seed_handler.zig, src/io/event_loop.zig, src/io/buffer_pools.zig] symbols=[SeedPieceCache, maxCacheBytes, dropForTorrent, dropAll, dropPiece, evictOneUnreferenced, dropQueuedResponses, hasUploadRoom, seedWindowFor, tryPut, sliceFor, PieceBufferPool]
 import Varuna.LoanHolder
 
 /-!
@@ -27,7 +27,19 @@ open Varuna.LoanHolder
 
 abbrev BufId := Nat
 abbrev TorrentId := Nat
-abbrev PieceId := Nat
+abbrev PieceIndex := Nat
+abbrev WindowBase := Nat
+abbrev WindowLen := Nat
+
+/-- Logical identity of a cached seed range: a piece may hold several disjoint
+    256 KiB windows at once, so the cache key must distinguish `(base, len)`. -/
+structure WindowKey where
+  piece_index : PieceIndex
+  base        : WindowBase
+  len         : WindowLen
+  deriving DecidableEq, Repr
+
+abbrev PieceId := WindowKey
 
 structure CacheEntry where
   torrent : TorrentId
@@ -36,6 +48,14 @@ structure CacheEntry where
   deriving DecidableEq, Repr
 
 def cacheKey (e : CacheEntry) : TorrentId × PieceId := (e.torrent, e.piece)
+
+/-- Different windows of the same piece have different cache keys. -/
+theorem window_base_distinguishes_cache_keys (t : TorrentId) (piece : PieceIndex)
+    (base₁ len₁ base₂ len₂ : Nat) (hBase : base₁ ≠ base₂) :
+    (t, ({ piece_index := piece, base := base₁, len := len₁ } : PieceId)) ≠
+      (t, ({ piece_index := piece, base := base₂, len := len₂ } : PieceId)) := by
+  intro hEq
+  exact hBase (congrArg (fun key : TorrentId × PieceId => key.2.base) hEq)
 
 structure QueuedResp where
   buf     : BufId
@@ -509,6 +529,26 @@ inductive SeedStep : SeedState → SeedState → Prop where
         pool := s.pool.releaseCaller j.buf
         hasher := hs }
 
+  /-- `finishReadDirectUncached`: an oversized read buffer that cannot fit the
+      strict cache byte budget serves its queued responses and releases its
+      references without evicting any unrelated cache entry. -/
+  | finishReadDirectUncached (s : SeedState) (r : PendingRead) (rs : List PendingRead)
+      (hReads : s.reads = r :: rs) :
+      SeedStep s { s with
+        pool := (retainCallerN s.pool r.buf r.followers).releaseLoan r.buf
+        queued := List.replicate r.followers ⟨r.buf, r.torrent⟩ ++ s.queued
+        reads := rs }
+
+  /-- `finishHashUncached`: an oversized unchecked piece whose hash is right
+      serves its queued responses and drops its hasher reference without
+      evicting any unrelated cache entry. -/
+  | finishHashUncached (s : SeedState) (j : HashJob) (hs : List HashJob)
+      (hHash : s.hasher = j :: hs) :
+      SeedStep s { s with
+        pool := (retainCallerN s.pool j.buf j.followers).releaseCaller j.buf
+        queued := List.replicate j.followers ⟨j.buf, j.torrent⟩ ++ s.queued
+        hasher := hs }
+
   /-- `finishReadDirectToCache`: note this intentionally allows `shuttingDown = true`
       (matching ReadSpan callbacks during Phase 2 CQE drain!). Evicts a subset of cached
       entries (including any entry with the same key), releases their cache references,
@@ -741,6 +781,43 @@ theorem seed_step_preserves_inv {s s' : SeedState} (hInv : s.inv) (hStep : SeedS
       dsimp only
       rw [releaseCaller_loanRefs]
       exact hLoan x
+  | finishHashUncached j hs hHash =>
+    rcases hInv with ⟨hPool, hNodup, hNodupBufs, hCal, hLoan⟩
+    have hCPos : s.pool.callerRefs j.buf ≥ 1 := by
+      have hc := hCal j.buf
+      rw [hHash, countIn_cons] at hc
+      simp at hc
+      omega
+    have hLive : s.pool.alive j.buf = true := by
+      have hRc : s.pool.refCount j.buf > 0 := by
+        have hsum := hPool.2.2.1 j.buf
+        omega
+      exact (hPool.2.1 j.buf).mpr hRc
+    rcases retainCallerN_preserves_inv s.pool hPool j.buf hLive j.followers with
+      ⟨hP3, _, hCal3, hLoan3⟩
+    have hCPos3 : (retainCallerN s.pool j.buf j.followers).callerRefs j.buf ≥ 1 := by
+      rw [hCal3 j.buf]
+      simp only [↓reduceIte]
+      omega
+    have hP4 := (retainCallerN s.pool j.buf j.followers).releaseCaller_preserves_inv hP3 j.buf hCPos3
+    refine ⟨hP4, hNodup, hNodupBufs, ?_, ?_⟩
+    · intro x
+      dsimp only
+      rw [releaseCaller_callerRefs, hCal3 x]
+      have hx := hCal x
+      rw [hHash, countIn_cons] at hx
+      simp only [countIn_cons, countIn_replicate, countIn_append] at hx ⊢
+      by_cases hEq : x = j.buf
+      · subst hEq
+        simp only [↓reduceIte] at hx ⊢
+        omega
+      · have hNe : j.buf ≠ x := Ne.symm hEq
+        simp only [hEq, hNe, ↓reduceIte] at hx ⊢
+        omega
+    · intro x
+      dsimp only
+      rw [releaseCaller_loanRefs, hLoan3 x]
+      exact hLoan x
   | finishReadDirectToCache r rs cs evicted hReads hCount hNodupCs hNodupBufsCs hNotIn hNotInBuf =>
     rcases hInv with ⟨hPool, hNodup, hNodupBufs, hCal, hLoan⟩
     have hBoundEv : ∀ b, s.pool.callerRefs b ≥ countIn evicted (fun e : CacheEntry => e.buf) b := by
@@ -808,6 +885,38 @@ theorem seed_step_preserves_inv {s s' : SeedState} (hInv : s.inv) (hStep : SeedS
       rw [hRet]
       change (releaseList (fun e : CacheEntry => e.buf) s.pool evicted).loanRefs x - _ = _
       rw [hLoan1 x]
+      have hx := hLoan x
+      rw [hReads, countIn_cons] at hx
+      by_cases hEq : r.buf = x
+      · simp [hEq] at hx ⊢; omega
+      · simp [hEq] at hx ⊢; omega
+  | finishReadDirectUncached r rs hReads =>
+    rcases hInv with ⟨hPool, hNodup, hNodupBufs, hCal, hLoan⟩
+    have hLPos : s.pool.loanRefs r.buf ≥ 1 := by
+      have := hLoan r.buf; rw [hReads, countIn_cons] at this; simp at this; omega
+    have hLive : s.pool.alive r.buf = true := s.pool.no_uaf_while_lent hPool r.buf hLPos
+    rcases retainCallerN_preserves_inv s.pool hPool r.buf hLive r.followers with
+      ⟨hP3, _, hCal3, hLoan3⟩
+    have hLPos3 : (retainCallerN s.pool r.buf r.followers).loanRefs r.buf ≥ 1 := by
+      rw [hLoan3 r.buf]
+      exact hLPos
+    have hP4 := RefPool.releaseLoan_preserves_inv _ hP3 r.buf hLPos3
+    refine ⟨hP4, hNodup, hNodupBufs, ?_, ?_⟩
+    · intro x
+      dsimp only
+      rw [releaseLoan_callerRefs, hCal3 x]
+      have hx := hCal x
+      simp only [countIn_cons, countIn_replicate, countIn_append] at hx ⊢
+      by_cases hEq : x = r.buf
+      · subst hEq
+        simp only [↓reduceIte] at hx ⊢
+        omega
+      · have hNe : r.buf ≠ x := Ne.symm hEq
+        simp only [hEq, hNe, ↓reduceIte] at hx ⊢
+        omega
+    · intro x
+      dsimp only
+      rw [releaseLoan_loanRefs, hLoan3 x]
       have hx := hLoan x
       rw [hReads, countIn_cons] at hx
       by_cases hEq : r.buf = x
@@ -1132,7 +1241,7 @@ theorem bug_remove_torrent_forgets_buffer_causes_deadlock :
   let s_before : SeedState := {
     pool := p0
     liveLimit := limit
-    cache := [⟨1, 0, 0⟩]
+    cache := [⟨1, ({ piece_index := 0, base := 0, len := 0 } : PieceId), 0⟩]
     queued := []
     reads := []
     hasher := []
