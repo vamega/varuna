@@ -301,20 +301,39 @@ pub const RealIO = struct {
             if (wait_at_least != 0 and fired > 0) return;
 
             try self.armWakeup();
-            // The kernel reports a signal only if it has taken no submission,
-            // so nothing is submitted twice.
-            while (true) {
-                _ = self.ring.submit_and_wait(if (wait_at_least == 0) 0 else 1) catch |err| switch (err) {
-                    error.SignalInterrupt => continue,
-                    else => return err,
-                };
-                break;
+            if (wait_at_least == 0) {
+                const has_taskrun = self.hasDeferredTaskWork();
+                const to_submit = self.ring.flush_sq();
+                if (to_submit > 0 or has_taskrun) {
+                    const flags: u32 = if (has_taskrun) linux.IORING_ENTER_GETEVENTS else 0;
+                    // The kernel reports a signal only if it has taken no
+                    // submission, so nothing is submitted twice.
+                    while (true) {
+                        _ = self.ring.enter(to_submit, 0, flags) catch |err| switch (err) {
+                            error.SignalInterrupt => continue,
+                            else => return err,
+                        };
+                        break;
+                    }
+                }
+                // With `IORING_SETUP_DEFER_TASKRUN`, a submission can itself
+                // queue fresh deferred task work after `enter` returned.
+                if (self.hasDeferredTaskWork()) try self.drainDeferredTaskWork();
+            } else {
+                // The kernel reports a signal only if it has taken no submission,
+                // so nothing is submitted twice.
+                while (true) {
+                    _ = self.ring.submit_and_wait(1) catch |err| switch (err) {
+                        error.SignalInterrupt => continue,
+                        else => return err,
+                    };
+                    break;
+                }
+                // `submit_and_wait(1)` enters with GETEVENTS, which already
+                // runs deferred task work. Drain again only if new work arrived
+                // after that syscall returned.
+                if (self.hasDeferredTaskWork()) try self.drainDeferredTaskWork();
             }
-            // With `IORING_SETUP_DEFER_TASKRUN`, a nonblocking submit returns
-            // before completed requests move from task work to the CQ ring.
-            // `IORING_SQ_TASKRUN` says that an enter with GETEVENTS is needed;
-            // without it `copy_cqes` would see nothing until the next wait.
-            try self.drainDeferredTaskWork();
 
             var cqes: [64]linux.io_uring_cqe = undefined;
             while (true) {
@@ -339,15 +358,14 @@ pub const RealIO = struct {
     /// `DEFER_TASKRUN`, `IORING_SQ_TASKRUN` reports completed task work that
     /// `copy_cqes` cannot see yet, even with an empty SQ and CQ.
     pub fn flush(self: *RealIO) !void {
-        if (self.ring.sq_ready() > 0 or self.ring.cq_ready() > 0) try self.tick(0);
-        if (self.hasDeferredTaskWork()) try self.tick(0);
+        if (self.ring.sq_ready() > 0 or self.ring.cq_ready() > 0 or self.hasDeferredTaskWork()) try self.tick(0);
     }
 
     /// Whether the kernel has task work queued that was deferred by
     /// `IORING_SETUP_DEFER_TASKRUN`. `IORING_SETUP_TASKRUN_FLAG` exposes this
     /// as `IORING_SQ_TASKRUN` in the shared SQ flags.
     fn hasDeferredTaskWork(self: *const RealIO) bool {
-        return (@atomicLoad(u32, self.ring.sq.flags, .unordered) & linux.IORING_SQ_TASKRUN) != 0;
+        return (@atomicLoad(u32, self.ring.sq.flags, .acquire) & linux.IORING_SQ_TASKRUN) != 0;
     }
 
     /// Run deferred task work before draining the CQ. Enters with
@@ -2267,6 +2285,11 @@ test "RealIO ring init falls back from rejected flags only on EINVAL" {
             count += 1;
             return error.SystemResources;
         }
+
+        fn processFdQuotaExceeded(_: u16, _: u32) anyerror!linux.IoUring {
+            count += 1;
+            return error.ProcessFdQuotaExceeded;
+        }
     };
 
     Fallback.count = 0;
@@ -2277,9 +2300,14 @@ test "RealIO ring init falls back from rejected flags only on EINVAL" {
     try testing.expectEqual(cooperative_flags, Fallback.attempts[1]);
     try testing.expectEqual(@as(u32, 0), Fallback.attempts[2]);
 
-    // Resource failures are real failures, not setup-flag rejections.
+    // Resource failures (ENOMEM, EMFILE) are real failures, not setup-flag
+    // rejections, and must not be masked by retrying lower flag layers.
     Fallback.count = 0;
     try testing.expectError(error.SystemResources, initRingWith(16, event_loop_flags, Fallback.outOfMemory));
+    try testing.expectEqual(@as(usize, 1), Fallback.count);
+
+    Fallback.count = 0;
+    try testing.expectError(error.ProcessFdQuotaExceeded, initRingWith(16, event_loop_flags, Fallback.processFdQuotaExceeded));
     try testing.expectEqual(@as(usize, 1), Fallback.count);
 
     // A request already equal to the cooperative fallback is not retried.
@@ -2291,10 +2319,12 @@ test "RealIO ring init falls back from rejected flags only on EINVAL" {
     try testing.expectEqual(@as(u32, 0), Fallback.attempts[1]);
 }
 
-test "RealIO init retries cooperative flags when requested flags are rejected" {
+test "RealIO init falls back to a supported layer when requested flags are rejected" {
     var io = RealIO.init(.{ .entries = 16, .flags = 1 << 31 }) catch return error.SkipZigTest;
     defer io.deinit();
-    try testing.expectEqual(cooperative_flags, io.ring.flags);
+    try testing.expectEqual(@as(u32, 0), io.ring.flags & (1 << 31));
+    // The kernel may support the cooperative layer or only plain init.
+    try testing.expect(io.ring.flags == cooperative_flags or io.ring.flags == 0);
 }
 
 fn skipIfDeferTaskrunUnavailable() !RealIO {
