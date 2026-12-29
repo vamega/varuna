@@ -5788,6 +5788,18 @@
         .new = "                    const slot = self.index.getPtr(moved_key) orelse unreachable;\n                    _ = slot;",
     },
     .{
+        .name = "lazy-peer-view-checks-full-capacity",
+        .file = "src/io/event_loop.zig",
+        .old = "if (slot >= self.peer_initialized) return null;",
+        .new = "if (slot >= self.peers.len) return null;",
+    },
+    .{
+        .name = "pending-send-pool-fresh-does-not-advance",
+        .file = "src/io/buffer_pools.zig",
+        .old = "            self.fresh += 1;",
+        .new = "",
+    },
+    .{
         .name = "idle-step-scan-runs-every-pass",
         .file = "src/daemon/session_manager.zig",
         .old = "self.step_scan.period_ms = if (total <= SessionScan.per_pass_max) 0 else std.time.ms_per_s;",

@@ -393,6 +393,7 @@ late-mapping-installed	tests.all	io_backend_parity_test.test.closeSocket ends a 
 late-socket-connects-during-shutdown	src.root	io.event_loop.test.a socket that opens during shutdown does not connect
 layout-compute-piece-count-wraps-u64	src.root	torrent.layout.test.computePieceCount rejects maxInt(u64) without wrapping
 layout-piece-offset-0	tests.properties.all	torrents.test.every byte of every file is in one piece, at one place
+lazy-peer-view-checks-full-capacity	src.root	io.event_loop.test.lazy daemon event loop initializes peer slots only when used
 ledbat-gain-overflows-i64	src.root	net.ledbat.test.ledbat congestion avoidance handles small target delay and extreme acks without overflow
 ledbat-zero-delay	src.root	net.ledbat.test.ledbat takes no base delay from a peer that has not measured one
 lifted-ban-saved	tests.all	restore_test.test.a peer that sent bad data stays banned
@@ -536,6 +537,7 @@ peers-not-told-new-pieces	tests.all	skipped_files_test.test.a recheck keeps the 
 peers-not-told-what-recheck-found	tests.all	skipped_files_test.test.a recheck of a running torrent tells the peers what it finds
 peers-repeat-the-work-of-a-web-seed	tests.all	received_once_test.test.a clean download gets each block once, and in the endgame twice at most
 peers-send-what-a-web-seed-sent	tests.all	received_once_test.test.a web seed takes the pieces that peers are slow with or have left
+pending-send-pool-fresh-does-not-advance	src.root	io.buffer_pools.test.PendingSendPool fresh cursor advances and release reuses slots LIFO
 pendingsend-early-release-07f4093	tests.all	sim_multi_source_eventloop_test.test.multi-source: 3 peers all hold full piece, picker spreads load (8 seeds)
 per-torrent-share-action-ignored	src.root	daemon.session_manager.test.checkTorrentShareLimit inactive seeding time and per-torrent actions
 percent-at-the-end-not-decoded	src.root	net.http_text.test.percent-encoding round-trips and uses only safe bytes

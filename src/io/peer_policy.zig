@@ -1762,11 +1762,17 @@ pub fn onPieceVerifiedAndPersisted(
     // Skipped files may be wanted later, so the hashes go only when every
     // piece is there. A running recheck still reads them, and may yet find
     // pieces missing; it frees them itself.
-    if (pt.isFullComplete() and !self.isRechecking(sess)) sess.freePieces();
+    const full_complete = pt.isFullComplete();
+    if (full_complete and !self.isRechecking(sess)) sess.freePieces();
 
     // The wanted files are done: put them on disk now, not at the next
-    // periodic sync.
-    if (pt.isComplete()) {
+    // periodic sync, and step the session without waiting for a scan of a
+    // large collection.
+    const wanted_complete = pt.isComplete();
+    if (wanted_complete or full_complete) {
+        if (@hasDecl(@TypeOf(self.*), "noteSessionAttention")) self.noteSessionAttention(torrent_id);
+    }
+    if (wanted_complete) {
         // Don't leave a cache of large pieces on a seeder.
         if (self.download_budget.assembling == 0 and self.download_budget.downstream() == 0)
             self.download_pool.clearPayloads(self.allocator);

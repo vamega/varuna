@@ -512,6 +512,11 @@ pub fn EventLoopOf(comptime IO: type) type {
         announce_results: std.ArrayList(AnnounceResult),
         announce_mutex: sync.Mutex = .{},
 
+        /// Torrents whose session needs a step before the next periodic scan,
+        /// such as after a disk failure or the final piece. The main loop is
+        /// empty, and checking it costs one length read.
+        urgent_torrents: std.ArrayList(TorrentId) = .empty,
+
         // Global rate limiter (applies across all torrents, 0 = unlimited)
         global_rate_limiter: RateLimiter = RateLimiter.initComptime(0, 0),
         /// The place in `active_peer_slots` of the peer that is asked next when
@@ -1159,6 +1164,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             self.mse_req2_to_hash.deinit();
             for (self.announce_results.items) |result| self.allocator.free(result.peers);
             self.announce_results.deinit(self.allocator);
+            self.urgent_torrents.deinit(self.allocator);
             // Clean up uTP resources
             if (self.utp_manager) |mgr| mgr.release();
             self.utp_send_queue.deinit(self.allocator);
@@ -1170,7 +1176,7 @@ pub fn EventLoopOf(comptime IO: type) type {
         }
 
         pub fn attachUtpPeerOwner(self: *Self, utp_slot: u16, peer_slot: u16) void {
-            if (utp_slot >= self.utp_peer_owners.len or peer_slot >= self.peers.len) return;
+            if (utp_slot >= self.utp_peer_owners.len or peer_slot >= self.peer_initialized) return;
             self.utp_peer_owners[utp_slot] = .{
                 .peer_slot = peer_slot,
                 .peer_generation = self.slot_generations[peer_slot],
@@ -1402,6 +1408,12 @@ pub fn EventLoopOf(comptime IO: type) type {
             }
             // Also set global complete_pieces for backwards compatibility with standalone mode
             self.complete_pieces = cp;
+        }
+
+        /// Ask the session manager to step this torrent on its next pass,
+        /// without waiting for the periodic scan of all sessions.
+        pub fn noteSessionAttention(self: *Self, torrent_id: TorrentId) void {
+            self.urgent_torrents.append(self.allocator, torrent_id) catch {};
         }
 
         /// See `UncheckedPieces`. The caller keeps them until it sets another
@@ -2130,7 +2142,7 @@ pub fn EventLoopOf(comptime IO: type) type {
         /// unused. `is_banned` consults the shared `BanList` if one is
         /// installed, else reports false.
         pub fn getPeerView(self: *Self, slot: u16) ?PeerView {
-            if (slot >= self.peers.len) return null;
+            if (slot >= self.peer_initialized) return null;
             const peer = &self.peers[slot];
             if (peer.state == .free) return null;
             const banned = if (self.ban_list) |bl| bl.isBanned(peer.address) else false;
@@ -5963,11 +5975,20 @@ test "lazy daemon event loop initializes peer slots only when used" {
     try std.testing.expectEqual(@as(usize, 0), el.peerSlots().len);
     try std.testing.expectEqual(@as(usize, 0), el.pending_send_pool.fresh);
 
+    // Storage exists, but slot 0 is not a peer until allocSlot initializes it.
+    el.peers[0].state = .active_recv_header;
+    el.peers[0].address = net.Address.initIp4(.{ 127, 0, 0, 1 }, 6881);
+    try std.testing.expect(el.getPeerView(0) == null);
+
     const first = el.allocSlot() orelse return error.OutOfMemory;
     try std.testing.expectEqual(@as(u16, 0), first);
     try std.testing.expectEqual(@as(usize, 1), el.peer_initialized);
     try std.testing.expectEqual(@as(usize, 1), el.peerSlots().len);
+    try std.testing.expect(el.getPeerView(0) == null);
     el.peers[first].state = .active_recv_header;
+    el.peers[first].address = net.Address.initIp4(.{ 127, 0, 0, 1 }, 6882);
+    const view = el.getPeerView(first) orelse return error.MissingPeerView;
+    try std.testing.expectEqual(@as(u16, 6882), view.address.getPort());
 
     const second = el.allocSlot() orelse return error.OutOfMemory;
     try std.testing.expectEqual(@as(u16, 1), second);

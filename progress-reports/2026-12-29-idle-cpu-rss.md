@@ -30,6 +30,21 @@
   1-to-4 transfer likewise kept throughput and cut leecher `VmHWM` from
   `40–54 MiB` to `24.8–28.9 MiB`.
 
+## Review fixes
+
+- Lazy peer bounds now check `peer_initialized` in `getPeerView`,
+  `attachUtpPeerOwner`, and `findPeerByUtpSlot`; sim diagnostics iterate
+  `peerSlots()`.
+- `PendingSendPool.release` asserts `idx < self.fresh` before reading the
+  slot's union.
+- Urgent session work no longer waits for the one-second scan:
+  forced rechecks enroll in `SessionManager.busy` on both live and restart
+  paths, and disk failures / completed downloads append to the event loop's
+  O(1)-empty `urgent_torrents` list, which `tickSessions` drains before the
+  periodic scan. Idle ticks only read an empty list length.
+- Added regression tests and mutants for the lazy peer view, the pending-send
+  fresh cursor, and the many-session scan cadence.
+
 ## Remaining
 
 - Idle per-torrent heap cost is roughly 8 KiB per torrent (500 torrents add

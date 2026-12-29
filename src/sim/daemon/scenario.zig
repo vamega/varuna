@@ -1694,7 +1694,7 @@ pub const Run = struct {
     /// What the daemon thinks of its peers, for the report of a stall.
     fn describePeers(d: *Daemon) void {
         const el = d.program.?.event_loop;
-        for (el.peers, 0..) |*p, i| if (p.state != .free) {
+        for (el.peerSlots(), 0..) |*p, i| if (p.state != .free) {
             printReport("  slot {d}: torrent {d}, {f}, {s}, {s}choking us, we are {s}interested, piece {?d}, {d} requests open, {d}/{d} blocks, next piece {?d}, last block {d} s ago\n", .{
                 i,                                   p.torrent_id,                                                  p.address,           @tagName(p.state), if (p.peer_choking) "" else "not ",
                 if (p.am_interested) "" else "not ", p.current_piece,                                               p.inflight_requests, p.blocks_received, p.blocks_expected,
@@ -1842,7 +1842,7 @@ pub const Run = struct {
             if (p.sessions.sessions.count() != 0) w.fail("not-given-back", "{s}: a session remains", .{name});
             // A hostile peer may have dialed just now.
             var just_dialed: usize = 0;
-            for (p.event_loop.peers, 0..) |*peer, slot| if (peer.state != .free) {
+            for (p.event_loop.peerSlots(), 0..) |*peer, slot| if (peer.state != .free) {
                 just_dialed += @intFromBool(peer.mode == .inbound and peer.transport == .tcp);
                 if (p.event_loop.clock.now() - p.event_loop.peer_times[slot].last_activity > 120) w.fail("not-given-back", "{s}: peer {f} remains in slot {d}: {t}, {t}, {t}", .{ name, peer.address, slot, peer.state, peer.mode, peer.transport });
             };

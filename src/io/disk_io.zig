@@ -182,6 +182,7 @@ pub fn failTorrent(el: anytype, torrent_id: TorrentId, failure: Failure) void {
     if (@hasDecl(@TypeOf(el.*), "invalidateSeedCacheForTorrent")) {
         el.invalidateSeedCacheForTorrent(torrent_id);
     }
+    if (@hasDecl(@TypeOf(el.*), "noteSessionAttention")) el.noteSessionAttention(torrent_id);
 }
 
 /// Write a verified piece to disk, then mark it complete or, if that fails,

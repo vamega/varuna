@@ -578,7 +578,7 @@ pub const PendingSendPool = struct {
         const offset = @intFromPtr(ps) - base;
         std.debug.assert(offset % @sizeOf(PendingSend) == 0);
         const idx: u32 = @intCast(offset / @sizeOf(PendingSend));
-        std.debug.assert(idx < self.storage.len);
+        std.debug.assert(idx < self.fresh);
         std.debug.assert(ps.storage != .free);
         std.debug.assert(!ps.in_flight);
         const next: u32 = if (self.free_head) |h| h else free_tail;
@@ -628,6 +628,34 @@ test "PendingSendPool returns null when exhausted" {
     pool.release(b);
     try std.testing.expectEqual(2, pool.peak);
     try std.testing.expectEqual(1, pool.exhausted);
+}
+
+test "PendingSendPool fresh cursor advances and release reuses slots LIFO" {
+    var pool = try PendingSendPool.init(std.testing.allocator, 3);
+    defer pool.deinit(std.testing.allocator);
+
+    try std.testing.expectEqual(@as(usize, 0), pool.fresh);
+    const a = try claimForTest(&pool);
+    try std.testing.expectEqual(@as(usize, 1), pool.fresh);
+    const b = try claimForTest(&pool);
+    try std.testing.expectEqual(@as(usize, 2), pool.fresh);
+    const c = try claimForTest(&pool);
+    try std.testing.expectEqual(@as(usize, 3), pool.fresh);
+    try std.testing.expect(a != b and b != c and a != c);
+    try std.testing.expectEqual(@as(?*PendingSend, null), pool.claim());
+
+    // Released slots come back before the cursor would run out.
+    pool.release(b);
+    try std.testing.expectEqual(b, try claimForTest(&pool));
+    pool.release(c);
+    try std.testing.expectEqual(c, try claimForTest(&pool));
+    try std.testing.expectEqual(@as(?*PendingSend, null), pool.claim());
+    try std.testing.expectEqual(@as(usize, 3), pool.fresh);
+
+    pool.release(a);
+    pool.release(b);
+    pool.release(c);
+    try std.testing.expectEqual(@as(u32, 0), pool.in_use);
 }
 
 pub const SmallSendPool = struct {

@@ -328,6 +328,7 @@ const Daemon = struct {
         _ = try self.sm.addTorrent(content.metainfo, world.path(place), options);
         try self.settle();
         try self.sm.forceRecheck(&content.hex);
+        try testing.expect(self.sm.busy.contains(content.hex));
         try self.settle();
         try testing.expectEqual(1, (try self.sm.getStats(&content.hex)).progress);
     }
@@ -1826,6 +1827,7 @@ test "a recheck does not start a torrent that the user stopped after a disk erro
     try daemon.sm.pauseTorrent(&content.hex);
     try testing.expectEqual(.@"error", (try daemon.sm.getStats(&content.hex)).state);
     try daemon.sm.forceRecheck(&content.hex);
+    try testing.expect(daemon.sm.busy.contains(content.hex));
     try daemon.settle();
     try testing.expect(daemon.checks_seen);
     try testing.expectEqual(.paused, (try daemon.sm.getStats(&content.hex)).state);
