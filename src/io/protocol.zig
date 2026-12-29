@@ -543,6 +543,23 @@ pub fn submitFrames(self: anytype, slot: u16, frames: []u8) !void {
     self.submitPendingSend(ps);
 }
 
+/// Send whole messages from a borrowed buffer. The bytes are copied only when
+/// the transport needs them to outlive this call; small TCP batches use the
+/// preallocated small-send pool, so up to 28 HAVEs need no heap allocation.
+pub fn submitFramesCopy(self: anytype, slot: u16, frames: []const u8) !void {
+    const peer = &self.peers[slot];
+
+    // uTP peers: route through the uTP byte stream.
+    if (peer.transport == .utp) {
+        try utp_handler.utpSendData(self, slot, frames);
+        return;
+    }
+
+    const send_id = self.nextSendId();
+    const ps = try self.trackPendingSendCopy(slot, send_id, frames);
+    self.submitPendingSend(ps);
+}
+
 // ── BEP 11: PEX message handling ────────────────────────
 
 /// Handle an incoming ut_pex message from a peer.

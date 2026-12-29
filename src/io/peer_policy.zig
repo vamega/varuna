@@ -1332,6 +1332,8 @@ pub fn processHashResults(self: anytype) void {
 
 pub fn checkPeerTimeouts(self: anytype) void {
     const now = self.clock.now();
+    if (self.peer_timeouts_at == now) return;
+    self.peer_timeouts_at = now;
     var to_remove = std.ArrayList(u16).empty;
     defer to_remove.deinit(self.allocator);
 
@@ -1372,12 +1374,18 @@ const keepalive_interval_secs: i64 = 90; // send keep-alive if we've been quiet 
 /// Prevents remote peers from disconnecting us for inactivity.
 pub fn sendKeepAlives(self: anytype) void {
     const now = self.clock.now();
+    if (self.peer_keepalives_at == now) return;
+    var deferred = false;
     for (self.active_peer_slots.items) |slot| {
         const times = &self.peer_times[slot];
         if (times.last_activity == 0 or now - times.last_activity <= keepalive_interval_secs) continue;
         const peer = &self.peers[slot];
         if (peer.state != .active_recv_header and peer.state != .active_recv_body) continue;
-        if (peer.send_pending) continue;
+        if (peer.send_pending) {
+            // Retry at once if the queue clears in this same second.
+            deferred = true;
+            continue;
+        }
 
         // BEP 3 keep-alive: 4 zero bytes (length-prefix only, no message ID)
         if (peer.transport == .utp) {
@@ -1391,6 +1399,7 @@ pub fn sendKeepAlives(self: anytype) void {
         }
         times.last_activity = now;
     }
+    if (!deferred) self.peer_keepalives_at = now;
 }
 
 // ── Choking algorithm (tit-for-tat) ─────────────────
@@ -1578,31 +1587,34 @@ pub fn checkPex(self: anytype) void {
 pub fn updateSpeedCounters(self: anytype) void {
     const now = self.clock.now();
 
-    // Update per-peer speed counters
-    for (self.active_peer_slots.items) |slot| {
-        const peer = &self.peers[slot];
-        if (peer.state == .free) continue;
+    // Update per-peer speed counters. The time is in whole seconds.
+    if (self.peer_speeds_at != now) {
+        self.peer_speeds_at = now;
+        for (self.active_peer_slots.items) |slot| {
+            const peer = &self.peers[slot];
+            if (peer.state == .free) continue;
 
-        if (peer.last_speed_check == 0) {
-            // First check: initialize baselines, no speed yet
+            if (peer.last_speed_check == 0) {
+                // First check: initialize baselines, no speed yet
+                peer.last_speed_check = now;
+                peer.last_dl_bytes = peer.bytes_downloaded_from;
+                peer.last_ul_bytes = peer.bytes_uploaded_to;
+                continue;
+            }
+
+            const peer_elapsed = now - peer.last_speed_check;
+            if (peer_elapsed < 2) continue;
+
+            const peer_elapsed_u: u64 = @intCast(peer_elapsed);
+            const peer_dl_delta = peer.bytes_downloaded_from -| peer.last_dl_bytes;
+            const peer_ul_delta = peer.bytes_uploaded_to -| peer.last_ul_bytes;
+
+            peer.current_dl_speed = peer_dl_delta / peer_elapsed_u;
+            peer.current_ul_speed = peer_ul_delta / peer_elapsed_u;
             peer.last_speed_check = now;
             peer.last_dl_bytes = peer.bytes_downloaded_from;
             peer.last_ul_bytes = peer.bytes_uploaded_to;
-            continue;
         }
-
-        const peer_elapsed = now - peer.last_speed_check;
-        if (peer_elapsed < 2) continue;
-
-        const peer_elapsed_u: u64 = @intCast(peer_elapsed);
-        const peer_dl_delta = peer.bytes_downloaded_from -| peer.last_dl_bytes;
-        const peer_ul_delta = peer.bytes_uploaded_to -| peer.last_ul_bytes;
-
-        peer.current_dl_speed = peer_dl_delta / peer_elapsed_u;
-        peer.current_ul_speed = peer_ul_delta / peer_elapsed_u;
-        peer.last_speed_check = now;
-        peer.last_dl_bytes = peer.bytes_downloaded_from;
-        peer.last_ul_bytes = peer.bytes_uploaded_to;
     }
 
     // Update per-torrent speed counters. The time is in whole seconds.
@@ -2556,6 +2568,174 @@ test "sendKeepAlives skips non-active peers" {
 
     try std.testing.expectEqual(original_activity, el.peer_times[slot].last_activity);
     try std.testing.expectEqual(false, peer.send_pending);
+}
+
+test "peer timeouts run once per whole second" {
+    var el = try EventLoop.initBare(std.testing.allocator, 0);
+    defer el.deinit();
+    el.clock = .simAtSecs(100);
+
+    const slot: u16 = 0;
+    el.peers[slot].state = .active_recv_header;
+    el.peers[slot].mode = .outbound;
+    el.peer_times[slot].last_activity = el.clock.now();
+    el.peer_count = 1;
+    el.markActivePeer(slot);
+
+    checkPeerTimeouts(&el);
+    try std.testing.expectEqual(@as(?i64, 100), el.peer_timeouts_at);
+
+    // The clock stays in this second, so even a peer that now looks timed
+    // out is not scanned again.
+    el.peer_times[slot].last_activity = el.clock.now() - (peer_timeout_secs + 10);
+    checkPeerTimeouts(&el);
+    try std.testing.expectEqual(PeerState.active_recv_header, el.peers[slot].state);
+    try std.testing.expectEqual(@as(u16, 1), el.peer_count);
+
+    // One whole second later the pass runs and removes it.
+    el.clock.advance(1);
+    checkPeerTimeouts(&el);
+    try std.testing.expectEqual(PeerState.free, el.peers[slot].state);
+    try std.testing.expectEqual(@as(u16, 0), el.peer_count);
+    try std.testing.expectEqual(@as(?i64, 101), el.peer_timeouts_at);
+
+    // A backward jump to a different second runs again.
+    el.peers[0].state = .active_recv_header;
+    el.peers[0].mode = .outbound;
+    el.peer_times[0].last_activity = el.clock.now() - (peer_timeout_secs + 20);
+    el.peer_count = 1;
+    el.markActivePeer(0);
+    el.clock.setSecs(100);
+    checkPeerTimeouts(&el);
+    try std.testing.expectEqual(PeerState.free, el.peers[0].state);
+    try std.testing.expectEqual(@as(?i64, 100), el.peer_timeouts_at);
+}
+
+test "peer timeouts work at a zero-second simulated clock" {
+    var el = try EventLoop.initBare(std.testing.allocator, 0);
+    defer el.deinit();
+    el.clock = .simAtSecs(0);
+
+    checkPeerTimeouts(&el);
+    try std.testing.expectEqual(@as(?i64, 0), el.peer_timeouts_at);
+
+    const slot: u16 = 0;
+    el.peers[slot].state = .active_recv_header;
+    el.peers[slot].mode = .outbound;
+    el.peer_times[slot].last_activity = -200;
+    el.peer_count = 1;
+    el.markActivePeer(slot);
+
+    // Still the zero second: the pass does not run again.
+    checkPeerTimeouts(&el);
+    try std.testing.expectEqual(PeerState.active_recv_header, el.peers[slot].state);
+
+    el.clock.advance(1);
+    checkPeerTimeouts(&el);
+    try std.testing.expectEqual(PeerState.free, el.peers[slot].state);
+    try std.testing.expectEqual(@as(?i64, 1), el.peer_timeouts_at);
+}
+
+test "sendKeepAlives runs once per second and retries a deferred peer" {
+    var el = try EventLoop.initBare(std.testing.allocator, 0);
+    defer el.deinit();
+    el.clock = .simAtSecs(300);
+
+    const slot: u16 = 0;
+    const peer = &el.peers[slot];
+    peer.state = .active_recv_header;
+    peer.mode = .outbound;
+    peer.fd = -1;
+    peer.send_stalled = true;
+    peer.send_pending = true;
+    el.peer_times[slot].last_activity = el.clock.now() - (keepalive_interval_secs + 10);
+    el.markActivePeer(slot);
+    defer el.removePeer(slot);
+
+    sendKeepAlives(&el);
+    // A deferred peer leaves the gate open so this same second can retry.
+    try std.testing.expectEqual(@as(?i64, null), el.peer_keepalives_at);
+    try std.testing.expect(el.peer_times[slot].last_activity < el.clock.now() - keepalive_interval_secs);
+
+    peer.send_pending = false;
+    sendKeepAlives(&el);
+    try std.testing.expectEqual(@as(?i64, 300), el.peer_keepalives_at);
+    try std.testing.expect(peer.send_pending);
+    try std.testing.expectEqual(@as(i64, 300), el.peer_times[slot].last_activity);
+
+    // Same second: a quiet peer is not scanned again.
+    peer.send_pending = false;
+    el.peer_times[slot].last_activity = el.clock.now() - (keepalive_interval_secs + 10);
+    sendKeepAlives(&el);
+    try std.testing.expect(!peer.send_pending);
+    try std.testing.expectEqual(@as(i64, 300 - (keepalive_interval_secs + 10)), el.peer_times[slot].last_activity);
+
+    // Next second it runs again.
+    el.clock.advance(1);
+    sendKeepAlives(&el);
+    try std.testing.expectEqual(@as(?i64, 301), el.peer_keepalives_at);
+    try std.testing.expect(peer.send_pending);
+    try std.testing.expectEqual(@as(i64, 301), el.peer_times[slot].last_activity);
+
+    // A backward jump to a different second runs too.
+    peer.send_pending = false;
+    el.peer_times[slot].last_activity = el.clock.now() - (keepalive_interval_secs + 10);
+    el.clock.setSecs(300);
+    sendKeepAlives(&el);
+    try std.testing.expectEqual(@as(?i64, 300), el.peer_keepalives_at);
+    try std.testing.expectEqual(@as(i64, 300), el.peer_times[slot].last_activity);
+}
+
+test "peer speed counters run once per second and include a new peer" {
+    var el = try EventLoop.initBare(std.testing.allocator, 0);
+    defer el.deinit();
+    el.clock = .simAtSecs(400);
+
+    el.peers[0].state = .active_recv_header;
+    el.peers[0].mode = .outbound;
+    el.peers[0].bytes_downloaded_from = 1000;
+    el.markActivePeer(0);
+
+    updateSpeedCounters(&el);
+    try std.testing.expectEqual(@as(?i64, 400), el.peer_speeds_at);
+    try std.testing.expectEqual(@as(i64, 400), el.peers[0].last_speed_check);
+    try std.testing.expectEqual(@as(u64, 1000), el.peers[0].last_dl_bytes);
+
+    el.peers[0].bytes_downloaded_from = 3000;
+    updateSpeedCounters(&el);
+    try std.testing.expectEqual(@as(u64, 0), el.peers[0].current_dl_speed);
+    try std.testing.expectEqual(@as(u64, 1000), el.peers[0].last_dl_bytes);
+
+    el.clock.advance(2);
+    updateSpeedCounters(&el);
+    try std.testing.expectEqual(@as(?i64, 402), el.peer_speeds_at);
+    try std.testing.expectEqual(@as(u64, 1000), el.peers[0].current_dl_speed);
+    try std.testing.expectEqual(@as(i64, 402), el.peers[0].last_speed_check);
+    try std.testing.expectEqual(@as(u64, 3000), el.peers[0].last_dl_bytes);
+
+    // Same second: skipped.
+    el.peers[0].bytes_downloaded_from = 9000;
+    updateSpeedCounters(&el);
+    try std.testing.expectEqual(@as(u64, 1000), el.peers[0].current_dl_speed);
+    try std.testing.expectEqual(@as(u64, 3000), el.peers[0].last_dl_bytes);
+
+    // A peer that becomes active after the speed pass ran this second
+    // still gets its baseline on the next call.
+    el.peers[1].state = .active_recv_header;
+    el.peers[1].mode = .outbound;
+    el.peers[1].bytes_downloaded_from = 500;
+    el.markActivePeer(1);
+    try std.testing.expectEqual(@as(?i64, null), el.peer_speeds_at);
+    updateSpeedCounters(&el);
+    try std.testing.expectEqual(@as(i64, 402), el.peers[1].last_speed_check);
+    try std.testing.expectEqual(@as(u64, 500), el.peers[1].last_dl_bytes);
+    // Peer 0 was not re-run in that same second.
+    try std.testing.expectEqual(@as(u64, 3000), el.peers[0].last_dl_bytes);
+
+    // A backward jump to a different second runs again.
+    el.clock.setSecs(401);
+    updateSpeedCounters(&el);
+    try std.testing.expectEqual(@as(?i64, 401), el.peer_speeds_at);
 }
 
 // ── Smart Ban Phase 0 tests ──────────────────────────────

@@ -92,6 +92,7 @@ test {
     _ = event_loop;
     _ = hash_messages;
     _ = hasher;
+    _ = have;
     _ = http_parser;
     _ = http_parse;
     _ = http_executor;

@@ -321,6 +321,9 @@ pub fn EventLoopOf(comptime IO: type) type {
         utp_listener_wanted: bool = false,
         web_seed_torrents: std.AutoArrayHashMapUnmanaged(TorrentId, void) = .empty,
         torrent_speeds_at: ?i64 = null,
+        peer_timeouts_at: ?i64 = null,
+        peer_keepalives_at: ?i64 = null,
+        peer_speeds_at: ?i64 = null,
         /// Some torrent has `new_pieces` that a peer may not know about.
         has_new_pieces: bool = false,
         info_hash_to_torrent: std.AutoHashMap([20]u8, TorrentId),
@@ -3989,6 +3992,9 @@ pub fn EventLoopOf(comptime IO: type) type {
                 return;
             };
             peer.active_peer_index = idx;
+            // A new active peer needs its speed baseline on the next pass,
+            // even when the speed counters already ran in this second.
+            self.peer_speeds_at = null;
         }
 
         pub fn unmarkActivePeer(self: *Self, slot: u16) void {

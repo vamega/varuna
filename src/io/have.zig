@@ -104,7 +104,7 @@ fn sendHaves(el: anytype, slot: u16, pieces: []const u32) !void {
         buf[len..][0..message_size].* = pw.serializeHave(piece);
         len += message_size;
     }
-    if (len > 0) try protocol.submitFrames(el, slot, try el.allocator.dupe(u8, buf[0..len]));
+    if (len > 0) try protocol.submitFramesCopy(el, slot, buf[0..len]);
 }
 
 /// BEP 16: whether this peer, which knows nothing about our pieces yet, is to see
@@ -145,4 +145,165 @@ pub fn tellTheRest(el: anytype, slot: u16, pieces: *const Bitfield, shown: *cons
         n = 0;
     }
     try sendHaves(el, slot, batch[0..n]);
+}
+
+test "HAVE batches over TCP need no heap allocation up to 28 pieces" {
+    const testing = std.testing;
+    const SimIO = @import("sim_io.zig").SimIO;
+    const EL = @import("event_loop.zig").EventLoopOf(SimIO);
+
+    var fail = testing.FailingAllocator.init(testing.allocator, .{});
+    const a = fail.allocator();
+    var el = try EL.initBareWithIOCapacity(a, try SimIO.init(a, .{}), 0, 1);
+    defer {
+        fail.fail_index = std.math.maxInt(usize);
+        fail.resize_fail_index = std.math.maxInt(usize);
+        el.deinit();
+    }
+
+    const slot: u16 = 0;
+    const peer = &el.peers[slot];
+    peer.state = .active_recv_header;
+    peer.transport = .tcp;
+    peer.fd = -1;
+    peer.send_stalled = true;
+    el.markActivePeer(slot);
+    defer el.removePeer(slot);
+    try el.pending_sends.ensureTotalCapacity(a, 4);
+
+    fail.fail_index = fail.alloc_index;
+    fail.resize_fail_index = fail.resize_index;
+    const allocations_before = fail.alloc_index;
+
+    const one = [_]u32{42};
+    try sendHaves(&el, slot, &one);
+    try testing.expect(!fail.has_induced_failure);
+    try testing.expectEqual(allocations_before, fail.alloc_index);
+
+    var pieces28: [28]u32 = undefined;
+    for (&pieces28, 0..) |*piece, i| piece.* = @intCast(i);
+    try sendHaves(&el, slot, &pieces28);
+    try testing.expect(!fail.has_induced_failure);
+    try testing.expectEqual(allocations_before, fail.alloc_index);
+
+    try testing.expectEqual(@as(usize, 2), el.pending_sends.items.len);
+    const first = el.pending_sends.items[0].storage.owned;
+    try testing.expect(first.small_slot != null);
+    try testing.expectEqualSlices(u8, &pw.serializeHave(42), first.buf);
+
+    var expected28: [28 * message_size]u8 = undefined;
+    for (0..28) |i| expected28[i * message_size ..][0..message_size].* = pw.serializeHave(@intCast(i));
+    const second = el.pending_sends.items[1].storage.owned;
+    try testing.expect(second.small_slot != null);
+    try testing.expectEqualSlices(u8, &expected28, second.buf);
+
+    // More than 252 bytes no longer fits the small-send pool; the tracked
+    // copy falls back to a heap buffer and still sends the same wire bytes.
+    fail.fail_index = std.math.maxInt(usize);
+    fail.resize_fail_index = std.math.maxInt(usize);
+    var pieces29: [29]u32 = undefined;
+    for (&pieces29, 0..) |*piece, i| piece.* = @intCast(i);
+    try sendHaves(&el, slot, &pieces29);
+    var expected29: [29 * message_size]u8 = undefined;
+    for (0..29) |i| expected29[i * message_size ..][0..message_size].* = pw.serializeHave(@intCast(i));
+    const third = el.pending_sends.items[2].storage.owned;
+    try testing.expectEqual(@as(?u16, null), third.small_slot);
+    try testing.expectEqualSlices(u8, &expected29, third.buf);
+}
+
+test "HAVE batches over uTP need no heap allocation and queue exact frames" {
+    const testing = std.testing;
+    const SimIO = @import("sim_io.zig").SimIO;
+    const EL = @import("event_loop.zig").EventLoopOf(SimIO);
+    const utp_mgr = @import("../net/utp_manager.zig");
+    const utp_mod = @import("../net/utp.zig");
+    const net = @import("net_compat");
+
+    var fail = testing.FailingAllocator.init(testing.allocator, .{});
+    const a = fail.allocator();
+    var el = try EL.initBareWithIOCapacity(a, try SimIO.init(a, .{}), 0, 1);
+    defer {
+        el.udp_fd = -1;
+        for (&el.utp_send_slots) |*send_slot| send_slot.active = false;
+        fail.fail_index = std.math.maxInt(usize);
+        fail.resize_fail_index = std.math.maxInt(usize);
+        el.deinit();
+    }
+    el.udp_fd = 1;
+    for (&el.utp_send_slots) |*send_slot| send_slot.active = true;
+
+    const manager = try a.create(utp_mgr.UtpManager);
+    manager.* = .initWithSettingsNoPrealloc(a, .{
+        .packet_pool_initial_bytes = 8192,
+        .packet_pool_max_bytes = 8192,
+    });
+    el.utp_manager = manager;
+
+    const remote = net.Address.initIp4(.{ 10, 0, 0, 1 }, 1000);
+    const utp_slot = (try manager.connect(&el.random, remote, 0)).slot;
+    const sock = manager.getSocket(utp_slot).?;
+    sock.state = .connected;
+
+    const slot: u16 = 0;
+    const peer = &el.peers[slot];
+    peer.* = .{
+        .fd = -1,
+        .state = .active_recv_header,
+        .mode = .outbound,
+        .transport = .utp,
+        .utp_slot = utp_slot,
+    };
+    el.peer_count = 1;
+    el.markActivePeer(slot);
+
+    var pieces28: [28]u32 = undefined;
+    for (&pieces28, 0..) |*piece, i| piece.* = @intCast(i);
+
+    // Prewarm the socket's send queue, retransmit buffer, packet pool and
+    // event-loop send deque, then keep their capacity for the measured calls.
+    for (sock.out_buf.items) |*pkt| pkt.deinit(sock.packet_pool);
+    sock.out_buf.clearRetainingCapacity();
+    sock.out_buf_head = 0;
+    sock.seq_nr = 1;
+    try sendHaves(&el, slot, &pieces28);
+    for (sock.out_buf.items) |*pkt| pkt.deinit(sock.packet_pool);
+    sock.out_buf.clearRetainingCapacity();
+    sock.out_buf_head = 0;
+    sock.seq_nr = 1;
+    sock.pending_send.clearRetainingCapacity();
+    sock.pending_send_offset = 0;
+    el.utp_send_queue.len = 0;
+    el.utp_send_queue.head = 0;
+
+    fail.fail_index = fail.alloc_index;
+    fail.resize_fail_index = fail.resize_index;
+    const allocations_before = fail.alloc_index;
+
+    const one = [_]u32{42};
+    try sendHaves(&el, slot, &one);
+    try testing.expect(!fail.has_induced_failure);
+    try testing.expectEqual(allocations_before, fail.alloc_index);
+    try testing.expectEqual(@as(usize, 1), el.utp_send_queue.len);
+    const packet1 = el.utp_send_queue.front().?;
+    const header1 = utp_mod.Header.decode(packet1.data[0..packet1.len]).?;
+    try testing.expectEqual(utp_mod.PacketType.st_data, header1.packet_type);
+    try testing.expectEqualSlices(u8, &pw.serializeHave(42), packet1.data[utp_mod.Header.size..packet1.len]);
+
+    for (sock.out_buf.items) |*pkt| pkt.deinit(sock.packet_pool);
+    sock.out_buf.clearRetainingCapacity();
+    sock.out_buf_head = 0;
+    sock.seq_nr = 1;
+    sock.pending_send.clearRetainingCapacity();
+    sock.pending_send_offset = 0;
+    el.utp_send_queue.len = 0;
+    el.utp_send_queue.head = 0;
+
+    try sendHaves(&el, slot, &pieces28);
+    try testing.expect(!fail.has_induced_failure);
+    try testing.expectEqual(allocations_before, fail.alloc_index);
+    try testing.expectEqual(@as(usize, 1), el.utp_send_queue.len);
+    var expected28: [28 * message_size]u8 = undefined;
+    for (0..28) |i| expected28[i * message_size ..][0..message_size].* = pw.serializeHave(@intCast(i));
+    const packet28 = el.utp_send_queue.front().?;
+    try testing.expectEqualSlices(u8, &expected28, packet28.data[utp_mod.Header.size..packet28.len]);
 }
