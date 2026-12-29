@@ -210,10 +210,8 @@ pub fn SyncWalk(comptime Manager: type) type {
                 self.next_index += 1;
                 const stat = try self.observe(hash) orelse continue;
                 defer _ = self.scratch.reset(.retain_capacity);
-                var object: std.ArrayList(u8) = .empty;
-                try compat.serializeTorrentJson(self.scratch.allocator(), &object, stat, false);
                 try json.objectField(hash);
-                try json.print("{s}", .{object.items});
+                try compat.writeTorrentJson(self.scratch.allocator(), json, stat, false);
             }
             if (self.next_index < self.torrents.len) return;
             try json.endObject();
@@ -1149,6 +1147,55 @@ test "maindata forgets old removals, and tells clients that need them everything
     try std.testing.expectEqual(0, state.tags.entries.count());
     const old = try std.json.parseFromSliceLeaky(Delta, a, try state.computeDelta(&manager, a, 1), .{ .ignore_unknown_fields = true });
     try std.testing.expect(old.full_update);
+}
+
+fn syncWalkAllocationFailure(a: std.mem.Allocator) !void {
+    const stat: TorrentStats = .{
+        .state = .downloading,
+        .progress = 0.25,
+        .total_size = 4096,
+        .bytes_downloaded = 1024,
+        .name = "oom \"torrent\" \xff",
+        .info_hash_hex = @splat('a'),
+        .save_path = "/downloads",
+        .content_name = "file.bin",
+        .root_name = "folder",
+        .has_metadata = true,
+        .category = "tv",
+        .tags = "one,two",
+        .trackers = &.{ "http://tracker.invalid/announce", "udp://tracker.invalid:80" },
+    };
+    var state = SyncState.init(a);
+    defer state.deinit();
+    var manager: FakeManager = .{
+        .stats = (&stat)[0..1],
+        .category_store = .init(a),
+        .tag_store = .init(a),
+    };
+    defer manager.category_store.deinit();
+    defer manager.tag_store.deinit();
+    try manager.category_store.create("tv", .{ .save_path = "/tv" });
+    try manager.tag_store.create("tag");
+
+    const body = state.computeDelta(&manager, a, 0) catch |err| {
+        // The allocating JSON writer reports allocation failure as WriteFailed.
+        return if (err == error.WriteFailed) error.OutOfMemory else err;
+    };
+    defer a.free(body);
+    const parsed = try std.json.parseFromSlice(Delta, a, body, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    try std.testing.expect(parsed.value.full_update);
+    try std.testing.expectEqual(1, parsed.value.torrents.map.count());
+    try std.testing.expectEqual(2, parsed.value.trackers.map.count());
+    try std.testing.expectEqual(1, parsed.value.categories.map.count());
+    try std.testing.expectEqual(1, parsed.value.tags.len);
+    const torrent = parsed.value.torrents.map.get(&stat.info_hash_hex).?.object;
+    try std.testing.expect(torrent.get("partial_seed") == null);
+    try std.testing.expect(torrent.get("has_tracker_error") != null);
+}
+
+test "maindata sync walk handles allocation failure at every point" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, syncWalkAllocationFailure, .{});
 }
 
 const TestPeerList = struct {
