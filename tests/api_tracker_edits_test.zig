@@ -109,7 +109,7 @@ test "addTrackers appends a user-added URL to tracker_overrides.added" {
     {
         const resp = ctx.handle("POST", "/api/v2/torrents/addTrackers", body);
         defer freeBody(resp);
-        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        try std.testing.expectEqual(@as(u16, 204), resp.status);
     }
 
     ctx.sm.mutex.lock();
@@ -140,7 +140,7 @@ test "addTrackers handles %0A-separated multi-URL bodies" {
     {
         const resp = ctx.handle("POST", "/api/v2/torrents/addTrackers", body);
         defer freeBody(resp);
-        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        try std.testing.expectEqual(@as(u16, 204), resp.status);
     }
 
     ctx.sm.mutex.lock();
@@ -162,7 +162,7 @@ test "tracker form separators preserve escapes inside URLs" {
     {
         const resp = ctx.handle("POST", "/api/v2/torrents/addTrackers", add);
         defer freeBody(resp);
-        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        try std.testing.expectEqual(@as(u16, 204), resp.status);
     }
     const session = ctx.sm.sessions.get(&hash) orelse return error.SessionMissing;
     try std.testing.expectEqual(@as(usize, 2), session.tracker_overrides.added.items.len);
@@ -173,7 +173,7 @@ test "tracker form separators preserve escapes inside URLs" {
     {
         const resp = ctx.handle("POST", "/api/v2/torrents/removeTrackers", remove);
         defer freeBody(resp);
-        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        try std.testing.expectEqual(@as(u16, 204), resp.status);
     }
     try std.testing.expectEqual(@as(usize, 0), session.tracker_overrides.added.items.len);
 }
@@ -219,7 +219,7 @@ test "editTracker on a previously-added URL replaces it in-place" {
     {
         const resp = ctx.handle("POST", "/api/v2/torrents/addTrackers", add_body);
         defer freeBody(resp);
-        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        try std.testing.expectEqual(@as(u16, 204), resp.status);
     }
 
     var edit_buf: [512]u8 = undefined;
@@ -259,7 +259,7 @@ test "removeTrackers on a user-added URL drops it from added list" {
     {
         const resp = ctx.handle("POST", "/api/v2/torrents/addTrackers", add_body);
         defer freeBody(resp);
-        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        try std.testing.expectEqual(@as(u16, 204), resp.status);
     }
 
     var rm_buf: [256]u8 = undefined;
@@ -267,7 +267,7 @@ test "removeTrackers on a user-added URL drops it from added list" {
     {
         const resp = ctx.handle("POST", "/api/v2/torrents/removeTrackers", rm_body);
         defer freeBody(resp);
-        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        try std.testing.expectEqual(@as(u16, 204), resp.status);
     }
 
     ctx.sm.mutex.lock();
@@ -294,7 +294,7 @@ test "removeTrackers on a metainfo URL records a 'remove' override" {
     {
         const resp = ctx.handle("POST", "/api/v2/torrents/removeTrackers", rm_body);
         defer freeBody(resp);
-        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        try std.testing.expectEqual(@as(u16, 204), resp.status);
     }
 
     ctx.sm.mutex.lock();
@@ -320,12 +320,12 @@ test "addTrackers de-duplicates against existing added URLs" {
     {
         const r1 = ctx.handle("POST", "/api/v2/torrents/addTrackers", body);
         defer freeBody(r1);
-        try std.testing.expectEqual(@as(u16, 200), r1.status);
+        try std.testing.expectEqual(@as(u16, 204), r1.status);
     }
     {
         const r2 = ctx.handle("POST", "/api/v2/torrents/addTrackers", body);
         defer freeBody(r2);
-        try std.testing.expectEqual(@as(u16, 200), r2.status);
+        try std.testing.expectEqual(@as(u16, 204), r2.status);
     }
 
     ctx.sm.mutex.lock();

@@ -350,7 +350,7 @@ test "ApiHandler category and tag list responses stay in request arena when cach
 
     var sm = SessionManager.init(parent);
     defer sm.deinit();
-    try sm.category_store.create("movies", "/srv/movies");
+    try sm.category_store.create("movies", .{ .save_path = "/srv/movies" });
     try sm.tag_store.create("linux");
 
     var handler = rpc_handlers.ApiHandler{

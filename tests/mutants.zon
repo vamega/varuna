@@ -2358,7 +2358,7 @@
     .{
         .name = "any-spelling-of-all",
         .file = "src/rpc/handlers.zig",
-        .old = "if (std.mem.eql(u8, selection, \"all\")) {",
+        .old = "if (std.mem.eql(u8, selection, \"all\") or std.mem.eql(u8, selection, \"*\")) {",
         .new = "if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, selection, \" \\t\\r\\n\"), \"all\")) {",
     },
     .{
@@ -5642,5 +5642,65 @@
         .file = "src/rpc/handlers.zig",
         .old = "const is_login = std.mem.eql(u8, route_path, \"/api/v2/auth/login\") and std.mem.eql(u8, request.method, \"POST\");\n            if (!is_login) {",
         .new = "const is_login = std.mem.eql(u8, route_path, \"/api/v2/auth/login\") and std.mem.eql(u8, request.method, \"POST\");\n            if (!is_login and !std.mem.eql(u8, route_path, \"/api/v2/varuna/warnings\")) {",
+    },
+    .{
+        .name = "add-ignores-seedMode",
+        .file = "src/rpc/handlers.zig",
+        .old = ".skip_checking = (parseBoolParam(params, \"skip_checking\") orelse false) or\n                    (parseBoolParam(params, \"seedMode\") orelse false),",
+        .new = ".skip_checking = parseBoolParam(params, \"skip_checking\") orelse false,",
+    },
+    .{
+        .name = "add-streams-before-all-batches-finish",
+        .file = "src/rpc/torrent_add.zig",
+        .old = "        pub fn isShort(self: *const Self) bool {\n            _ = self;\n            return true;\n        }",
+        .new = "        pub fn isShort(self: *const Self) bool {\n            _ = self;\n            return false;\n        }",
+    },
+    .{
+        .name = "properties-peers-total-uses-seeds",
+        .file = "src/rpc/handlers.zig",
+        .old = ".peers_total = info.scrape_incomplete,",
+        .new = ".peers_total = info.scrape_complete,",
+    },
+    .{
+        .name = "compat-num-seeds-uses-swarm-scrape",
+        .file = "src/rpc/compat.zig",
+        .old = "try writeField(writer, \"num_seeds\", stat.seeds_connected);",
+        .new = "try writeField(writer, \"num_seeds\", stat.scrape_complete);",
+    },
+    .{
+        .name = "connected-seed-count-skips-full-bitfield",
+        .file = "src/io/event_loop.zig",
+        .old = "bf.piece_count > 0 and bf.count >= bf.piece_count",
+        .new = "bf.piece_count > 0 and bf.count > bf.piece_count",
+    },
+    .{
+        .name = "editCategory-wipes-savePath-when-left-out",
+        .file = "src/rpc/handlers.zig",
+        .old = "options.save_path = params.get(\"savePath\");",
+        .new = "options.save_path = params.get(\"savePath\") orelse \"\";",
+    },
+    .{
+        .name = "category-name-allows-dot-components",
+        .file = "src/daemon/categories.zig",
+        .old = "        if (std.mem.eql(u8, component, \".\") or std.mem.eql(u8, component, \"..\")) return false;",
+        .new = "        _ = component;",
+    },
+    .{
+        .name = "add-trackers-answers-200",
+        .file = "src/rpc/handlers.zig",
+        .old = "            if (failure) |err| return errorResponse(allocator, if (err == error.OutOfMemory) 500 else 409, err);\n            return .{ .status = 204, .content_type = \"text/plain\" };\n        }\n\n        fn handleTorrentsRemoveTrackers",
+        .new = "            if (failure) |err| return errorResponse(allocator, if (err == error.OutOfMemory) 500 else 409, err);\n            return .{ .status = 200 };\n        }\n\n        fn handleTorrentsRemoveTrackers",
+    },
+    .{
+        .name = "add-trackers-applies-to-first-hash-only",
+        .file = "src/rpc/handlers.zig",
+        .old = "            for (hashes) |*hash| {\n                self.session_manager.addTrackers(hash, url_list.items) catch |err| {",
+        .new = "            for (hashes[0..@min(1, hashes.len)]) |*hash| {\n                self.session_manager.addTrackers(hash, url_list.items) catch |err| {",
+    },
+    .{
+        .name = "set-tags-answers-200",
+        .file = "src/rpc/handlers.zig",
+        .old = "if (response.status == 200) return .{ .status = 204, .content_type = \"text/plain\" };",
+        .new = "if (response.status == 200) return response;",
     },
 }

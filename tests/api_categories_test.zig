@@ -646,3 +646,64 @@ test "addTags is idempotent (re-adding an existing tag is a no-op)" {
     try std.testing.expectEqual(@as(usize, 1), session.tags.items.len);
     try std.testing.expectEqualStrings("alpha", session.tags.items[0]);
 }
+
+test "editCategory keeps savePath when it is left out" {
+    var ctx = TestCtx.init();
+    defer ctx.deinit();
+
+    {
+        const resp = ctx.handle("POST", "/api/v2/torrents/createCategory", "category=tv&savePath=/srv/tv");
+        defer freeBody(resp);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+    }
+    {
+        const resp = ctx.handle("POST", "/api/v2/torrents/editCategory", "category=tv");
+        defer freeBody(resp);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+    }
+
+    const resp = ctx.handle("GET", "/api/v2/torrents/categories", "");
+    defer freeBody(resp);
+    try std.testing.expect(std.mem.indexOf(u8, resp.body, "\"savePath\":\"/srv/tv\"") != null);
+}
+
+test "createCategory stores the 5.3.2 share-limit fields" {
+    var ctx = TestCtx.init();
+    defer ctx.deinit();
+
+    const body = "category=opts&savePath=%2Fsrv%2Fopts&download_path=%2Fsrv%2Fincomplete" ++
+        "&ratio_limit=2.5&seeding_time_limit=60&inactive_seeding_time_limit=30" ++
+        "&share_limit_action=RemoveWithContent&share_limits_mode=Alternate";
+    {
+        const resp = ctx.handle("POST", "/api/v2/torrents/createCategory", body);
+        defer freeBody(resp);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+    }
+
+    const resp = ctx.handle("GET", "/api/v2/torrents/categories", "");
+    defer freeBody(resp);
+    try std.testing.expectEqual(@as(u16, 200), resp.status);
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), resp.body, .{});
+    const cat = parsed.object.get("opts").?.object;
+    try std.testing.expectEqualStrings("/srv/incomplete", cat.get("download_path").?.string);
+    try std.testing.expectEqual(@as(f64, 2.5), cat.get("ratio_limit").?.float);
+    try std.testing.expectEqual(@as(i64, 60), cat.get("seeding_time_limit").?.integer);
+    try std.testing.expectEqual(@as(i64, 30), cat.get("inactive_seeding_time_limit").?.integer);
+    try std.testing.expectEqualStrings("RemoveWithContent", cat.get("share_limit_action").?.string);
+    try std.testing.expectEqualStrings("Alternate", cat.get("share_limits_mode").?.string);
+}
+
+test "category names that look like path components are refused" {
+    var ctx = TestCtx.init();
+    defer ctx.deinit();
+
+    for ([_][]const u8{ ".", "..", "a/..", "../etc", "a%2F.%2Fb", "a%00b", "a%01b" }) |name| {
+        var buf: [128]u8 = undefined;
+        const body = try std.fmt.bufPrint(&buf, "category={s}&savePath=%2Fsrv%2Fx", .{name});
+        const resp = ctx.handle("POST", "/api/v2/torrents/createCategory", body);
+        defer freeBody(resp);
+        try std.testing.expectEqual(@as(u16, 409), resp.status);
+    }
+}

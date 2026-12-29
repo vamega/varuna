@@ -658,7 +658,7 @@ test "many torrents in one request are added a few at a time" {
             try body.print(a, "--b\r\nContent-Disposition: form-data; name=\"torrents\"; filename=\"a.torrent\"\r\n\r\n{s}\r\n", .{torrent});
         }
         try body.appendSlice(a, "--b\r\nContent-Disposition: form-data; name=\"stopped\"\r\n\r\ntrue\r\n--b--\r\n");
-        var response = ctx.handler.handle(a, .{
+        const response = ctx.handler.handle(a, .{
             .method = "POST",
             .path = "/api/v2/torrents/add",
             .content_type = "multipart/form-data; boundary=b",
@@ -667,22 +667,24 @@ test "many torrents in one request are added a few at a time" {
         });
         // The walk must not use the request any more.
         @memset(body.items, 'x');
-        if (response.stream) |stream| {
-            defer stream.deinit();
-            try std.testing.expectEqualStrings("text/plain", response.content_type);
-            while (!stream.done) {
-                try std.testing.expectEqual(0, stream.out.written().len);
-                const before = ctx.sm.sessions.count();
-                stream.next() catch |err| {
-                    response = stream.failureOf(err);
-                    break;
-                };
-                try std.testing.expect(ctx.sm.sessions.count() - before <= 16);
-            }
-            if (stream.done) try std.testing.expectEqualStrings("Ok.", stream.out.written());
-        } else try std.testing.expectEqual(0, case.damaged.?);
+        defer if (response.owned_body) |b| a.free(b);
+        // Every torrent is handled before the status is known, so the reply is
+        // one body even for more than one batch.
+        try std.testing.expect(response.stream == null);
         try std.testing.expectEqual(case.status, response.status);
         try std.testing.expectEqual(case.added, ctx.sm.sessions.count());
+        if (case.status == 415) {
+            try std.testing.expectEqualStrings("application/json", response.content_type);
+        } else {
+            const summary = try std.json.parseFromSliceLeaky(struct {
+                success_count: usize,
+                failure_count: usize,
+                pending_count: usize,
+            }, a, response.body, .{ .ignore_unknown_fields = true });
+            try std.testing.expectEqual(10, summary.success_count);
+            try std.testing.expectEqual(45, summary.failure_count);
+            try std.testing.expectEqual(0, summary.pending_count);
+        }
     }
 }
 
@@ -1299,4 +1301,208 @@ test "runtime metrics are read-only, aggregate and repeatable with either creden
     defer a.free(later.owned_body.?);
     try t.expect(std.mem.indexOf(u8, later.body, "varuna_start_time_seconds 0\n") != null);
     try t.expect(std.mem.indexOf(u8, later.body, "varuna_uptime_seconds 11.007\n") != null);
+}
+
+test "torrents/add accepts seedMode as the name of skip_checking" {
+    var el = varuna.io.event_loop.EventLoop.initBare(std.testing.allocator, 0) catch |err| {
+        if (err == error.SystemResources) return error.SkipZigTest;
+        return err;
+    };
+    defer el.deinit();
+    var ctx = TestCtx.init();
+    defer ctx.deinit();
+    ctx.sm.shared_event_loop = &el;
+
+    const body =
+        "--b\r\nContent-Disposition: form-data; name=\"torrents\"; filename=\"a.torrent\"\r\n\r\n" ++
+        "d4:infod6:lengthi4e4:name2:aa12:piece lengthi4e6:pieces20:xxxxxxxxxxxxxxxxxxxxee\r\n" ++
+        "--b\r\nContent-Disposition: form-data; name=\"seedMode\"\r\n\r\ntrue\r\n" ++
+        "--b\r\nContent-Disposition: form-data; name=\"stopped\"\r\n\r\ntrue\r\n--b--\r\n";
+    const response = ctx.handler.handle(std.testing.allocator, .{
+        .method = "POST",
+        .path = "/api/v2/torrents/add",
+        .content_type = "multipart/form-data; boundary=b",
+        .body = body,
+        .cookie_sid = &ctx.sid,
+    });
+    defer if (response.owned_body) |b| std.testing.allocator.free(b);
+    try std.testing.expectEqual(@as(u16, 200), response.status);
+    try std.testing.expectEqualStrings("application/json", response.content_type);
+    var iter = ctx.sm.sessions.valueIterator();
+    var seen = false;
+    while (iter.next()) |session| {
+        seen = true;
+        try std.testing.expect(session.*.unchecked != null);
+    }
+    try std.testing.expect(seen);
+}
+
+test "torrents/add answers with counts and reports more than one batch of duplicates" {
+    var el = varuna.io.event_loop.EventLoop.initBare(std.testing.allocator, 0) catch |err| {
+        if (err == error.SystemResources) return error.SkipZigTest;
+        return err;
+    };
+    defer el.deinit();
+    var ctx = TestCtx.init();
+    defer ctx.deinit();
+    ctx.sm.shared_event_loop = &el;
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var body: std.ArrayList(u8) = .empty;
+    for (0..20) |i| {
+        try body.print(a, "--b\r\nContent-Disposition: form-data; name=\"torrents\"; filename=\"a.torrent\"\r\n\r\n" ++
+            "d4:infod6:lengthi4e4:name3:{d:0>3}12:piece lengthi4e6:pieces20:xxxxxxxxxxxxxxxxxxxxee\r\n", .{i});
+    }
+    try body.appendSlice(a, "--b\r\nContent-Disposition: form-data; name=\"stopped\"\r\n\r\ntrue\r\n--b--\r\n");
+
+    for (0..2) |pass| {
+        const response = ctx.handler.handle(a, .{
+            .method = "POST",
+            .path = "/api/v2/torrents/add",
+            .content_type = "multipart/form-data; boundary=b",
+            .body = body.items,
+            .cookie_sid = &ctx.sid,
+        });
+        defer if (response.owned_body) |b| a.free(b);
+        try std.testing.expect(response.stream == null);
+        if (pass == 0) {
+            try std.testing.expectEqual(@as(u16, 200), response.status);
+            const summary = try std.json.parseFromSliceLeaky(struct {
+                success_count: usize,
+                failure_count: usize,
+                pending_count: usize,
+            }, a, response.body, .{ .ignore_unknown_fields = true });
+            try std.testing.expectEqual(20, summary.success_count);
+            try std.testing.expectEqual(0, summary.failure_count);
+        } else {
+            // Twenty duplicate files take more than one 16-file batch. The
+            // status must still wait for all of them.
+            try std.testing.expectEqual(@as(u16, 409), response.status);
+            try std.testing.expectEqualStrings("Conflict", response.body);
+        }
+    }
+}
+
+test "app processInfo and getFreeSpaceAtPath answer as qBittorrent 5.3.2 does" {
+    var ctx = TestCtx.init();
+    defer ctx.deinit();
+
+    const info = ctx.handle("GET", "/api/v2/app/processInfo", "");
+    defer if (info.owned_body) |b| std.testing.allocator.free(b);
+    try std.testing.expectEqual(@as(u16, 200), info.status);
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const parsed = try std.json.parseFromSliceLeaky(struct { launch_time: i64 }, arena.allocator(), info.body, .{ .ignore_unknown_fields = true });
+    try std.testing.expect(parsed.launch_time > 0);
+
+    const free = ctx.handle("GET", "/api/v2/app/getFreeSpaceAtPath?path=%2F", "");
+    defer if (free.owned_body) |b| std.testing.allocator.free(b);
+    try std.testing.expectEqual(@as(u16, 200), free.status);
+    try std.testing.expectEqualStrings("text/plain", free.content_type);
+    try std.testing.expect((std.fmt.parseInt(i64, free.body, 10) catch -1) >= 0);
+
+    const empty = ctx.handle("GET", "/api/v2/app/getFreeSpaceAtPath?path=", "");
+    defer if (empty.owned_body) |b| std.testing.allocator.free(b);
+    try std.testing.expectEqual(@as(u16, 200), empty.status);
+    try std.testing.expectEqualStrings("-1", empty.body);
+
+    const missing = ctx.handle("GET", "/api/v2/app/getFreeSpaceAtPath", "");
+    defer if (missing.owned_body) |b| std.testing.allocator.free(b);
+    try std.testing.expectEqual(@as(u16, 400), missing.status);
+    try std.testing.expectEqualStrings("Missing required parameters: path", missing.body);
+}
+
+test "torrents/properties reports connected and swarm peer counts separately" {
+    var el = varuna.io.event_loop.EventLoop.initBare(std.testing.allocator, 0) catch |err| {
+        if (err == error.SystemResources) return error.SkipZigTest;
+        return err;
+    };
+    defer el.deinit();
+    var ctx = TestCtx.init();
+    defer ctx.deinit();
+    ctx.sm.shared_event_loop = &el;
+    try addStoppedMagnets(&ctx, 1);
+    const hash = "0000000000000000000000000000000000000001";
+    var key: [40]u8 = undefined;
+    @memcpy(&key, hash);
+    const session = ctx.sm.sessions.get(&key) orelse return error.MissingTorrent;
+    session.scrape_result = .{ .complete = 5, .incomplete = 3, .downloaded = 2 };
+
+    const resp = ctx.handle("GET", "/api/v2/torrents/properties?hash=" ++ hash, "");
+    defer if (resp.owned_body) |b| std.testing.allocator.free(b);
+    try std.testing.expectEqual(@as(u16, 200), resp.status);
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const parsed = try std.json.parseFromSliceLeaky(struct {
+        peers: i64,
+        peers_total: i64,
+        seeds: i64,
+        seeds_total: i64,
+    }, arena.allocator(), resp.body, .{ .ignore_unknown_fields = true });
+    try std.testing.expectEqual(@as(i64, 0), parsed.seeds);
+    try std.testing.expectEqual(@as(i64, 0), parsed.peers);
+    try std.testing.expectEqual(@as(i64, 5), parsed.seeds_total);
+    try std.testing.expectEqual(@as(i64, 3), parsed.peers_total);
+}
+
+test "torrents/info accepts share_limits_mode as a sort key" {
+    var ctx = TestCtx.init();
+    defer ctx.deinit();
+    const resp = ctx.handle("GET", "/api/v2/torrents/info?sort=share_limits_mode", "");
+    defer if (resp.owned_body) |b| std.testing.allocator.free(b);
+    try std.testing.expectEqual(@as(u16, 200), resp.status);
+    try std.testing.expectEqualStrings("[]", resp.body);
+}
+
+test "multi-hash addTrackers and removeTrackers return 204" {
+    var el = varuna.io.event_loop.EventLoop.initBare(std.testing.allocator, 0) catch |err| {
+        if (err == error.SystemResources) return error.SkipZigTest;
+        return err;
+    };
+    defer el.deinit();
+    var ctx = TestCtx.init();
+    defer ctx.deinit();
+    ctx.sm.shared_event_loop = &el;
+    try addStoppedMagnets(&ctx, 2);
+    const first = "0000000000000000000000000000000000000001";
+    const second = "0000000000000000000000000000000000000002";
+    var buf: [256]u8 = undefined;
+
+    const add = try std.fmt.bufPrint(&buf, "hash={s}%7C{s}&urls=http%3A%2F%2Fmulti.example%2Fannounce", .{ first, second });
+    {
+        const resp = ctx.handle("POST", "/api/v2/torrents/addTrackers", add);
+        defer if (resp.owned_body) |b| std.testing.allocator.free(b);
+        try std.testing.expectEqual(@as(u16, 204), resp.status);
+    }
+    for ([_][]const u8{ first, second }) |hash| {
+        var key: [40]u8 = undefined;
+        @memcpy(&key, hash);
+        const session = ctx.sm.sessions.get(&key) orelse return error.MissingTorrent;
+        try std.testing.expect(session.hasTracker("http://multi.example/announce"));
+    }
+
+    const remove = try std.fmt.bufPrint(&buf, "hashes={s}%7C{s}&urls=http%3A%2F%2Fmulti.example%2Fannounce", .{ first, second });
+    {
+        const resp = ctx.handle("POST", "/api/v2/torrents/removeTrackers", remove);
+        defer if (resp.owned_body) |b| std.testing.allocator.free(b);
+        try std.testing.expectEqual(@as(u16, 204), resp.status);
+    }
+}
+
+test "setTags answers 204 for several hashes" {
+    var el = varuna.io.event_loop.EventLoop.initBare(std.testing.allocator, 0) catch |err| {
+        if (err == error.SystemResources) return error.SkipZigTest;
+        return err;
+    };
+    defer el.deinit();
+    var ctx = TestCtx.init();
+    defer ctx.deinit();
+    ctx.sm.shared_event_loop = &el;
+    try addStoppedMagnets(&ctx, 2);
+    const body = "hashes=0000000000000000000000000000000000000001%7C0000000000000000000000000000000000000002&tags=blue";
+    const resp = ctx.handle("POST", "/api/v2/torrents/setTags", body);
+    defer if (resp.owned_body) |b| std.testing.allocator.free(b);
+    try std.testing.expectEqual(@as(u16, 204), resp.status);
 }

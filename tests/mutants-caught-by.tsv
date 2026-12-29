@@ -3,7 +3,11 @@ active-time-not-saved	tests.all	restore_test.test.transferred totals, session by
 active-time-skips-checking	tests.all	restore_test.test.transferred totals, session bytes and active time survive pauses and restarts
 add-ignores-deletions-of-the-last-run	tests.all	restore_test.test.a torrent added right after a start waits for the deletions of the last run
 add-ignores-forced	tests.all	api_endpoints_test.test.torrents/add applies forced only when the torrent starts
+add-ignores-seedMode	tests.all	api_endpoints_test.test.torrents/add accepts seedMode as the name of skip_checking
 add-ignores-stop-condition	tests.all	api_endpoints_test.test.torrents/add parses stopCondition and drops it when added stopped
+add-streams-before-all-batches-finish	tests.all	api_endpoints_test.test.torrents/add answers with counts and reports more than one batch of duplicates
+add-trackers-answers-200	tests.all	api_endpoints_test.test.multi-hash addTrackers and removeTrackers return 204
+add-trackers-applies-to-first-hash-only	tests.all	api_endpoints_test.test.multi-hash addTrackers and removeTrackers return 204
 add-trackers-splits-url-escape	tests.all	api_tracker_edits_test.test.tracker form separators preserve escapes inside URLs
 add-url-forgets-cookie	tests.all	add_flags_test.test.a remote torrent URL sends its cookie, and a wrong cookie gets no torrent
 add-uses-files-being-deleted	tests.all	restore_test.test.a torrent can be added again while its old files are being deleted
@@ -125,6 +129,7 @@ canceled-resize-unmaps-under-older-sync	tests.all	io_backend_parity_test.test.cl
 cancelled-response-keeps-buffer	src.root	io.protocol.test.cancel removes matching queued response
 cancelled-start-waits-for-others	src.root	io.worker_pool.test.a job that has not begun is taken back without a wait for the others
 carrier-network-is-public	src.root	net.address.test.local addresses are known in every form
+category-name-allows-dot-components	tests.all	api_categories_test.test.category names that look like path components are refused
 checked-piece-checked-again	src.root	io.seed_handler.test.a v2 piece that nobody checked is sent only if its hash is right
 checking-torrent-holds-no-slot	src.root	daemon.queue_manager.test.a torrent that is checked or fetches its metadata holds its slot
 choking-peer-keeps-piece	tests.all	peer_rules_test.test.a peer that waits gets the block of one that leaves or chokes us
@@ -132,8 +137,10 @@ cidr-prefix-too-long	tests.properties.all	bans.test.any filter file and any list
 cleared-setting-comes-back	tests.all	restore_test.test.a setting that is cleared while a new torrent starts stays cleared
 closed-peer-dialed-late	src.root	io.event_loop.test.a peer that closes the connection is dialed again after 30 seconds
 collect-files-double-frees-dir	src.root	torrent.create.test.the files of nested folders are freed once after any allocation failure
+compat-num-seeds-uses-swarm-scrape	src.root	rpc.compat.test.serializeTorrentJson uses connected peers for seeds and leechers
 completion-lost-behind-announce	tests.all	tracker_announce_test.test.the trackers hear of a completion that comes while another announce is in flight
 completion-pool-drops-last-slot	src.root	io.completion_pool.test.completion pool bounds idle storage and reuses it without allocating
+connected-seed-count-skips-full-bitfield	src.root	io.event_loop.test.connected seeds and leechers split the peers of one torrent
 connection-status-counts-local-peer	tests.all	connection_status_test.test.local and loopback inbound handshakes do not prove remote reachability
 connection-status-ignores-binding-trouble	tests.all	api_endpoints_test.test.transfer/info and sync/maindata report passive connection status
 contradictory-torrent-blames-peers	src.root	io.peer_policy.test.a hybrid piece needs both hashes, and nobody is blamed if they contradict each other
@@ -245,6 +252,7 @@ download-metadata-never-reused	src.root	io.downloading_piece.test.download pool 
 download-metadata-retain-odd-size	src.root	io.downloading_piece.test.download pool keeps one metadata allocation per supported block count
 early-call-forgotten	tests.all	restore_test.test.a change of a torrent that is not restored yet waits for it
 edit-without-goodbye	tests.all	magnet_test.test.an edited tracker hears stopped, the new one started, and the others nothing
+editCategory-wipes-savePath-when-left-out	tests.all	api_categories_test.test.editCategory keeps savePath when it is left out
 effective-trackers-retain-magnet	src.root	daemon.torrent_session.test.effective tracker URLs switch to private torrent metadata without keeping old views
 effective-trackers-stale-after-add	src.root	daemon.torrent_session.test.effective tracker URLs and source hash follow overrides
 empty-part-sent-alone	src.root	io.buffer_pools.test.an empty part at the end is not left to send alone
@@ -562,6 +570,7 @@ private-failover-keeps-old-peers	tests.all	sim_executors_test.test.private track
 private-magnet-keeps-other-peers	tests.all	magnet_test.test.a private magnet link uses only the peers of its tracker for the download
 private-scrapes-all-trackers	tests.all	sim_executors_test.test.private tracker failover drops old peers and keeps one tracker active
 private-stop-cancels-start	tests.all	sim_executors_test.test.private tracker failover drops old peers and keeps one tracker active
+properties-peers-total-uses-seeds	tests.all	api_endpoints_test.test.torrents/properties reports connected and swarm peer counts separately
 protocol-bitfield-len-overflows	src.root	io.protocol.test.a bitfield of the wrong length is refused for the most pieces
 queue-off-keeps-waiting	tests.all	api_endpoints_test.test.turning the queue off lets go of what waits in it
 queued-response-borrows-buffer	src.root	io.seed_handler.test.the last block of a v2 file is served with its padding
@@ -647,6 +656,7 @@ sequential-skips-for-good	src.root	torrent.piece_tracker.test.sequential mode co
 serve-incomplete-piece	tests.all	peer_rules_test.test.a piece we have not verified is never served
 serve-past-piece-end	src.root	io.seed_handler.test.the last block of a v2 file is served with its padding
 session-downloaded-includes-baseline	src.root	daemon.torrent_session.test.transfer counters preserve transferred bytes and separate session totals
+set-tags-answers-200	tests.all	api_endpoints_test.test.setTags answers 204 for several hashes
 share-limit-action-webapi-name	src.root	share_limit_action.test.share limit actions parse qBittorrent names and global codes
 short-bitfield-accepted	src.root	io.utp_handler.test.uTP body delivery does not re-arm a slot removed by message processing
 short-handshake-send-not-finished	tests.all	peer_rules_test.test.the upload limit delays answers, and peers take turns

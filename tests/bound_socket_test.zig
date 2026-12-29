@@ -259,7 +259,7 @@ test "adding by URL retries after a network interface switch" {
 
     var buf: [64]u8 = undefined;
     const url = try std.fmt.bufPrint(&buf, "http://{f}/a.torrent", .{far});
-    try testing.expect(try sm.addTorrentUrl(.{ .kind = .remote_torrent, .value = url }, "/", .{}));
+    try testing.expectEqual(.pending, (try sm.addTorrentUrl(.{ .kind = .remote_torrent, .value = url }, "/", .{})).outcome);
     try w.run(1);
     try testing.expectEqual(1, try w.connections(far.getPort()));
 
@@ -624,7 +624,7 @@ test "a torrent that is added by its URL waits for the VPN, but not for ever" {
             try testing.expectError(error.InvalidUrl, sm.addTorrentUrl(.{ .kind = .remote_torrent, .value = "http://" }, "/", .{}));
         }
         // Nobody knows yet that it is down when it `goes_down`.
-        try testing.expect(try sm.addTorrentUrl(url, "/", .{}));
+        try testing.expectEqual(.pending, (try sm.addTorrentUrl(url, "/", .{})).outcome);
         // The executor would first look up the name.
         try testing.expectEqual(@intFromBool(case == .goes_down), w.http.last_handle);
         for (0..60) |_| {

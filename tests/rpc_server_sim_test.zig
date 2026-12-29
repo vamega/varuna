@@ -752,7 +752,7 @@ test "maindata coalesces small deltas and streams large replies" {
     }
 }
 
-test "all torrents of a request are added after the client has left" {
+test "all torrents of a request are added before the reply" {
     const count = 300;
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
@@ -803,7 +803,9 @@ test "all torrents of a request are added after the client has left" {
         while (server.clients[0].fd < 0) try io.tick(1);
         try io.pushSocketRecvBytes(server.clients[0].fd, request);
         while (sm.sessions.count() == 0) try io.tick(1);
-        try testing.expect(sm.sessions.count() < count / 2);
+        // qBittorrent's status and counts cover the whole request, so every
+        // torrent is added before the reply starts.
+        try testing.expectEqual(count, sm.sessions.count());
         io.closeSocket(client.fd);
         // The kernel takes no more operations.
         if (busy) io.config.hostility.submit_failure = 1;
