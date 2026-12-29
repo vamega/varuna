@@ -5764,6 +5764,12 @@
         .new = "_ = waker;",
     },
     .{
+        .name = "store-batch-drains-while-corked",
+        .file = "src/storage/torrent_store_writer.zig",
+        .old = "        if (self.batch_depth == 0 or self.stopping) return true;\n        return self.waiting.changes.items.len >= batch_drain_changes or\n            self.waiting.arena.queryCapacity() >= self.options.backlog_bytes_max / 2;",
+        .new = "        return true;",
+    },
+    .{
         .name = "delete-job-stalls-on-non-io-stage",
         .file = "src/storage/delete_job.zig",
         .old = "if (self.io_pending or self.event_stage == prev_stage) return;",
