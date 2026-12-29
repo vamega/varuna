@@ -120,6 +120,33 @@ pub const MerkleCache = struct {
         return true;
     }
 
+    /// Returns true if a job matching `job` is already active in `jobs`.
+    pub fn hasPendingJob(self: *const MerkleCache, job: Job) bool {
+        for (self.jobs.items) |running| {
+            if (std.meta.eql(running, job)) return true;
+        }
+        return false;
+    }
+
+    /// Allocation-free rollback: removes `job` and every pending request
+    /// waiting on it in place. Used when `finishJob` fails with `OutOfMemory`
+    /// so a completed or failed reader never leaves an orphaned job behind.
+    pub fn dropJob(self: *MerkleCache, job: Job) void {
+        for (self.jobs.items, 0..) |running, i| {
+            if (!std.meta.eql(running, job)) continue;
+            _ = self.jobs.swapRemove(i);
+            break;
+        }
+        var kept: usize = 0;
+        for (self.pending_requests.items) |pending| {
+            if (!std.meta.eql(pending.job, job)) {
+                self.pending_requests.items[kept] = pending;
+                kept += 1;
+            }
+        }
+        self.pending_requests.shrinkRetainingCapacity(kept);
+    }
+
     /// Ends a job, and returns the requests that waited for it. The caller frees
     /// them.
     pub fn finishJob(self: *MerkleCache, job: Job) ![]PendingRequest {
@@ -707,6 +734,33 @@ test "finishJob keeps the cache whole when allocation fails" {
     try std.testing.expectEqual(@as(usize, 2), done.len);
     try std.testing.expectEqual(@as(usize, 0), cache.pending_requests.items.len);
     try std.testing.expectEqual(@as(usize, 0), cache.jobs.items.len);
+}
+
+test "dropJob clears a job and its waiting requests without allocating" {
+    const allocator = std.testing.allocator;
+    const lo: layout.Layout = .{ .piece_length = 16384, .piece_count = 0, .total_size = 0, .files = &.{}, .version = .v2 };
+    const request: hash_exchange.Request = .{ .pieces_root = @splat(0), .base_layer = 0, .index = 0, .length = 2, .proof_layers = 0 };
+    const job1: MerkleCache.Job = .{ .file_index = 1 };
+    const job2: MerkleCache.Job = .{ .file_index = 2 };
+
+    var failing = std.testing.FailingAllocator.init(allocator, .{});
+    var cache = try MerkleCache.init(failing.allocator(), &lo, &.{}, 8);
+    defer cache.deinit();
+    _ = try cache.addPendingRequest(5, request, job1);
+    _ = try cache.addPendingRequest(6, request, job1);
+    _ = try cache.addPendingRequest(7, request, job2);
+
+    try std.testing.expect(cache.hasPendingJob(job1));
+    try std.testing.expect(cache.hasPendingJob(job2));
+
+    // Deny all allocations: dropJob must still clear job1 while leaving job2 intact.
+    failing.fail_index = failing.alloc_index;
+    cache.dropJob(job1);
+    try std.testing.expect(!cache.hasPendingJob(job1));
+    try std.testing.expect(cache.hasPendingJob(job2));
+    try std.testing.expectEqual(@as(usize, 1), cache.jobs.items.len);
+    try std.testing.expectEqual(@as(usize, 1), cache.pending_requests.items.len);
+    try std.testing.expectEqual(@as(u16, 7), cache.pending_requests.items[0].slot);
 }
 
 test "a peer cannot let any number of requests wait" {

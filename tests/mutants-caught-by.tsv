@@ -429,6 +429,8 @@ merkle-cache-leaks-trees	src.root	torrent.merkle_cache.test.a cache frees its ta
 merkle-cancel-leaves-read-in-flight	src.root	io.hash_messages.test.canceling an in-flight Merkle read on torrent removal drains loans and releases pin
 merkle-finish-job-loses-requests-on-oom	src.root	torrent.merkle_cache.test.finishJob keeps the cache whole when allocation fails
 merkle-layer-outside-list	src.root	torrent.merkle.test.a tree frees its layers after any allocation failure
+merkle-oom-strands-cache-job	src.root	io.hash_messages.test.finishJob OOM drops MerkleCache job in-place instead of stranding future requests
+merkle-reader-cap-unbounded	src.root	io.hash_messages.test.active Merkle readers enforce count and byte caps while allowing coalescing and reclaiming budget
 merkle-short-read-hashes-partial	src.root	io.hash_messages.test.async Merkle reads handle hostile short reads and chained block jobs
 metadata-answers-without-end	src.root	io.utp_handler.test.a uTP peer that asks for metadata and reads no answer is dropped
 metadata-asked-in-plaintext	tests.all	magnet_test.test.metadata is asked for with the encryption that is set

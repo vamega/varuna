@@ -541,6 +541,10 @@ pub fn EventLoopOf(comptime IO: type) type {
         /// Active async BEP 52 Merkle file-hash readers.
         merkle_readers: std.ArrayList(*hash_messages.MerkleReadJob(Self)) = .empty,
         next_merkle_job_id: u64 = 1,
+        /// Combined `chunk_buf` + `hashes` bytes currently owned by active Merkle readers.
+        merkle_reader_bytes: usize = 0,
+        /// Byte budget for concurrent Merkle readers (overridable in tests).
+        merkle_reader_bytes_limit: usize = hash_messages.max_merkle_reader_bytes,
         /// Jobs that read files of a torrent, which may be gone by now.
         merkle_jobs_running: u32 = 0,
         hashes_asked_at: i64 = 0,
@@ -1128,6 +1132,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             }
             self.torrents.deinit(self.allocator);
             std.debug.assert(self.merkle_readers.items.len == 0);
+            std.debug.assert(self.merkle_reader_bytes == 0);
             self.merkle_readers.deinit(self.allocator);
             self.free_torrent_ids.deinit(self.allocator);
             self.active_torrent_ids.deinit(self.allocator);

@@ -34,6 +34,12 @@ const answer_timeout_seconds = 20;
 const pause_seconds = 60;
 /// Of trees over the pieces of a file, for each torrent.
 const max_cached_trees = 32;
+/// Maximum concurrent async BEP 52 Merkle readers across the event loop.
+pub const max_merkle_readers: usize = 16;
+/// Maximum combined `chunk_buf` + `hashes` bytes held by concurrent readers.
+/// When no readers are active, a single reader is still admitted so a file
+/// with a large piece or tree can always make progress.
+pub const max_merkle_reader_bytes: usize = 32 * 1024 * 1024;
 
 pub fn addTorrent(self: anytype, tc: *TorrentContext) !void {
     const session = tc.session orelse return;
@@ -279,6 +285,10 @@ pub fn MerkleReadJob(comptime EL: type) type {
             }
         }
 
+        fn memoryBytes(self: *const Self) usize {
+            return self.chunk_buf.len + self.hashes.len * @sizeOf([32]u8);
+        }
+
         fn maybeFinalize(self: *Self) void {
             if (self.lifecycle_depth != 0) return;
             if (!self.canceled and !self.failed and !self.notified) return;
@@ -292,6 +302,7 @@ pub fn MerkleReadJob(comptime EL: type) type {
                 }
             }
             el.merkle_jobs_running -= 1;
+            el.merkle_reader_bytes -= self.memoryBytes();
             if (self.pinned) {
                 self.pinned = false;
                 el.data_files.release(self.file_key);
@@ -496,8 +507,14 @@ pub fn MerkleReadJob(comptime EL: type) type {
             self.notified = true;
             const tc = el.getTorrentContext(self.torrent_id) orelse return;
             const cache = tc.merkle_cache orelse return;
-            // Without memory they stay, until their peers go.
-            const requests = cache.finishJob(.{ .file_index = self.file_index, .blocks = self.blocks }) catch return;
+            const job: MerkleCache.Job = .{ .file_index = self.file_index, .blocks = self.blocks };
+            const requests = cache.finishJob(job) catch {
+                // OOM allocating the request snapshot: clear the job in-place
+                // so future matching requests never coalesce onto a dead reader.
+                cache.dropJob(job);
+                if (self.blocks == null) _ = cache.buildAndCache(self.file_index, self.hashes) catch {};
+                return;
+            };
             defer el.allocator.free(requests);
             if (el.draining) return;
 
@@ -520,7 +537,7 @@ pub fn MerkleReadJob(comptime EL: type) type {
         fn notifyFailureIfNeeded(self: *Self) void {
             if (self.notified) return;
             self.notified = true;
-            rejectCacheJob(self.el, self.torrent_id, .{ .file_index = self.file_index, .blocks = self.blocks });
+            _ = rejectCacheJob(self.el, self.torrent_id, .{ .file_index = self.file_index, .blocks = self.blocks });
         }
 
         fn cancel(self: *Self) void {
@@ -549,6 +566,23 @@ pub fn MerkleReadJob(comptime EL: type) type {
     };
 }
 
+const ReaderSizing = struct {
+    buf_len: usize,
+    hash_count: usize,
+    total_bytes: usize,
+};
+
+fn readerSizing(file_length: u64, piece_length: u32, job: MerkleCache.Job) !ReaderSizing {
+    const buf_len: usize = @max(piece_length, merkle.block_size);
+    const hash_count: usize = if (job.blocks) |range|
+        range.count
+    else
+        std.math.cast(usize, try std.math.divCeil(u64, file_length, piece_length)) orelse return error.OutOfMemory;
+    const hashes_bytes = std.math.mul(usize, hash_count, @sizeOf([32]u8)) catch return error.OutOfMemory;
+    const total_bytes = std.math.add(usize, buf_len, hashes_bytes) catch return error.OutOfMemory;
+    return .{ .buf_len = buf_len, .hash_count = hash_count, .total_bytes = total_bytes };
+}
+
 fn submitJob(self: anytype, tc: *TorrentContext, slot: u16, request: Request, job: MerkleCache.Job) !void {
     if (self.hasher == null) return error.NoHasher;
     if (self.draining) return error.Canceled;
@@ -557,17 +591,34 @@ fn submitJob(self: anytype, tc: *TorrentContext, slot: u16, request: Request, jo
     if (job.file_index >= tc.shared_fds.len) return error.NoFile;
     const file = tc.shared_fds[job.file_index];
     if (file == -1) return error.NoFile;
+
+    const file_length = layout.files[job.file_index].length;
+    const piece_length = layout.piece_length;
+    const sizing = try readerSizing(file_length, piece_length, job);
+
+    // Coalescing onto an already-running reader allocates zero new reader bytes.
+    // New readers are bounded by both count and combined buffer/hash memory.
+    if (!cache.hasPendingJob(job)) {
+        if (self.merkle_readers.items.len >= max_merkle_readers or
+            (self.merkle_readers.items.len > 0 and
+                self.merkle_reader_bytes +| sizing.total_bytes > self.merkle_reader_bytes_limit))
+        {
+            return error.TooManyMerkleReaders;
+        }
+    }
+
     if (!try cache.addPendingRequest(slot, request, job)) return;
 
     const reader = createReader(
         self,
         tc.id,
         file,
-        layout.files[job.file_index].length,
-        layout.piece_length,
+        file_length,
+        piece_length,
         job,
-    ) catch {
-        rejectCacheJob(self, tc.id, job);
+        sizing,
+    ) catch |err| {
+        if (!rejectCacheJob(self, tc.id, job)) return err;
         return;
     };
     reader.start();
@@ -580,20 +631,16 @@ fn createReader(
     file_length: u64,
     piece_length: u32,
     job: MerkleCache.Job,
+    sizing: ReaderSizing,
 ) !*MerkleReadJob(@TypeOf(self.*)) {
     const Reader = MerkleReadJob(@TypeOf(self.*));
-    const buf_len = @max(piece_length, merkle.block_size);
-    const hash_count: usize = if (job.blocks) |range|
-        range.count
-    else
-        std.math.cast(usize, try std.math.divCeil(u64, file_length, piece_length)) orelse return error.OutOfMemory;
 
     try self.merkle_readers.ensureUnusedCapacity(self.allocator, 1);
 
-    const chunk_buf = try self.allocator.alloc(u8, buf_len);
+    const chunk_buf = try self.allocator.alloc(u8, sizing.buf_len);
     errdefer self.allocator.free(chunk_buf);
 
-    const hashes = try self.allocator.alloc([32]u8, hash_count);
+    const hashes = try self.allocator.alloc([32]u8, sizing.hash_count);
     errdefer self.allocator.free(hashes);
     if (job.blocks != null) @memset(hashes, merkle.zero_hash);
 
@@ -612,13 +659,14 @@ fn createReader(
         .file_length = file_length,
         .piece_length = piece_length,
         .leaf_count = merkle.leavesPerPiece(piece_length, file_length),
-        .blocks_per_read = buf_len / merkle.block_size,
+        .blocks_per_read = sizing.buf_len / merkle.block_size,
         .chunk_buf = chunk_buf,
         .hashes = hashes,
     };
 
     self.merkle_readers.appendAssumeCapacity(reader);
     self.merkle_jobs_running += 1;
+    self.merkle_reader_bytes += reader.memoryBytes();
     return reader;
 }
 
@@ -629,13 +677,19 @@ fn findReader(self: anytype, job_id: u64) ?*MerkleReadJob(@TypeOf(self.*)) {
     return null;
 }
 
-fn rejectCacheJob(self: anytype, torrent_id: TorrentId, job: MerkleCache.Job) void {
-    const tc = self.getTorrentContext(torrent_id) orelse return;
-    const cache = tc.merkle_cache orelse return;
-    const requests = cache.finishJob(job) catch return;
+/// Removes `job` from `MerkleCache` and sends `msg_hash_reject` to waiting peers.
+/// Returns `false` if `finishJob` hit OOM and fell back to allocation-free `dropJob`.
+fn rejectCacheJob(self: anytype, torrent_id: TorrentId, job: MerkleCache.Job) bool {
+    const tc = self.getTorrentContext(torrent_id) orelse return true;
+    const cache = tc.merkle_cache orelse return true;
+    const requests = cache.finishJob(job) catch {
+        cache.dropJob(job);
+        return false;
+    };
     defer self.allocator.free(requests);
-    if (self.draining) return;
+    if (self.draining) return true;
     for (requests) |pending| reject(self, pending.slot, pending.request);
+    return true;
 }
 
 fn cancelTorrentJobs(self: anytype, torrent_id: TorrentId) void {
@@ -1081,6 +1135,7 @@ test "a peer that reads no answers does not get any number of them" {
 const SimEventLoop = EventLoopOf(SimIO);
 
 const SimFixture = struct {
+    allocator: std.mem.Allocator,
     el: *SimEventLoop,
     session: *Session,
     tracker: *PieceTracker,
@@ -1091,6 +1146,7 @@ const SimFixture = struct {
     el_deinited: bool = false,
 
     const InitOptions = struct {
+        allocator: ?std.mem.Allocator = null,
         seed: u64 = 1,
         faults: sim_io_mod.FaultConfig = .{},
         hostility: sim_io_mod.Hostility = .none,
@@ -1105,8 +1161,9 @@ const SimFixture = struct {
     }
 
     fn init(self: *SimFixture, torrent: []const u8, opts: InitOptions) !void {
-        const allocator = testing.allocator;
+        const allocator = opts.allocator orelse testing.allocator;
         self.* = .{
+            .allocator = allocator,
             .el = undefined,
             .session = undefined,
             .tracker = undefined,
@@ -1120,7 +1177,14 @@ const SimFixture = struct {
         self.complete.* = try .init(allocator, count);
         for (0..count) |i| try self.complete.set(@intCast(i));
         self.tracker = try allocator.create(PieceTracker);
-        self.tracker.* = try .init(allocator, count, 32768, file_size, self.complete, self.complete.count);
+        self.tracker.* = try .init(
+            allocator,
+            count,
+            self.session.layout.piece_length,
+            self.session.layout.total_size,
+            self.complete,
+            self.complete.count,
+        );
 
         const io = try SimIO.init(allocator, .{
             .seed = opts.seed,
@@ -1183,7 +1247,7 @@ const SimFixture = struct {
     }
 
     fn deinit(self: *SimFixture) void {
-        const allocator = testing.allocator;
+        const allocator = self.allocator;
         if (!self.el_deinited) {
             self.el.removeTorrent(0);
             if (self.pooled and !self.retired) {
@@ -1211,7 +1275,7 @@ const SimFixture = struct {
             .peer_choking = false,
             .send_stalled = true,
         };
-        try self.el.getTorrentContext(0).?.peer_slots.append(testing.allocator, slot);
+        try self.el.getTorrentContext(0).?.peer_slots.append(self.allocator, slot);
         self.el.markActivePeer(slot);
     }
 
@@ -1225,7 +1289,7 @@ const SimFixture = struct {
 
     fn sent(self: *SimFixture, slot: u16) []const []const u8 {
         const messages = struct {
-            var list: [16][]const u8 = undefined;
+            var list: [32][]const u8 = undefined;
         };
         var count: usize = 0;
         for (self.el.pending_sends.items) |send| {
@@ -1430,4 +1494,231 @@ test "event loop shutdown cancels Merkle jobs in pin_pending, read_in_flight, an
         fixture.el.deinit();
         fixture.el_deinited = true;
     }
+}
+
+test "active Merkle readers enforce count and byte caps while allowing coalescing and reclaiming budget" {
+    const allocator = testing.allocator;
+    const piece_len: u32 = 32 * 1024;
+    const num_pieces: usize = max_merkle_readers + 2; // 18 pieces => height 6 (64 blocks)
+    const big_size: usize = num_pieces * piece_len;
+    const data = try allocator.alloc(u8, big_size);
+    defer allocator.free(data);
+    for (data, 0..) |*b, i| b.* = @intCast((i * 7 + 3) % 251);
+
+    var piece_hashes: [num_pieces][32]u8 = undefined;
+    for (0..num_pieces) |p| {
+        piece_hashes[p] = merkle.pieceHash(data[p * piece_len ..][0..piece_len], 2);
+    }
+    var tree = try merkle.MerkleTree.fromPieceHashesPadded(allocator, &piece_hashes, merkle.emptyPieceHash(piece_len));
+    defer tree.deinit();
+    const big_root = tree.root();
+
+    var torrent_buf: std.ArrayList(u8) = .empty;
+    defer torrent_buf.deinit(allocator);
+    try torrent_buf.print(allocator, "d4:infod9:file treed1:ad0:d6:lengthi{d}e11:pieces root32:", .{big_size});
+    try torrent_buf.appendSlice(allocator, &big_root);
+    try torrent_buf.print(allocator, "eee12:meta versioni2e4:name1:a12:piece lengthi{d}ee12:piece layersd32:", .{piece_len});
+    try torrent_buf.appendSlice(allocator, &big_root);
+    try torrent_buf.print(allocator, "{d}:", .{num_pieces * 32});
+    try torrent_buf.appendSlice(allocator, std.mem.sliceAsBytes(&piece_hashes));
+    try torrent_buf.appendSlice(allocator, "ee");
+
+    // 1. Reader count cap: fill all `max_merkle_readers` slots, verify distinct
+    //    overflow is rejected, coalescing onto an active reader still attaches,
+    //    and finishing reclaims all slots and byte accounting.
+    {
+        var fixture: SimFixture = undefined;
+        try fixture.init(torrent_buf.items, .{
+            .seed = 23,
+            .file_bytes = data,
+            .faults = .{ .read_latency_ns = 10 * std.time.ns_per_ms },
+        });
+        defer fixture.deinit();
+
+        for (0..max_merkle_readers) |p| {
+            const req: Request = .{
+                .pieces_root = big_root,
+                .base_layer = 0,
+                .index = @intCast(p * 2),
+                .length = 2,
+                .proof_layers = 5,
+            };
+            try fixture.receive(0, 21, &req.encode());
+        }
+        try testing.expectEqual(max_merkle_readers, fixture.el.merkle_readers.items.len);
+        const expected_bytes = max_merkle_readers * (piece_len + 2 * @sizeOf([32]u8));
+        try testing.expectEqual(expected_bytes, fixture.el.merkle_reader_bytes);
+
+        // Distinct 17th request is immediately rejected with msg_hash_reject (23).
+        const overflow_req: Request = .{
+            .pieces_root = big_root,
+            .base_layer = 0,
+            .index = @intCast(max_merkle_readers * 2),
+            .length = 2,
+            .proof_layers = 5,
+        };
+        try fixture.receive(1, 21, &overflow_req.encode());
+        try testing.expectEqual(@as(usize, 1), fixture.sent(1).len);
+        try testing.expectEqual(@as(u8, 23), fixture.sent(1)[0][0]);
+        try testing.expectEqualSlices(u8, &overflow_req.encode(), fixture.sent(1)[0][1..]);
+        try testing.expectEqual(max_merkle_readers, fixture.el.merkle_readers.items.len);
+
+        // Coalescing onto already-running reader #0 succeeds even at the cap.
+        const coalesce_req: Request = .{
+            .pieces_root = big_root,
+            .base_layer = 0,
+            .index = 0,
+            .length = 2,
+            .proof_layers = 5,
+        };
+        try fixture.receive(1, 21, &coalesce_req.encode());
+        try testing.expectEqual(@as(usize, 1), fixture.sent(1).len); // no reject
+        try testing.expectEqual(max_merkle_readers, fixture.el.merkle_readers.items.len);
+
+        // Advance time so all 16 active readers finish.
+        try fixture.el.io.advance(10 * std.time.ns_per_ms);
+        takeResults(fixture.el);
+        try testing.expectEqual(@as(usize, max_merkle_readers), fixture.sent(0).len);
+        for (fixture.sent(0)) |msg| try testing.expectEqual(@as(u8, 22), msg[0]);
+        try testing.expectEqual(@as(usize, 2), fixture.sent(1).len);
+        try testing.expectEqual(@as(u8, 22), fixture.sent(1)[1][0]); // coalesced request answered
+        try testing.expectEqual(@as(usize, 0), fixture.el.merkle_readers.items.len);
+        try testing.expectEqual(@as(usize, 0), fixture.el.merkle_reader_bytes);
+
+        // Capacity is reclaimed: retrying the previously rejected 17th request succeeds.
+        try fixture.receive(1, 21, &overflow_req.encode());
+        try fixture.el.io.advance(10 * std.time.ns_per_ms);
+        takeResults(fixture.el);
+        try testing.expectEqual(@as(usize, 3), fixture.sent(1).len);
+        try testing.expectEqual(@as(u8, 22), fixture.sent(1)[2][0]);
+        try testing.expectEqual(@as(usize, 0), fixture.el.merkle_reader_bytes);
+    }
+
+    // 2. Byte cap: a single reader is still admitted when idle even above the limit,
+    //    a second distinct reader exceeding `merkle_reader_bytes_limit` is rejected,
+    //    while a coalescing request onto the active reader still attaches.
+    {
+        var fixture: SimFixture = undefined;
+        try fixture.init(torrent_buf.items, .{
+            .seed = 29,
+            .file_bytes = data,
+            .faults = .{ .read_latency_ns = 10 * std.time.ns_per_ms },
+        });
+        defer fixture.deinit();
+
+        // Set limit smaller than one reader's 32 KiB chunk_buf so the first
+        // reader is allowed (idle progress guarantee) and any 2nd distinct reader is rejected.
+        fixture.el.merkle_reader_bytes_limit = 16 * 1024;
+        const req0: Request = .{ .pieces_root = big_root, .base_layer = 0, .index = 0, .length = 2, .proof_layers = 5 };
+        const req1: Request = .{ .pieces_root = big_root, .base_layer = 0, .index = 2, .length = 2, .proof_layers = 5 };
+
+        try fixture.receive(0, 21, &req0.encode());
+        try testing.expectEqual(@as(usize, 1), fixture.el.merkle_readers.items.len);
+        try testing.expectEqual(piece_len + 2 * @sizeOf([32]u8), fixture.el.merkle_reader_bytes);
+
+        // Second distinct reader hits byte cap -> rejected.
+        try fixture.receive(1, 21, &req1.encode());
+        try testing.expectEqual(@as(usize, 1), fixture.sent(1).len);
+        try testing.expectEqual(@as(u8, 23), fixture.sent(1)[0][0]);
+
+        // Coalescing onto req0 still succeeds.
+        try fixture.receive(1, 21, &req0.encode());
+        try testing.expectEqual(@as(usize, 1), fixture.sent(1).len);
+
+        try fixture.el.io.advance(10 * std.time.ns_per_ms);
+        takeResults(fixture.el);
+        try testing.expectEqual(@as(u8, 22), fixture.sent(0)[0][0]);
+        try testing.expectEqual(@as(u8, 22), fixture.sent(1)[1][0]);
+        try testing.expectEqual(@as(usize, 0), fixture.el.merkle_reader_bytes);
+    }
+}
+
+test "finishJob OOM drops MerkleCache job in-place instead of stranding future requests" {
+    // Test both success-path (`completeSuccess`) and failure-path (`rejectCacheJob`) OOM.
+    for ([_]bool{ false, true }) |inject_read_error| {
+        var failing = testing.FailingAllocator.init(testing.allocator, .{});
+        var fixture: SimFixture = undefined;
+        try fixture.init(torrent_with_layer, .{
+            .allocator = failing.allocator(),
+            .seed = 31,
+            .faults = .{ .read_error_probability = if (inject_read_error) 1.0 else 0.0 },
+        });
+        defer {
+            failing.fail_index = std.math.maxInt(usize);
+            fixture.deinit();
+        }
+
+        try fixture.receive(0, 21, hashes_blocks[0..48]);
+        try testing.expectEqual(@as(u32, 1), fixture.el.merkle_jobs_running);
+        const cache = fixture.el.getTorrentContext(0).?.merkle_cache.?;
+        try testing.expectEqual(@as(usize, 1), cache.jobs.items.len);
+
+        if (inject_read_error) {
+            // Fail the allocation inside `cache.finishJob` called by `rejectCacheJob`.
+            failing.fail_index = failing.alloc_index;
+            try fixture.el.io.tick(1);
+        } else {
+            // Let the read complete into `SimHasher`, then fail `cache.finishJob` in `completeSuccess`.
+            while (!fixture.el.hasher.?.hasPendingWork()) try fixture.el.io.tick(1);
+            failing.fail_index = failing.alloc_index;
+            takeResults(fixture.el);
+        }
+
+        // Job must be dropped cleanly from `MerkleCache` (never stranded!).
+        try testing.expectEqual(@as(u32, 0), fixture.el.merkle_jobs_running);
+        try testing.expectEqual(@as(usize, 0), fixture.el.merkle_readers.items.len);
+        try testing.expectEqual(@as(usize, 0), fixture.el.merkle_reader_bytes);
+        try testing.expectEqual(@as(usize, 0), cache.jobs.items.len);
+        try testing.expectEqual(@as(usize, 0), cache.pending_requests.items.len);
+
+        // Restore allocations and disk health: a retry starts a fresh reader and answers!
+        failing.fail_index = std.math.maxInt(usize);
+        fixture.el.io.config.faults.read_error_probability = 0.0;
+        try fixture.receive(0, 21, hashes_blocks[0..48]);
+        try testing.expectEqual(@as(u32, 1), fixture.el.merkle_jobs_running);
+        const msg = (try fixture.driveUntilSent(0, 1))[0];
+        try testing.expectEqual(@as(u8, 22), msg[0]);
+        try testing.expectEqualSlices(u8, &hashes_blocks, msg[1..]);
+        try testing.expectEqual(@as(usize, 0), fixture.el.merkle_reader_bytes);
+    }
+}
+
+test "synchronous read submit failure after data_files.pin releases pin and rejects peer" {
+    var fixture: SimFixture = undefined;
+    try fixture.init(torrent_with_layer, .{
+        .seed = 37,
+        .pooled = true,
+    });
+    defer fixture.deinit();
+
+    try fixture.receive(0, 21, hashes_blocks[0..48]);
+    try testing.expectEqual(@as(u32, 1), fixture.el.merkle_jobs_running);
+    try testing.expect(fixture.el.merkle_readers.items[0].pin_pending);
+
+    // Step one op at a time: tick 1 completes `openat` and submits `statx`.
+    fixture.el.io.config.max_ops_per_tick = 1;
+    try fixture.el.io.tick(1);
+    try testing.expectEqual(@as(usize, 1), fixture.el.data_files.changes);
+    try testing.expect(fixture.el.merkle_readers.items[0].pin_pending);
+
+    // Inject synchronous `SubmissionQueueFull` on the next submit (`io.read` inside `onPinReady`).
+    fixture.el.io.config.hostility.submit_failure = 1.0;
+    try fixture.el.io.tick(1);
+    fixture.el.io.config.hostility.submit_failure = 0.0;
+    fixture.el.io.config.max_ops_per_tick = 1024;
+
+    // Reader must have rejected the peer, released its pin, and cleaned up completely.
+    try testing.expectEqual(@as(usize, 1), fixture.sent(0).len);
+    try testing.expectEqual(@as(u8, 23), fixture.sent(0)[0][0]);
+    try testing.expectEqualSlices(u8, hashes_blocks[0..48], fixture.sent(0)[0][1..]);
+    try testing.expectEqual(@as(u32, 0), fixture.el.merkle_jobs_running);
+    try testing.expectEqual(@as(usize, 0), fixture.el.merkle_readers.items.len);
+    try testing.expectEqual(@as(usize, 0), fixture.el.merkle_reader_bytes);
+
+    // Retiring the pooled key closes the descriptor cleanly (pin was released!).
+    fixture.el.removeTorrent(0);
+    fixture.el.data_files.retire(&fixture.fds);
+    fixture.retired = true;
+    while (fixture.el.data_files.changes > 0) try fixture.el.io.tick(1);
+    try testing.expectEqual(@as(usize, 0), fixture.el.data_files.count);
 }
