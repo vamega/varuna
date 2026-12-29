@@ -261,7 +261,7 @@ pub const SqliteBackend = struct {
 
     /// Load all categories. Caller owns the returned slices (allocated with `allocator`).
     pub fn loadCategories(self: *SqliteBackend, allocator: std.mem.Allocator) ![]SavedCategory {
-        const stmt = try self.execOneShot("SELECT name, save_path FROM categories");
+        const stmt = try self.execOneShot("SELECT name, save_path, download_path_mode, download_path, ratio_limit, seeding_time_limit, inactive_seeding_time_limit, share_limit_action, share_limits_mode FROM categories");
         defer _ = sqlite.sqlite3_finalize(stmt);
 
         var result = std.ArrayList(SavedCategory).empty;
@@ -269,6 +269,7 @@ pub const SqliteBackend = struct {
             for (result.items) |cat| {
                 allocator.free(cat.name);
                 allocator.free(cat.save_path);
+                if (cat.download_path == .enabled) allocator.free(cat.download_path.enabled);
             }
             result.deinit(allocator);
         }
@@ -279,11 +280,30 @@ pub const SqliteBackend = struct {
             const path_ptr = sqlite.sqlite3_column_text(stmt, 1) orelse continue;
             const path_len: usize = @intCast(sqlite.sqlite3_column_bytes(stmt, 1));
 
+            const mode = sqlite.sqlite3_column_int64(stmt, 2);
+            if (mode < 0 or mode > 2) continue;
+            const download = sqlite.sqlite3_column_text(stmt, 3) orelse continue;
+            const len: usize = @intCast(sqlite.sqlite3_column_bytes(stmt, 3));
+            try result.ensureUnusedCapacity(allocator, 1);
             const name = try allocator.dupe(u8, name_ptr[0..name_len]);
             errdefer allocator.free(name);
             const path = try allocator.dupe(u8, path_ptr[0..path_len]);
 
-            try result.append(allocator, .{ .name = name, .save_path = path });
+            errdefer allocator.free(path);
+            result.appendAssumeCapacity(.{
+                .name = name,
+                .save_path = path,
+                .download_path = switch (mode) {
+                    0 => .inherit,
+                    1 => .disabled,
+                    else => .{ .enabled = try allocator.dupe(u8, download[0..len]) },
+                },
+                .ratio_limit = sqlite.sqlite3_column_double(stmt, 4),
+                .seeding_time_limit = sqlite.sqlite3_column_int64(stmt, 5),
+                .inactive_seeding_time_limit = sqlite.sqlite3_column_int64(stmt, 6),
+                .share_limit_action = std.enums.fromInt(@FieldType(SavedCategory, "share_limit_action"), sqlite.sqlite3_column_int64(stmt, 7)) orelse .default,
+                .share_limits_mode = std.enums.fromInt(@FieldType(SavedCategory, "share_limits_mode"), sqlite.sqlite3_column_int64(stmt, 8)) orelse .default,
+            });
         }
         return result.toOwnedSlice(allocator);
     }

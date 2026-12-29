@@ -581,6 +581,33 @@ test "torrents info filters private stalled torrents before sorting a page" {
     try expectTorrentHashes(ctx.handle("GET", "/api/v2/torrents/info?filter=moving", ""), &.{moving});
 }
 
+test "AutoTMM sorts by management state and restores category download inheritance" {
+    var ctx = TestCtx.init();
+    defer ctx.deinit();
+    const manual = try ctx.insertTorrent("manual.bin");
+    const managed = try ctx.insertTorrent("managed.bin");
+    ctx.sm.sessions.get(&managed).?.auto_tmm = true;
+    try expectTorrentHashes(ctx.handle("GET", "/api/v2/torrents/info?sort=auto_tmm", ""), &.{ manual, managed });
+    try expectTorrentHashes(ctx.handle("GET", "/api/v2/torrents/info?sort=auto_tmm&reverse=true", ""), &.{ managed, manual });
+    const created = ctx.handle("POST", "/api/v2/torrents/createCategory", "category=TV&downloadPathEnabled=false");
+    defer freeBody(created);
+    try std.testing.expectEqual(200, created.status);
+    for ([_]struct { input: []const u8, result: []const u8 }{
+        .{ .input = "ratioLimit=1.2", .result = "false" },
+        .{ .input = "downloadPathEnabled=true", .result = "\"\"" },
+        .{ .input = "downloadPathEnabled=true&downloadPath=/stage", .result = "\"/stage\"" },
+        .{ .input = "downloadPathEnabled=", .result = "null" },
+    }) |case| {
+        var buf: [128]u8 = undefined;
+        const edited = ctx.handle("POST", "/api/v2/torrents/editCategory", try std.fmt.bufPrint(&buf, "category=TV&{s}", .{case.input}));
+        defer freeBody(edited);
+        try std.testing.expectEqual(200, edited.status);
+        const result = ctx.handle("GET", "/api/v2/torrents/categories", "");
+        defer freeBody(result);
+        try std.testing.expect(std.mem.indexOf(u8, result.body, try std.fmt.bufPrint(&buf, "\"download_path\":{s}", .{case.result})) != null);
+    }
+}
+
 test "torrents info sorts by active time in either direction" {
     var ctx = TestCtx.init();
     defer ctx.deinit();

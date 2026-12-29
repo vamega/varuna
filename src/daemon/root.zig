@@ -1,5 +1,6 @@
 pub const categories = @import("categories.zig");
 pub const main_loop = @import("main_loop.zig");
+pub const placement_policy = @import("placement_policy.zig");
 pub const preferences = @import("preferences.zig");
 pub const preview = @import("preview.zig");
 pub const queue_manager = @import("queue_manager.zig");
@@ -17,6 +18,7 @@ test {
     _ = categories;
     _ = @import("file_owners.zig");
     _ = main_loop;
+    _ = placement_policy;
     _ = preview;
     _ = queue_manager;
     _ = session_manager;

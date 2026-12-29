@@ -440,7 +440,7 @@ pub fn TorrentRestorerOf(comptime IO: type) type {
                 "added_on",        "files_created",      "sequential_download",         "first_last_piece_prio",
                 "super_seeding",   "last_activity",      "dl_limit",                    "ul_limit",
                 "ratio_limit",     "seeding_time_limit", "inactive_seeding_time_limit", "share_limit_action",
-                "dht_searched_on",
+                "dht_searched_on", "auto_tmm",           "move_purpose",
             }) |field| @field(session, field) = @field(saved, field);
             session.completion_on = saved.completed_on;
             session.seeded_ms = @max(0, saved.seeding_time) *| std.time.ms_per_s;

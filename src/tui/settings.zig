@@ -73,6 +73,10 @@ pub const Group = enum {
                 edit(.save_path, "Default save path", "Absolute path on the server for new torrents."),
                 edit(.temp_path, "Incomplete downloads path", "Absolute path on the server. Required when using a temporary path."),
                 edit(.temp_path_enabled, "Use incomplete path", "Stage incomplete downloads in the temporary directory."),
+                edit(.auto_tmm_enabled, "Automatic management", "Place new torrents by category when no manual path is supplied."),
+                edit(.torrent_changed_tmm_enabled, "Follow category changes", "Move managed torrents when reassigned. Off switches them to manual management."),
+                edit(.category_changed_tmm_enabled, "Follow category paths", "Move affected torrents when editing or removing a category. Off switches them to manual management."),
+                edit(.save_path_changed_tmm_enabled, "Follow default paths", "Move affected torrents when storage defaults change. Off switches them to manual management."),
                 view(.piece_cache_enabled, "Piece cache"),
             },
             .speed => comptime &.{

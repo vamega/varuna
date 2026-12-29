@@ -77,10 +77,7 @@ pub const TrackerOverride = struct {
     orig_url: ?[]const u8, // non-null only for "edit" action
 };
 
-pub const SavedCategory = struct {
-    name: []const u8,
-    save_path: []const u8,
-};
+pub const SavedCategory = @import("../daemon/categories.zig").Category;
 
 pub const SavedBannedIp = struct {
     address: []const u8,

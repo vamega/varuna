@@ -27,6 +27,7 @@ const torrent_store = @import("../storage/torrent_store.zig");
 const TorrentStore = torrent_store.TorrentStore;
 const writer_mod = @import("../storage/torrent_store_writer.zig");
 const preferences = @import("preferences.zig");
+const placement = @import("placement_policy.zig");
 const ShareLimitAction = @import("../share_limit_action.zig").ShareLimitAction;
 const TorrentStoreWriter = writer_mod.TorrentStoreWriter;
 const TorrentRestorerOf = @import("torrent_restorer.zig").TorrentRestorerOf;
@@ -90,6 +91,7 @@ const restore_budget_ns = 5 * std.time.ns_per_ms;
 
 /// Settings of a new torrent. The strings are borrowed.
 pub const AddOptions = struct {
+    auto_tmm: bool = false,
     category: []const u8 = "",
     /// Comma-separated.
     tags: []const u8 = "",
@@ -216,6 +218,12 @@ pub fn SessionManagerOf(comptime IO: type) type {
         default_save_path: []const u8 = preferences.default_save_path,
         temp_path: []const u8 = "",
         temp_path_enabled: bool = false,
+        auto_tmm_enabled: bool = false,
+        torrent_changed_tmm_enabled: bool = true,
+        save_path_changed_tmm_enabled: bool = false,
+        category_changed_tmm_enabled: bool = false,
+        placement_queue: std.DoublyLinkedList = .{},
+        placement_count: usize = 0,
         owned_default_save_path: ?[]u8 = null,
         owned_temp_path: ?[]u8 = null,
         port: u16 = 6881,
@@ -497,6 +505,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             session.force_start = restored.run_state == .forced;
             session.stopped_by_user = restored.run_state == .stopped;
             try self.sessions.put(&session.info_hash_hex, session);
+            if (session.auto_tmm) self.queuePlacement(session);
 
             // The user must look at the error first.
             if (session.state == .@"error") return;
@@ -524,9 +533,13 @@ pub fn SessionManagerOf(comptime IO: type) type {
         fn dropRemovedLabels(self: *Self, session: *TorrentSession) !void {
             if (session.category) |category| {
                 if (self.category_store.get(category) == null) {
+                    if (session.auto_tmm) {
+                        session.auto_tmm = false;
+                        session.placement_frozen = true;
+                    }
                     self.allocator.free(category);
                     session.category = null;
-                    session.savePatch(.{ .category = "" });
+                    session.savePatch(.{ .category = "", .auto_tmm = false });
                 }
             }
             var i: usize = session.tags.items.len;
@@ -549,6 +562,13 @@ pub fn SessionManagerOf(comptime IO: type) type {
 
         pub fn noteRestoredPreferences(self: *Self, update: preferences.Update) void {
             self.preference_origins.saved = preferenceFields(update);
+            self.applyManagementPreferences(update);
+        }
+
+        pub fn applyManagementPreferences(self: *Self, update: preferences.Update) void {
+            inline for (.{ "auto_tmm_enabled", "torrent_changed_tmm_enabled", "save_path_changed_tmm_enabled", "category_changed_tmm_enabled" }) |field| {
+                if (@field(update, field)) |value| @field(self, field) = value;
+            }
         }
 
         fn preferenceFields(update: preferences.Update) preferences.Fields {
@@ -558,6 +578,10 @@ pub fn SessionManagerOf(comptime IO: type) type {
 
         /// Called on the event loop after the update took effect.
         pub fn savePreferences(self: *Self, update: preferences.Update) !?writer_mod.Ticket {
+            return self.savePreferencePolicy(update, &.{});
+        }
+
+        pub fn savePreferencePolicy(self: *Self, update: preferences.Update, frozen: []const [20]u8) !?writer_mod.Ticket {
             try preferences.validateStorage(self.roots, update.save_path, update.temp_path);
             const changed = preferenceFields(update);
             if (changed.count() == 0) return null;
@@ -584,7 +608,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             var buffer: [preferences.field_count]preferences.Row = undefined;
             const rows = try preferences.encode(arena.allocator(), patch, &buffer);
             const bans = if (patch.banned_IPs != null) try self.snapshotBans(arena.allocator(), self.ban_list orelse return error.BanListUnavailable) else null;
-            const ticket = try writer.submit(.{ .preferences = .{ .rows = rows, .bans = bans } });
+            const ticket = try writer.submit(.{ .preferences = .{ .rows = rows, .bans = bans, .freeze = frozen } });
             self.preference_origins.note(changed, ticket);
             return ticket;
         }
@@ -628,7 +652,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             defer db.close();
 
             for (try db.loadCategories(arena)) |saved| {
-                self.category_store.create(saved.name, .{ .save_path = saved.save_path }) catch |err| switch (err) {
+                self.category_store.create(saved.name, saved.options()) catch |err| switch (err) {
                     error.OutOfMemory => return err,
                     error.InvalidCategoryName, error.CategoryAlreadyExists => {},
                 };
@@ -1145,7 +1169,20 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 if (self.sessions.contains(hash)) return error.TorrentAlreadyExists;
                 if (self.restoring.contains(session.info_hash)) return error.TorrentAlreadyExists;
                 if (self.hasOtherName(session)) return error.TorrentAlreadyExists;
-                if (options.download_path.len > 0) {
+                if (options.auto_tmm) {
+                    // A URL fetch may have outlived the original settings.
+                    var memory = std.heap.ArenaAllocator.init(self.allocator);
+                    defer memory.deinit();
+                    const category = std.mem.trim(u8, options.category, " \t\r\n");
+                    const desired = try self.placementPolicy().resolve(memory.allocator(), category);
+                    try desired.validate(self.roots);
+                    try self.replacePlacement(session, desired.save_path, desired.download_path, "");
+                    if (category.len != 0) {
+                        if (self.category_store.get(category) == null) try self.changeCategoryLocked(category, .{}, .create);
+                        session.category = try self.allocator.dupe(u8, category);
+                    }
+                    session.auto_tmm = true;
+                } else if (options.download_path.len > 0) {
                     if (!preferences.validPath(options.download_path)) return error.InvalidDownloadPath;
                     if (!preferences.validPath(session.save_path)) return error.InvalidSavePath;
                     session.download_path = try fs.path.resolve(self.allocator, &.{options.download_path});
@@ -1224,7 +1261,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
 
         /// The torrent is saved after this, with all options at once.
         fn applyAddOptions(self: *Self, hash: []const u8, options: AddOptions) !void {
-            try self.applyTorrentAddCategory(hash, options.category);
+            if (!options.auto_tmm) try self.applyTorrentAddCategory(hash, options.category);
             if (options.tags.len > 0) try self.addTorrentTags(hash, options.tags);
             if (options.name.len > 0) try self.renameTorrent(hash, options.name);
             if (options.dl_limit > 0) try self.setTorrentDlLimit(hash, options.dl_limit);
@@ -1250,6 +1287,11 @@ pub fn SessionManagerOf(comptime IO: type) type {
             self.busy.put(self.allocator, session.info_hash_hex, {}) catch {};
             if (self.torrent_move_jobs.contains(session.info_hash_hex)) {
                 session.resume_after_move = true;
+                return;
+            }
+            if (session.placement_queued and session.auto_tmm and !session.files_created and session.state != .checking) {
+                session.state = .queued;
+                self.starts_waiting = true;
                 return;
             }
             switch (session.state) {
@@ -1473,6 +1515,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             const job_id = try self.saveRemovalLocked(session, delete_files);
             if (job_id) |id| self.delete_jobs.getPtr(id).?.ready_for_unlink = false;
             _ = self.sessions.remove(hash);
+            self.dequeuePlacement(session);
             self.noteRemovedOwnerLocked(session);
             return .{ .session = session, .delete_job = job_id };
         }
@@ -2575,6 +2618,126 @@ pub fn SessionManagerOf(comptime IO: type) type {
 
         // ── Category / Tag operations ─────────────────────────
 
+        pub const placement_limit = 2;
+
+        pub fn placementPolicy(self: *Self) placement.Policy {
+            return .{ .store = &self.category_store, .save = self.default_save_path, .temp = self.temp_path, .temp_enabled = self.temp_path_enabled };
+        }
+
+        /// Compare resolved paths, so a change above an explicit override
+        /// does not freeze the torrents below it. Never compute a partial
+        /// freeze set while the reader still has torrents to deliver.
+        fn affectedLocked(self: *Self, allocator: std.mem.Allocator, next: placement.Policy) ![]const [20]u8 {
+            if (self.restoring.count() != 0) return error.TorrentOwnershipUnknown;
+            var affected: std.ArrayList([20]u8) = .empty;
+            // A large collection often uses only a handful of categories.
+            // Resolve each affected category once while its names are stable.
+            var changed = std.StringHashMap(bool).init(self.allocator);
+            defer changed.deinit();
+            var scratch = std.heap.ArenaAllocator.init(self.allocator);
+            defer scratch.deinit();
+            const old = self.placementPolicy();
+            var it = self.sessions.valueIterator();
+            while (it.next()) |ptr| {
+                const session = ptr.*;
+                if (!session.auto_tmm) continue;
+                const name = session.category orelse "";
+                var removed = false;
+                if (next.edit) |edit| {
+                    const exact = std.mem.eql(u8, name, edit.name);
+                    if (!exact and !(std.mem.startsWith(u8, name, edit.name) and name[edit.name.len] == '/')) continue;
+                    removed = exact and edit.replacement == null;
+                }
+                const entry = try changed.getOrPut(name);
+                if (!entry.found_existing) {
+                    defer _ = scratch.reset(.retain_capacity);
+                    const after = try next.resolve(scratch.allocator(), if (removed) "" else name);
+                    try after.validate(self.roots);
+                    const before = old.resolve(scratch.allocator(), name) catch |err| switch (err) {
+                        error.OutOfMemory => return err,
+                        else => null,
+                    };
+                    entry.value_ptr.* = removed or before == null or !after.eql(before.?);
+                }
+                if (entry.value_ptr.*) try affected.append(allocator, session.info_hash);
+            }
+            return affected.items;
+        }
+
+        pub fn preferenceImpact(self: *Self, arena: std.mem.Allocator, update: preferences.Update) ![]const [20]u8 {
+            if (update.save_path == null and update.temp_path == null and update.temp_path_enabled == null) return &.{};
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            var next = self.placementPolicy();
+            next.save = update.save_path orelse next.save;
+            next.temp = update.temp_path orelse next.temp;
+            next.temp_enabled = update.temp_path_enabled orelse next.temp_enabled;
+            return self.affectedLocked(arena, next);
+        }
+
+        fn applyImpactLocked(self: *Self, hashes: []const [20]u8, follow: bool) void {
+            for (hashes) |hash| {
+                const session = self.sessions.get(&std.fmt.bytesToHex(hash, .lower)) orelse continue;
+                if (follow) self.queuePlacement(session) else self.freeze(session, false);
+            }
+        }
+
+        pub fn applyPreferenceImpact(self: *Self, hashes: []const [20]u8) []const [20]u8 {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            self.applyImpactLocked(hashes, self.save_path_changed_tmm_enabled);
+            return if (self.save_path_changed_tmm_enabled) &.{} else hashes;
+        }
+
+        pub const CategoryChange = enum { create, edit, remove };
+        pub fn changeCategoryLocked(self: *Self, name: []const u8, options: categories_mod.Options, change: CategoryChange) !void {
+            const old = self.category_store.get(name);
+            if (change == .create and old != null) return error.CategoryAlreadyExists;
+            if (change == .edit and old == null) return error.CategoryNotFound;
+            if (change == .remove and old == null) return;
+            // Prepare the replacement before submitting its transaction.
+            var prepared = CategoryStore.init(self.allocator);
+            defer prepared.deinit();
+            var arena = std.heap.ArenaAllocator.init(self.allocator);
+            defer arena.deinit();
+            var next = self.placementPolicy();
+            if (change != .remove) {
+                try prepared.create(name, if (old) |cat| cat.options() else options);
+                if (old != null) try prepared.edit(name, options);
+                try self.category_store.categories.ensureUnusedCapacity(1);
+            }
+            const replacement = prepared.get(name);
+            next.edit = .{ .name = name, .replacement = replacement };
+            if (replacement != null) {
+                const paths = try next.resolve(arena.allocator(), name);
+                try paths.validate(self.roots);
+            }
+            const affected = try self.affectedLocked(arena.allocator(), next);
+            const follow = self.category_changed_tmm_enabled;
+            if (self.store_writer) |writer| _ = try writer.submit(.{ .category_policy = .{
+                .name = name,
+                .replacement = replacement,
+                .freeze = if (follow) &.{} else affected,
+            } });
+            if (change == .remove) {
+                var iter = self.sessions.valueIterator();
+                while (iter.next()) |ptr| {
+                    const session = ptr.*;
+                    const cat = session.category orelse continue;
+                    if (!std.mem.eql(u8, cat, name)) continue;
+                    self.allocator.free(cat);
+                    session.category = null;
+                    session.changed_settings.insert(.category);
+                }
+            }
+            self.category_store.remove(name);
+            if (replacement) |cat| {
+                _ = prepared.categories.remove(cat.name);
+                self.category_store.categories.putAssumeCapacity(cat.name, cat);
+            }
+            self.applyImpactLocked(affected, follow);
+        }
+
         /// Apply qBittorrent-compatible add-time category behavior.
         ///
         /// qBittorrent creates a missing category when `category` is supplied
@@ -2608,16 +2771,165 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 if (self.category_store.get(category_name) == null) return error.CategoryNotFound;
             }
 
-            // Free old category
-            if (session.category) |old| self.allocator.free(old);
-
-            if (category_name.len > 0) {
-                session.category = try self.allocator.dupe(u8, category_name);
-            } else {
-                session.category = null;
+            if (std.mem.eql(u8, category_name, session.category orelse "")) {
+                // A first-start reader may still hold a legacy assignment.
+                if (!session.resume_loaded) session.savePatch(.{ .category = category_name });
+                return;
             }
+            if (session.auto_tmm) {
+                var scratch = std.heap.ArenaAllocator.init(self.allocator);
+                defer scratch.deinit();
+                const desired = try self.placementPolicy().resolve(scratch.allocator(), category_name);
+                try desired.validate(self.roots);
+            }
+            const owned = if (category_name.len > 0) try self.allocator.dupe(u8, category_name) else null;
+            if (session.category) |old| self.allocator.free(old);
+            session.category = owned;
+            if (session.auto_tmm) {
+                if (self.torrent_changed_tmm_enabled) self.queuePlacement(session) else self.freeze(session, false);
+            }
+            session.savePatch(.{ .category = category_name, .auto_tmm = session.auto_tmm });
+        }
 
-            session.savePatch(.{ .category = category_name });
+        fn queuePlacement(self: *Self, session: *TorrentSession) void {
+            if (session.placement_queued) return;
+            self.placement_queue.append(&session.placement_node);
+            session.placement_queued = true;
+            self.placement_count += 1;
+        }
+
+        fn dequeuePlacement(self: *Self, session: *TorrentSession) void {
+            if (!session.placement_queued) return;
+            self.placement_queue.remove(&session.placement_node);
+            session.placement_queued = false;
+            self.placement_count -= 1;
+        }
+
+        /// The caller includes auto_tmm in its transaction.
+        fn freeze(self: *Self, session: *TorrentSession, warning: bool) void {
+            self.dequeuePlacement(session);
+            session.auto_tmm = false;
+            session.placement_frozen = warning;
+        }
+
+        pub fn frozenCount(self: *Self) usize {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            var frozen: usize = 0;
+            var it = self.sessions.valueIterator();
+            while (it.next()) |ptr| frozen += @intFromBool(ptr.*.placement_frozen);
+            return frozen;
+        }
+
+        fn replacePlacement(self: *Self, session: *TorrentSession, save: []const u8, download: []const u8, final: []const u8) !void {
+            const path = try self.allocator.dupe(u8, save);
+            errdefer self.allocator.free(path);
+            const incomplete = try self.allocator.dupe(u8, download);
+            errdefer self.allocator.free(incomplete);
+            const destination = try self.allocator.dupe(u8, final);
+            self.allocator.free(session.save_path);
+            self.allocator.free(session.download_path);
+            self.allocator.free(session.final_path);
+            session.save_path = path;
+            session.download_path = incomplete;
+            session.final_path = destination;
+        }
+
+        fn desiredPlacement(self: *Self, session: *TorrentSession, arena: std.mem.Allocator) !placement.DesiredPlacement {
+            if (session.category) |name| if (self.category_store.get(name) == null) return error.CategoryNotFound;
+            const desired = try self.placementPolicy().resolve(arena, session.category orelse "");
+            try desired.validate(self.roots);
+            return desired;
+        }
+
+        fn useStaging(session: *TorrentSession, desired: placement.DesiredPlacement) bool {
+            if (!session.files_created or desired.download_path.len == 0 or session.isFinished()) return false;
+            if (std.mem.eql(u8, desired.download_path, desired.save_path)) return false;
+            // Existing data found at the final location takes precedence.
+            return session.final_path.len != 0 or !std.mem.eql(u8, session.download_path, desired.download_path);
+        }
+
+        pub fn setAutoManagement(self: *Self, hash: []const u8, enable: bool) !void {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            const session = try self.getLoaded(hash);
+            if (enable) {
+                if (session.move_target.len != 0) return error.TorrentBusy;
+                var memory = std.heap.ArenaAllocator.init(self.allocator);
+                defer memory.deinit();
+                const desired = try self.desiredPlacement(session, memory.allocator());
+                if (session.session) |loaded| {
+                    const target = if (useStaging(session, desired)) desired.download_path else desired.save_path;
+                    if (!std.mem.eql(u8, target, session.save_path))
+                        try self.checkMoveOwnershipLocked(session, loaded.manifest.files, session.save_path, target);
+                    if (!std.mem.eql(u8, target, desired.save_path) and !std.mem.eql(u8, desired.save_path, session.final_path))
+                        try self.checkMoveOwnershipLocked(session, loaded.manifest.files, session.save_path, desired.save_path);
+                }
+                session.auto_tmm = true;
+                session.placement_frozen = false;
+                self.queuePlacement(session);
+            } else self.freeze(session, session.placement_frozen);
+            session.savePatch(.{ .auto_tmm = enable });
+        }
+
+        fn reconcileLocked(self: *Self, session: *TorrentSession) !void {
+            if (session.state == .checking or session.staging_saved_first != null or self.torrent_move_jobs.contains(session.info_hash_hex)) return error.TorrentBusy;
+            if (session.move_target.len != 0 or session.is_unloadable) return;
+            var memory = std.heap.ArenaAllocator.init(self.allocator);
+            defer memory.deinit();
+            const desired = try self.desiredPlacement(session, memory.allocator());
+            // A completed staged torrent must go through the completion
+            // path (including its error and retry handling), even on restore.
+            if (session.final_path.len != 0 and session.isFinished() and !std.mem.eql(u8, desired.save_path, session.save_path)) {
+                if (!std.mem.eql(u8, desired.save_path, session.final_path)) {
+                    const final = try self.allocator.dupe(u8, desired.save_path);
+                    self.allocator.free(session.final_path);
+                    session.final_path = final;
+                    session.savePatch(.{ .final_path = final });
+                }
+                return;
+            }
+            const stage = useStaging(session, desired);
+            const target = if (stage) desired.download_path else desired.save_path;
+            const final = if (stage) desired.save_path else "";
+            if (!session.files_created and !std.mem.eql(u8, session.save_path, target)) {
+                if (session.session) |loaded| try self.checkMoveOwnershipLocked(session, loaded.manifest.files, session.save_path, target);
+            }
+            if (stage and !std.mem.eql(u8, session.final_path, final)) {
+                if (session.session) |loaded| try self.checkMoveOwnershipLocked(session, loaded.manifest.files, session.save_path, final);
+            }
+            if (session.files_created and !std.mem.eql(u8, target, session.save_path)) {
+                const id = try self.startMoveJobLocked(session, target, if (stage) .staging else .policy);
+                self.move_jobs.get(id).?.policy_move = true;
+                session.commit_move = true;
+                return;
+            }
+            if (std.mem.eql(u8, target, session.save_path) and std.mem.eql(u8, final, session.final_path) and
+                std.mem.eql(u8, desired.download_path, session.download_path)) return;
+            try self.replacePlacement(session, target, desired.download_path, final);
+            session.savePatch(.{ .save_path = session.save_path, .download_path = session.download_path, .final_path = session.final_path });
+        }
+
+        /// Intrusive FIFO: no allocations on enqueue, at most one pending
+        /// entry per torrent. Manual moves bypass this budget and take priority.
+        fn tickPlacements(self: *Self) void {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            if (self.restorer != null) return;
+            for (0..@min(self.placement_count, 16)) |_| {
+                if (self.torrent_move_jobs.count() >= placement_limit) return;
+                const session: *TorrentSession = @alignCast(@fieldParentPtr("placement_node", self.placement_queue.first.?));
+                self.dequeuePlacement(session);
+                if (!session.auto_tmm) continue;
+                self.reconcileLocked(session) catch |err| switch (err) {
+                    error.TorrentBusy, error.StoreBacklogFull, error.OutOfMemory => self.queuePlacement(session),
+                    else => {
+                        self.freeze(session, true);
+                        session.savePatch(.{ .auto_tmm = false });
+                    },
+                };
+                if (session.state == .queued and !session.placement_queued) self.starts_waiting = true;
+            }
         }
 
         /// Add tags to a torrent. Tags are also registered in the global tag store.
@@ -2711,7 +3023,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             defer self.mutex.unlock();
 
             const session = try self.getLoaded(hash);
-            return self.startMoveJobLocked(session, new_path);
+            return self.startMoveJobLocked(session, new_path, .manual);
         }
 
         fn hasUnfinishedMove(self: *Self, session: *TorrentSession) bool {
@@ -2720,14 +3032,20 @@ pub fn SessionManagerOf(comptime IO: type) type {
 
         /// Do the rest of a move that did not end well.
         fn repeatMoveLocked(self: *Self, session: *TorrentSession, run: bool) !void {
-            _ = try self.startMoveJobLocked(session, session.move_target);
+            _ = try self.startMoveJobLocked(session, session.move_target, .recovery);
             if (session.error_message != null) session.savePatch(.{ .error_message = "" });
             session.clearError();
             session.commit_move = true;
             session.resume_after_move = run;
         }
 
-        fn startMoveJobLocked(self: *Self, session: *TorrentSession, new_path: []const u8) !MoveJobId {
+        const MoveOrigin = enum { manual, recovery, completion, staging, policy };
+        fn startMoveJobLocked(self: *Self, session: *TorrentSession, new_path: []const u8, origin: MoveOrigin) !MoveJobId {
+            const purpose: torrent_store.MovePurpose = switch (origin) {
+                .staging => .move_between_staging_roots,
+                .recovery => session.move_purpose,
+                else => .move_to_final,
+            };
             try self.roots.validate(session.save_path);
             try self.roots.validate(new_path);
             if (session.move_split) try self.roots.validate(session.move_target);
@@ -2810,7 +3128,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 try self.moves_saved_first.ensureUnusedCapacity(1);
                 break :blk try writer.submit(.{ .update = .{
                     .info_hash = session.info_hash,
-                    .patch = .{ .move_target = target },
+                    .patch = .{ .move_target = target, .move_purpose = purpose, .auto_tmm = if (origin == .manual) false else null },
                 } });
             } else null;
 
@@ -2833,6 +3151,8 @@ pub fn SessionManagerOf(comptime IO: type) type {
 
             if (session.move_target.len > 0) self.allocator.free(session.move_target);
             session.move_target = target;
+            session.move_purpose = purpose;
+            if (origin == .manual) self.freeze(session, false);
             // The temporary `old_path` was duped into the job; free our copy.
             self.allocator.free(old_path);
             return id;
@@ -2892,11 +3212,14 @@ pub fn SessionManagerOf(comptime IO: type) type {
                     self.allocator.free(session.final_path);
                     session.final_path = if (same) "" else path;
                     if (same) self.allocator.free(path);
-                    session.savePatch(.{ .final_path = session.final_path });
+                    self.freeze(session, false);
+                    session.savePatch(.{ .final_path = session.final_path, .auto_tmm = false });
                     return;
                 }
                 if (std.mem.eql(u8, session.save_path, new_path) and !(session.move_split and self.hasUnfinishedMove(session))) {
                     if (!self.torrent_move_jobs.contains(session.info_hash_hex)) session.forgetMove();
+                    self.freeze(session, false);
+                    session.savePatch(.{ .auto_tmm = false });
                     return;
                 }
                 if (session.torrent_bytes.len == 0) {
@@ -2904,7 +3227,8 @@ pub fn SessionManagerOf(comptime IO: type) type {
                     const path = try self.allocator.dupe(u8, new_path);
                     self.allocator.free(session.save_path);
                     session.save_path = path;
-                    session.savePatch(.{ .save_path = path });
+                    self.freeze(session, false);
+                    session.savePatch(.{ .save_path = path, .auto_tmm = false });
                     return;
                 }
             }
@@ -2956,27 +3280,31 @@ pub fn SessionManagerOf(comptime IO: type) type {
                     const hash = entry.key_ptr.*;
                     const session = self.sessions.get(hash[0..]) orelse return error.TorrentNotFound;
                     if (countMissingFiles(session, job) > 0) return error.FilesMissing;
-                    const owned_new_path = try self.allocator.dupe(u8, job.dst_root);
-                    if (!std.mem.eql(u8, session.save_path, owned_new_path)) {
-                        self.allocator.free(session.final_path);
-                        session.final_path = "";
-                    }
-                    self.suspect_files.move(session.info_hash, session.save_path, owned_new_path, job.files[0].relative_path);
-                    self.allocator.free(session.save_path);
-                    session.save_path = owned_new_path;
+                    const staging = session.move_purpose == .move_between_staging_roots or (job.back and session.final_path.len > 0);
+                    // Commit only the move we actually made. An edit during
+                    // the move can point at files claimed by another torrent.
+                    // Reconcile that edit with normal ownership checks below.
+                    const final = if (session.final_path.len > 0) session.final_path else session.save_path;
+                    const keep_final = staging and !std.mem.eql(u8, final, job.dst_root);
+                    const download = if (staging) job.dst_root else session.download_path;
+                    self.suspect_files.move(session.info_hash, session.save_path, job.dst_root, job.files[0].relative_path);
+                    try self.replacePlacement(session, job.dst_root, download, if (keep_final) final else "");
                     // The error was about the old place. The torrent stays
                     // stopped, and a recheck that it needs is still noted.
                     session.clearError();
                     session.savePatch(.{
-                        .save_path = owned_new_path,
+                        .save_path = session.save_path,
+                        .download_path = session.download_path,
                         .final_path = session.final_path,
                         .move_target = "",
+                        .move_purpose = .move_to_final,
                         .error_message = "",
                     });
 
                     _ = self.torrent_move_jobs.remove(hash);
                     session.commit_move = false;
-                    session.forgetMove();
+                    session.clearMove();
+                    if (session.auto_tmm) self.queuePlacement(session);
                     if (session.recheck_after_move)
                         self.recheckFromStart(session, !session.resume_after_move)
                     else if (session.resume_after_move) self.startSessionLocked(session, session.force_start);
@@ -3033,6 +3361,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
         pub fn hasActiveMoveJobs(self: *Self) bool {
             self.mutex.lock();
             defer self.mutex.unlock();
+            if (self.placement_count != 0) return true;
             var iter = self.move_jobs.iterator();
             while (iter.next()) |entry| {
                 if (entry.value_ptr.*.isEventLoopRunning()) return true;
@@ -3068,6 +3397,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
                     log.err("cannot forget move job", .{ .job_id = id, .reason = err });
                 };
             }
+            self.tickPlacements();
         }
 
         /// Keep the target if files may be there or are missing.
@@ -3117,7 +3447,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
                     session.savePatch(.{ .error_message = session.error_message orelse "a move failed" });
                     return;
                 }
-                if (session.final_path.len > 0 and std.mem.eql(u8, session.final_path, job.dst_root)) {
+                if (!job.policy_move and session.final_path.len > 0 and std.mem.eql(u8, session.final_path, job.dst_root)) {
                     session.resume_after_move = false;
                     session.setError("the completed files stay in {s}: could not move to {s}: {s}", .{
                         session.save_path, job.dst_root, p.error_message orelse @tagName(p.state),
@@ -3125,7 +3455,10 @@ pub fn SessionManagerOf(comptime IO: type) type {
                     session.savePatch(.{ .error_message = session.error_message orelse "completion move failed" });
                     return;
                 }
-                if (job.destinationCollision()) {
+                if (job.policy_move and session.auto_tmm) {
+                    self.freeze(session, true);
+                    session.savePatch(.{ .auto_tmm = false });
+                } else if (!job.policy_move and job.destinationCollision()) {
                     session.resume_after_move = false;
                     noteMoveCollision(session, job);
                     return;
@@ -3608,9 +3941,9 @@ pub fn SessionManagerOf(comptime IO: type) type {
             _ = session.checkSeedTransition();
             session.observeUpload();
             if (session.state == .seeding and session.final_path.len > 0) {
-                if (completing_move.* or self.restoring.count() > 0) return false;
+                if (session.placement_queued or completing_move.* or self.restoring.count() > 0) return false;
                 completing_move.* = true;
-                _ = self.startMoveJobLocked(session, session.final_path) catch |err| {
+                _ = self.startMoveJobLocked(session, session.final_path, .completion) catch |err| {
                     session.pause();
                     session.setError("could not move the completed files to {s}: {t}", .{ session.final_path, err });
                     session.savePatch(.{ .error_message = session.error_message orelse "completion move failed" });

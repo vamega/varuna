@@ -9,7 +9,7 @@ const std = @import("std");
 const piece_sets = @import("piece_sets.zig");
 const sqlite = @import("sqlite3.zig");
 
-pub const version = 8;
+pub const version = 9;
 
 /// Several connections write to this file. Without a timeout, a write that
 /// meets another one fails at once, and the caller loses it.
@@ -86,8 +86,21 @@ fn upgrade(db: *sqlite.Db) !void {
         sqlite.exec(db, "ALTER TABLE share_limits ADD COLUMN inactive_seeding_time_limit INTEGER NOT NULL DEFAULT -2") catch return error.SqliteSchemaFailed;
         sqlite.exec(db, "ALTER TABLE share_limits ADD COLUMN share_limit_action INTEGER NOT NULL DEFAULT 0") catch return error.SqliteSchemaFailed;
     }
-    comptime std.debug.assert(version == 8);
-    sqlite.exec(db, "PRAGMA user_version = 8") catch return error.SqliteSchemaFailed;
+    if (found < 9) {
+        sqlite.exec(db,
+            \\ALTER TABLE torrents ADD COLUMN auto_tmm INTEGER NOT NULL DEFAULT 0;
+            \\ALTER TABLE torrents ADD COLUMN move_purpose INTEGER NOT NULL DEFAULT 0;
+            \\ALTER TABLE categories ADD COLUMN download_path_mode INTEGER NOT NULL DEFAULT 0;
+            \\ALTER TABLE categories ADD COLUMN download_path TEXT NOT NULL DEFAULT '';
+            \\ALTER TABLE categories ADD COLUMN ratio_limit REAL NOT NULL DEFAULT -2;
+            \\ALTER TABLE categories ADD COLUMN seeding_time_limit INTEGER NOT NULL DEFAULT -2;
+            \\ALTER TABLE categories ADD COLUMN inactive_seeding_time_limit INTEGER NOT NULL DEFAULT -2;
+            \\ALTER TABLE categories ADD COLUMN share_limit_action INTEGER NOT NULL DEFAULT 0;
+            \\ALTER TABLE categories ADD COLUMN share_limits_mode INTEGER NOT NULL DEFAULT 0;
+        ) catch return error.SqliteSchemaFailed;
+    }
+    comptime std.debug.assert(version == 9);
+    sqlite.exec(db, "PRAGMA user_version = 9") catch return error.SqliteSchemaFailed;
     sqlite.exec(db, "COMMIT") catch return error.SqliteSchemaFailed;
 }
 

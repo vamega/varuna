@@ -12,6 +12,7 @@ const json_response = @import("json_body.zig");
 const compat = @import("compat.zig");
 const session_manager_mod = @import("../daemon/session_manager.zig");
 const preferences = @import("../daemon/preferences.zig");
+const placement = @import("../daemon/placement_policy.zig");
 const TransportDisposition = @import("../config.zig").TransportDisposition;
 const TorrentSession = @import("../daemon/torrent_session.zig");
 const ShareLimitAction = @import("../share_limit_action.zig").ShareLimitAction;
@@ -581,7 +582,8 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             }
 
             if (std.mem.eql(u8, action_name, "setAutoManagement")) {
-                return handleTorrentsSetAutoManagement(params);
+                const enable = params.get("enable") orelse return missing("enable");
+                return self.applyToTorrents(allocator, params, SessionManager.setAutoManagement, .{parseBoolLoose(enable)});
             }
 
             if (std.mem.eql(u8, action_name, "setForceStart")) {
@@ -643,7 +645,7 @@ pub fn ApiHandlerOf(comptime IO: type) type {
                     if (failure == null) failure = reason;
                 };
             }
-            if (failure) |err| return errorResponse(allocator, if (err == error.OutOfMemory) 500 else 409, err);
+            if (failure) |err| return errorResponse(allocator, if (err == error.OutOfMemory) 500 else if (err == error.PathOutsideAllowedRoots) 403 else 409, err);
             return .{ .body = "{\"status\":\"ok\"}" };
         }
 
@@ -702,28 +704,36 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             const cookie = params.get("cookie") orelse "";
             if (!torrent_add.validCookie(cookie))
                 return errorResponse(allocator, 400, error.InvalidCookie);
-            const save_path = blk: {
-                const path = std.mem.trim(u8, params.get("savepath") orelse "", " \t\r\n");
-                break :blk std.fs.path.resolve(allocator, &.{ sm.default_save_path, path });
-            } catch return .{ .status = 500, .body = "{\"error\":\"internal\"}" };
-            defer allocator.free(save_path);
+            const raw_save = std.mem.trim(u8, params.get("savepath") orelse "", " \t\r\n");
+            const raw_download = std.mem.trim(u8, params.get("downloadPath") orelse "", " \t\r\n");
+            const explicit = parseBoolParam(params, "autoTMM");
+            const automatic = placement.automatic(explicit, sm.auto_tmm_enabled, raw_save, raw_download);
+            var scratch = std.heap.ArenaAllocator.init(allocator);
+            defer scratch.deinit();
+            const arena = scratch.allocator();
+            const category = std.mem.trim(u8, params.get("category") orelse "", " \t\r\n");
+            const derived = if (explicit orelse sm.auto_tmm_enabled)
+                sm.placementPolicy().resolve(arena, category) catch |err| return errorResponse(allocator, 400, err)
+            else
+                null;
+            const save_path = if (derived != null and (automatic or raw_save.len == 0)) derived.?.save_path else std.fs.path.resolve(arena, &.{ sm.default_save_path, raw_save }) catch return .{ .status = 500 };
             if (std.mem.indexOfScalar(u8, save_path, 0) != null)
                 return errorResponse(allocator, 400, error.InvalidSavePath);
 
-            const download_path = torrent_add.downloadPath(
-                allocator,
-                std.mem.trim(u8, params.get("downloadPath") orelse "", " \t\r\n"),
+            const download_path = if (derived != null and (automatic or (raw_download.len == 0 and parseBoolParam(params, "useDownloadPath") == null))) derived.?.download_path else torrent_add.downloadPath(
+                arena,
+                raw_download,
                 parseBoolParam(params, "useDownloadPath"),
                 sm.temp_path,
                 sm.temp_path_enabled,
                 sm.default_save_path,
             ) catch |err| return errorResponse(allocator, if (err == error.OutOfMemory) 500 else 400, err);
-            defer allocator.free(download_path);
             preferences.validateStorage(sm.roots, save_path, download_path) catch |err| return errorResponse(allocator, 403, err);
             if ((download_path.len > 0 or std.fs.path.isAbsolute(save_path)) and !preferences.validPath(save_path))
                 return errorResponse(allocator, 400, error.InvalidSavePath);
 
             const options: session_manager_mod.AddOptions = .{
+                .auto_tmm = automatic,
                 .category = params.get("category") orelse "",
                 .tags = params.get("tags") orelse "",
                 .name = std.mem.trim(u8, params.get("rename") orelse "", " \t\r\n"),
@@ -828,6 +838,10 @@ pub fn ApiHandlerOf(comptime IO: type) type {
                 .save_path = json_response.text(sm.default_save_path),
                 .temp_path = json_response.text(sm.temp_path),
                 .temp_path_enabled = sm.temp_path_enabled,
+                .auto_tmm_enabled = sm.auto_tmm_enabled,
+                .torrent_changed_tmm_enabled = sm.torrent_changed_tmm_enabled,
+                .category_changed_tmm_enabled = sm.category_changed_tmm_enabled,
+                .save_path_changed_tmm_enabled = sm.save_path_changed_tmm_enabled,
                 .listen_port = sm.port,
                 .current_network_interface = json_response.text(if (el) |e| e.source.device orelse "" else ""),
                 .current_interface_address = address_text,
@@ -876,6 +890,7 @@ pub fn ApiHandlerOf(comptime IO: type) type {
                 );
             const rebind = update.listen_port != null or update.current_network_interface != null;
             sm.validateStoragePreferences(update) catch |err| return errorResponse(allocator, 403, err);
+            const affected = sm.preferenceImpact(arena.allocator(), update) catch |err| return errorResponse(allocator, if (err == error.PathOutsideAllowedRoots) 403 else 409, err);
             // Prepare storage paths before attempting the network change.
             const temp_path = update.temp_path orelse sm.temp_path;
             const temp_enabled = update.temp_path_enabled orelse sm.temp_path_enabled;
@@ -900,16 +915,18 @@ pub fn ApiHandlerOf(comptime IO: type) type {
                         else => 409,
                     }, err);
             }
-            sm.applyStoragePreferences(saved, incomplete, update.temp_path_enabled);
-            if (saved != null) self.sync_state.invalidateFreeSpace();
-            saved = null;
-            incomplete = null;
             if (update.banned_IPs) |banned| if (sm.ban_list) |bl| {
                 bl.setBannedIpsFromString(banned) catch |err| return errorResponse(allocator, 500, err);
                 el.ban_list_dirty.store(true, .release);
             };
+            sm.applyStoragePreferences(saved, incomplete, update.temp_path_enabled);
+            if (saved != null) self.sync_state.invalidateFreeSpace();
+            saved = null;
+            incomplete = null;
+            sm.applyManagementPreferences(update);
+            const freeze = sm.applyPreferenceImpact(affected);
             self.applyPreferences(el, update, transport);
-            return preference_response.respond(sm, allocator, update, "{\"status\":\"ok\"}", "application/json");
+            return preference_response.respondPolicy(sm, allocator, update, freeze, "{\"status\":\"ok\"}", "application/json");
         }
 
         fn applyPreferences(self: *const Self, el: anytype, update: PreferencesUpdate, transport: TransportDisposition) void {
@@ -1534,14 +1551,25 @@ pub fn ApiHandlerOf(comptime IO: type) type {
         /// Parse the category options that qBittorrent 5.3.2 documents
         /// (`download_path`, share-limit fields). `savePath` stays separate
         /// because create defaults it to "" while edit must preserve it.
-        fn parseCategoryOptions(params: *const Params) CategoryOptions {
+        fn parseCategoryOptions(params: *const Params) !CategoryOptions {
             var options: CategoryOptions = .{};
-            options.download_path = params.get("download_path");
-            if (params.get("ratio_limit")) |text| options.ratio_limit = parseRatioLimit(text) catch null;
-            options.seeding_time_limit = parseOptionalI64(params, "seeding_time_limit");
-            options.inactive_seeding_time_limit = parseOptionalI64(params, "inactive_seeding_time_limit");
-            if (params.get("share_limit_action")) |text| options.share_limit_action = ShareLimitAction.parse(text);
-            if (params.get("share_limits_mode")) |text| options.share_limits_mode = ShareLimitsMode.parse(text);
+            if (params.get("downloadPathEnabled")) |value| {
+                options.download_path = if (value.len == 0) .inherit else if (try parseBoolPreference(value))
+                    .{ .enabled = params.get("downloadPath") orelse "" }
+                else
+                    .disabled;
+            } else if (params.get("download_path")) |path| {
+                options.download_path = if (path.len == 0) .inherit else .{ .enabled = path };
+            }
+            if (params.get("ratioLimit") orelse params.get("ratio_limit")) |text| options.ratio_limit = parseRatioLimit(text) catch null;
+            options.seeding_time_limit = parseOptionalI64(params, "seedingTimeLimit") orelse parseOptionalI64(params, "seeding_time_limit");
+            options.inactive_seeding_time_limit = parseOptionalI64(params, "inactiveSeedingTimeLimit") orelse parseOptionalI64(params, "inactive_seeding_time_limit");
+            if (params.get("shareLimitAction") orelse params.get("share_limit_action")) |text| options.share_limit_action = ShareLimitAction.parse(text);
+            if (params.get("shareLimitsMode")) |text| {
+                const mode = ShareLimitsMode.parse(text);
+                if (mode == .alternate or !std.mem.eql(u8, mode.webapiName(), text)) return error.InvalidShareLimitsMode;
+                options.share_limits_mode = mode;
+            } else if (params.get("share_limits_mode")) |text| options.share_limits_mode = ShareLimitsMode.parse(text);
             return options;
         }
 
@@ -1551,18 +1579,16 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             if (name.len == 0) return .{ .status = 400, .body = "{\"error\":\"empty category\"}" };
             if (!isValidCategoryName(name)) return .{ .status = 409, .body = "{\"error\":\"invalid category name\"}" };
 
-            var options = parseCategoryOptions(params);
+            var options = parseCategoryOptions(params) catch |err| return errorResponse(allocator, 400, err);
             const save_path = params.get("savePath") orelse "";
             options.save_path = save_path;
 
             self.session_manager.mutex.lock();
             defer self.session_manager.mutex.unlock();
 
-            self.session_manager.category_store.create(name, options) catch |err| {
-                return errorResponse(allocator, 409, err);
+            self.session_manager.changeCategoryLocked(name, options, .create) catch |err| {
+                return errorResponse(allocator, if (err == error.PathOutsideAllowedRoots) 403 else 409, err);
             };
-
-            self.session_manager.saveShared(.{ .category_saved = .{ .name = name, .save_path = save_path } });
 
             // qBittorrent 5.3.2 answers with 200 and an empty text body.
             return .{ .body = "", .content_type = "text/plain" };
@@ -1580,21 +1606,8 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             while (iter.next()) |raw_name| {
                 const name = std.mem.trim(u8, raw_name, " \r");
                 if (name.len == 0) continue;
-                self.session_manager.category_store.remove(name);
-
-                self.session_manager.saveShared(.{ .category_removed = name });
-
-                // Clear category from any torrents that had it
-                var sess_iter = self.session_manager.sessions.iterator();
-                while (sess_iter.next()) |entry| {
-                    const session = entry.value_ptr.*;
-                    if (session.category) |cat| {
-                        if (std.mem.eql(u8, cat, name)) {
-                            self.session_manager.allocator.free(cat);
-                            session.category = null;
-                        }
-                    }
-                }
+                self.session_manager.changeCategoryLocked(name, .{}, .remove) catch |err|
+                    return .{ .status = if (err == error.PathOutsideAllowedRoots) 403 else 409, .body = "{\"error\":\"cannot remove category\"}" };
             }
 
             return .{ .body = "{\"status\":\"ok\"}" };
@@ -1608,19 +1621,15 @@ pub fn ApiHandlerOf(comptime IO: type) type {
 
             // `savePath` is optional in qBittorrent 5.3.2; when it is left out
             // the existing path is kept.
-            var options = parseCategoryOptions(params);
+            var options = parseCategoryOptions(params) catch |err| return errorResponse(allocator, 400, err);
             options.save_path = params.get("savePath");
 
             self.session_manager.mutex.lock();
             defer self.session_manager.mutex.unlock();
 
-            self.session_manager.category_store.edit(name, options) catch |err| {
-                return errorResponse(allocator, if (err == error.CategoryNotFound) 404 else 409, err);
+            self.session_manager.changeCategoryLocked(name, options, .edit) catch |err| {
+                return errorResponse(allocator, if (err == error.CategoryNotFound) 404 else if (err == error.PathOutsideAllowedRoots) 403 else 409, err);
             };
-
-            if (options.save_path) |save_path| {
-                self.session_manager.saveShared(.{ .category_saved = .{ .name = name, .save_path = save_path } });
-            }
 
             // qBittorrent 5.3.2 answers with 200 and an empty text body.
             return .{ .body = "", .content_type = "text/plain" };
@@ -2039,24 +2048,6 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             return .{ .body = "Ok.", .content_type = "text/plain" };
         }
 
-        /// POST /api/v2/torrents/setAutoManagement: turning it on is 501.
-        ///
-        /// qBittorrent's "automatic torrent management" moves completed downloads
-        /// to category-specific directories and applies category-level save paths
-        /// automatically. Implementing this requires:
-        ///   - Per-category save path configuration with persistence
-        ///   - A post-completion hook that renames/moves files (io_uring)
-        ///   - Updating PieceStore file mappings after the move
-        /// Varuna does not have an auto-management layer. Use `setLocation` to
-        /// move torrents manually, or automate via `varuna-ctl` scripts.
-        fn handleTorrentsSetAutoManagement(params: *const Params) server.Response {
-            _ = requireHashes(params) orelse return missing("hashes");
-            const enable = params.get("enable") orelse return missing("enable");
-            // It is always off, so there is nothing to do.
-            if (!parseBoolLoose(enable)) return .{ .body = "{\"status\":\"ok\"}" };
-            return .{ .status = 501, .body = "{\"error\":\"not implemented: automatic torrent management is not supported. Use setLocation to move torrents manually.\"}" };
-        }
-
         fn handleTorrentsSetForceStart(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
             const value = params.get("value") orelse return missing("value");
             return self.applyToTorrents(allocator, params, SessionManager.setForceStart, .{parseBoolLoose(value)});
@@ -2241,6 +2232,9 @@ const PreferencesResponse = struct {
     max_seeding_time_enabled: bool,
     max_seeding_time: i64,
     auto_tmm_enabled: bool = false,
+    torrent_changed_tmm_enabled: bool = true,
+    save_path_changed_tmm_enabled: bool = false,
+    category_changed_tmm_enabled: bool = false,
     save_resume_data_interval: u8 = 60,
     start_paused_enabled: bool = false,
     add_stopped_enabled: bool = false,

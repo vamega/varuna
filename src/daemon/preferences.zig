@@ -54,6 +54,10 @@ pub const Update = struct {
     encryption: ?u8 = null,
     temp_path: ?[]const u8 = null,
     temp_path_enabled: ?bool = null,
+    auto_tmm_enabled: ?bool = null,
+    torrent_changed_tmm_enabled: ?bool = null,
+    save_path_changed_tmm_enabled: ?bool = null,
+    category_changed_tmm_enabled: ?bool = null,
 
     pub fn fields(self: Update) Fields {
         var result: Fields = .empty;

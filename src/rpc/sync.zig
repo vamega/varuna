@@ -337,12 +337,15 @@ pub fn SyncWalk(comptime Manager: type) type {
             try json.beginObject();
             var category_iter = categories.valueIterator();
             while (category_iter.next()) |category| {
-                if (!self.isNew((try self.state.categories.note(gpa, category.name, std.hash.Wyhash.hash(0, category.save_path), rid)).rid)) continue;
+                var signature = std.hash.Wyhash.init(0);
+                std.hash.autoHashStrat(&signature, .{
+                    category.save_path,          category.download_path,               @as(u64, @bitCast(category.ratio_limit)),
+                    category.seeding_time_limit, category.inactive_seeding_time_limit, category.share_limit_action,
+                    category.share_limits_mode,
+                }, .DeepRecursive);
+                if (!self.isNew((try self.state.categories.note(gpa, category.name, signature.final(), rid)).rid)) continue;
                 try json_body.text(category.name).writeField(json);
-                try json.write(.{
-                    .name = json_body.text(category.name),
-                    .savePath = json_body.text(category.save_path),
-                });
+                try json.write(category.json());
             }
             try json.endObject();
             try self.writeRemoved("categories", categories);
@@ -907,6 +910,13 @@ test "maindata sends what was added, changed and removed" {
     try std.testing.expectEqual(0, same.categories.map.count());
     try std.testing.expectEqual(0, same.trackers.map.count());
     try std.testing.expectEqual(0, same.tags.len);
+
+    two.auto_tmm = true;
+    manager.stats = &.{ one, two };
+    try manager.category_store.edit("tv", .{ .download_path = .disabled });
+    const management = try Sync.get(&state, &manager, a, same.rid);
+    try std.testing.expect(management.torrents.map.contains(&two.info_hash_hex));
+    try std.testing.expect(management.categories.map.contains("tv"));
 
     two.name = "renamed";
     two.trackers = &.{"http://a"};

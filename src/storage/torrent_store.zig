@@ -29,6 +29,7 @@ const log = @import("logging").scoped(.torrent_store);
 /// What the user wants. A torrent that waits in the queue is `running`, and so
 /// is one that an error stopped; see `Torrent.error_message`.
 pub const RunState = enum(u8) { stopped = 0, running = 1, forced = 2 };
+pub const MovePurpose = enum(u8) { move_to_final = 0, move_between_staging_roots = 1 };
 
 pub const Source = union(enum) {
     /// The bytes of the .torrent file.
@@ -59,6 +60,8 @@ pub const Torrent = struct {
     /// Set while the files move there. Some files may be there already, and
     /// `save_path` still names the old place. Repeating the move completes it.
     move_target: []const u8 = "",
+    move_purpose: MovePurpose = .move_to_final,
+    auto_tmm: bool = false,
     /// The error that stopped the torrent.
     error_message: []const u8 = "",
     /// The finished pieces in the resume DB cannot be trusted: the storage may
@@ -118,6 +121,8 @@ pub const Patch = struct {
     download_path: ?[]const u8 = null,
     final_path: ?[]const u8 = null,
     move_target: ?[]const u8 = null,
+    move_purpose: ?MovePurpose = null,
+    auto_tmm: ?bool = null,
     run_state: ?RunState = null,
     error_message: ?[]const u8 = null,
     needs_recheck: ?bool = null,
@@ -156,6 +161,7 @@ const columns = [_][:0]const u8{
     "sequential_download", "first_last_piece_prio", "super_seeding",         "file_priorities",
     "seeding_time",        "active_time",           "inactive_seeding_time", "last_activity",
     "dht_searched_on",     "unchecked_pieces",      "download_path",         "final_path",
+    "auto_tmm",            "move_purpose",
 };
 
 fn isBlob(comptime column: []const u8) bool {
@@ -192,6 +198,8 @@ pub const Change = union(enum) {
     category_saved: state_db.SavedCategory,
     /// Also takes it from all torrents.
     category_removed: []const u8,
+    /// One writer ticket even when a rejected batch is retried individually.
+    category_policy: struct { name: []const u8, replacement: ?state_db.SavedCategory, freeze: []const InfoHash },
     tag_saved: []const u8,
     /// Also takes it from all torrents.
     tag_removed: []const u8,
@@ -221,6 +229,7 @@ pub const Change = union(enum) {
     };
     pub const Preferences = struct {
         rows: []const preferences.Row,
+        freeze: []const InfoHash = &.{},
         bans: ?Bans = null,
     };
 };
@@ -547,7 +556,7 @@ pub const TorrentStore = struct {
                 1 => true,
                 else => self.damaged(field),
             },
-            RunState => std.enums.fromInt(RunState, rows.int(index)) orelse self.damaged(field),
+            RunState, MovePurpose => std.enums.fromInt(T, rows.int(index)) orelse self.damaged(field),
             ShareLimitAction => std.enums.fromInt(ShareLimitAction, rows.int(index)) orelse self.damaged(field),
             i64, u64, u32 => std.math.cast(T, rows.int(index)) orelse self.damaged(field),
             else => comptime unreachable,
@@ -653,7 +662,24 @@ pub const TorrentStore = struct {
             .suspect_added => |s| try self.run(.add_suspect, .{ s.info_hash, Text{ .bytes = s.path }, Text{ .bytes = s.boot_id } }),
             .suspect_removed => |s| try self.run(.delete_suspect, .{ s.info_hash, Text{ .bytes = s.path } }),
             .suspects_of_other_boots_removed => |boot_id| try self.run(.delete_old_suspects, .{Text{ .bytes = boot_id }}),
-            .category_saved => |c| try self.run(.save_category, .{ Text{ .bytes = c.name }, Text{ .bytes = c.save_path } }),
+            .category_policy => |policy| {
+                if (policy.replacement) |c|
+                    try self.applyOne(.{ .category_saved = c })
+                else
+                    try self.applyOne(.{ .category_removed = policy.name });
+                for (policy.freeze) |hash| try self.run(.freeze, .{hash});
+            },
+            .category_saved => |c| try self.run(.save_category, .{
+                Text{ .bytes = c.name },                                                           Text{ .bytes = c.save_path },
+                @as(i64, switch (c.download_path) {
+                    .inherit => 0,
+                    .disabled => 1,
+                    .enabled => 2,
+                }),
+                Text{ .bytes = if (c.download_path == .enabled) c.download_path.enabled else "" }, c.ratio_limit,
+                c.seeding_time_limit,                                                              c.inactive_seeding_time_limit,
+                c.share_limit_action,                                                              @as(i64, @backingInt(c.share_limits_mode)),
+            }),
             .category_removed => |name| {
                 try self.run(.remove_category, .{Text{ .bytes = name }});
                 try self.run(.clear_category, .{Text{ .bytes = name }});
@@ -668,6 +694,7 @@ pub const TorrentStore = struct {
             .preferences => |patch| {
                 for (patch.rows) |row| try self.run(.save_preference, .{ Text{ .bytes = row.key }, Blob{ .bytes = row.json } });
                 if (patch.bans) |bans| try self.replaceBans(bans);
+                for (patch.freeze) |hash| try self.run(.freeze, .{hash});
             },
         }
     }
@@ -858,7 +885,7 @@ fn bind(stmt: *sqlite.Stmt, index: c_int, value: anytype) sqlite.Error!void {
         Blob => sqlite.sqlite3_bind_blob(stmt, index, value.bytes.ptr, try length(value.bytes), sqlite.SQLITE_TRANSIENT),
         f64 => sqlite.sqlite3_bind_double(stmt, index, value),
         bool => sqlite.sqlite3_bind_int(stmt, index, @intFromBool(value)),
-        RunState => sqlite.sqlite3_bind_int(stmt, index, @backingInt(value)),
+        RunState, MovePurpose => sqlite.sqlite3_bind_int(stmt, index, @backingInt(value)),
         ShareLimitAction => sqlite.sqlite3_bind_int(stmt, index, @backingInt(value)),
         // SQLite has no unsigned type. No limit or total comes near the end.
         i64, u64 => sqlite.sqlite3_bind_int64(stmt, index, std.math.cast(i64, value) orelse std.math.maxInt(i64)),
@@ -956,6 +983,7 @@ const Query = enum {
     delete_trackers,
     delete_queue_position,
     save_category,
+    freeze,
     remove_category,
     clear_category,
     save_tag,
@@ -1008,7 +1036,8 @@ const Query = enum {
                 "inactive_seeding_time_limit = COALESCE(?5, inactive_seeding_time_limit), " ++
                 "share_limit_action = COALESCE(?6, share_limit_action)",
             .add_tracker => "INSERT OR REPLACE INTO tracker_overrides (info_hash, url, tier, action, orig_url) VALUES (?1, ?2, ?3, ?4, ?5)",
-            .save_category => "INSERT OR REPLACE INTO categories (name, save_path) VALUES (?1, ?2)",
+            .freeze => "UPDATE torrents SET auto_tmm = 0 WHERE info_hash = ?1",
+            .save_category => "INSERT OR REPLACE INTO categories (name, save_path, download_path_mode, download_path, ratio_limit, seeding_time_limit, inactive_seeding_time_limit, share_limit_action, share_limits_mode) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             .remove_category => "DELETE FROM categories WHERE name = ?1",
             .clear_category => "DELETE FROM torrent_categories WHERE category = ?1",
             .save_tag => "INSERT OR IGNORE INTO global_tags (name) VALUES (?1)",

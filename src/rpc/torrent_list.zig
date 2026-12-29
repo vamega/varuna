@@ -654,7 +654,6 @@ const SortKey = enum {
     time_active,
     reannounce,
     reannounce_in,
-    // The same for every torrent in varuna.
     auto_tmm,
     download_path,
     seen_complete,
@@ -669,6 +668,7 @@ fn sortListKey(key: SortKey, fields: ListFields, allocator: std.mem.Allocator) !
         // Copy text that can change or be freed before the sort finishes.
         .name => .{ .text = try allocator.dupe(u8, fields.name) },
         .category => .{ .text = try allocator.dupe(u8, fields.category) },
+        .auto_tmm => .{ .number = toF64(@intFromBool(fields.auto_tmm)) },
         .tags => .{ .text = try allocator.dupe(u8, fields.tags) },
         .state => .{ .text = compat.torrentStateString(fields) },
         .total_size => .{ .number = toF64(fields.total_size) },
@@ -687,6 +687,7 @@ fn sortText(key: SortKey, stat: *const Stats) ?[]const u8 {
     return switch (key) {
         .infohash_v2 => if (stat.info_hash_v2) |*hash| hash else "",
         .save_path => stat.save_path,
+        .download_path => stat.download_path,
         .content_path => stat.content_name,
         .root_path => stat.root_name,
         .tracker => if (stat.trackers.len > 0) stat.trackers[0] else "",

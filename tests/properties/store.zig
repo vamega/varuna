@@ -148,7 +148,7 @@ const AnyChange = struct {
             .suspects_of_other_boots_removed => return .{ .suspects_of_other_boots_removed = try tc.draw(gen.sampledFrom([]const u8, &.{ "a", "b" })) },
             .category_removed => return .{ .category_removed = try tc.draw(Name{}) },
             .tag_removed => return .{ .tag_removed = try tc.draw(Name{}) },
-            .category_saved, .tag_saved, .bans, .ban_added, .preferences => unreachable,
+            .category_saved, .category_policy, .tag_saved, .bans, .ban_added, .preferences => unreachable,
         }
     }
 
@@ -275,7 +275,7 @@ const Model = struct {
                 }
                 entry.torrent.tags = tags[0..kept];
             },
-            .category_saved, .tag_saved, .bans, .ban_added, .preferences => unreachable,
+            .category_saved, .category_policy, .tag_saved, .bans, .ban_added, .preferences => unreachable,
         }
     }
 

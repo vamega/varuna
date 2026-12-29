@@ -10,7 +10,11 @@ const log = @import("logging").scoped(.preferences);
 const not_saved: server.Response = .{ .status = 503, .body = "{\"error\":\"Preferences took effect but could not be saved\"}" };
 
 pub fn respond(manager: anytype, allocator: std.mem.Allocator, update: preferences.Update, body: []const u8, content_type: []const u8) server.Response {
-    const ticket = manager.savePreferences(update) catch |err| {
+    return respondPolicy(manager, allocator, update, &.{}, body, content_type);
+}
+
+pub fn respondPolicy(manager: anytype, allocator: std.mem.Allocator, update: preferences.Update, freeze: []const [20]u8, body: []const u8, content_type: []const u8) server.Response {
+    const ticket = manager.savePreferencePolicy(update, freeze) catch |err| {
         log.warn("preferences took effect but could not be saved", .{ .reason = err });
         return not_saved;
     } orelse return .{ .body = body, .content_type = content_type };

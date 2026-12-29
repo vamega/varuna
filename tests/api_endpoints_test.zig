@@ -244,11 +244,12 @@ test "torrents/toggleSequentialDownload requires hashes" {
     try std.testing.expectEqual(@as(u16, 400), resp.status);
 }
 
-test "torrents/setAutoManagement returns 501 Not Implemented" {
+test "torrents/setAutoManagement skips unknown hashes and requires enable" {
     var ctx = TestCtx.init();
     defer ctx.deinit();
     const resp = ctx.handle("POST", "/api/v2/torrents/setAutoManagement", "hashes=abc&enable=true");
-    try std.testing.expectEqual(@as(u16, 501), resp.status);
+    try std.testing.expectEqual(@as(u16, 200), resp.status);
+    try std.testing.expectEqual(@as(u16, 400), ctx.handle("POST", "/api/v2/torrents/setAutoManagement", "hashes=all").status);
 }
 
 test "a GET cannot change torrents" {

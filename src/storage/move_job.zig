@@ -238,6 +238,8 @@ pub const MoveJob = struct {
     // ── Error storage (lazy; only populated on failure) ───
     error_mutex: sync.Mutex = .{},
     error_message: ?[]u8 = null,
+    /// Set by the session manager for bounded policy relocations only.
+    policy_move: bool = false,
     collision: std.atomic.Value(bool) = .init(false),
 
     runner: Runner = .none,

@@ -72,6 +72,7 @@ pub const peers =
 
 const server_preferences =
     \\{"save_path":"/srv/torrents","temp_path":"/srv/incomplete","temp_path_enabled":true,"piece_cache_enabled":1,
+    \\"auto_tmm_enabled":false,"torrent_changed_tmm_enabled":true,"category_changed_tmm_enabled":false,"save_path_changed_tmm_enabled":false,
     \\"dl_limit":20971520,"up_limit":0,"web_seed_max_request_bytes":16777216,
     \\"queueing_enabled":true,"max_active_downloads":5,"max_active_uploads":-1,"max_active_torrents":-1,
     \\"max_ratio_enabled":false,"max_ratio":2.5,"max_ratio_act":0,"max_seeding_time_enabled":true,"max_seeding_time":720,

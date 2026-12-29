@@ -164,6 +164,121 @@ fn hasWarning(ctx: *TestCtx, code: []const u8) !bool {
 
 // ── Runtime warnings ─────────────────────────────────────────
 
+test "AutoTMM freezes shared source and destination conflicts with a clearable warning" {
+    for ([_][]const u8{ "/data", "/other" }) |occupied| {
+        var ctx = try TestCtx.init();
+        defer ctx.deinit();
+        const files = &[_]TestFile{.{ .path = "episode", .size = 15 }};
+        const hash = try ctx.insertTorrent("tv", files, "/data", 1);
+        const peer = try ctx.insertTorrent("tv", files, occupied, 2);
+        const session = ctx.sm.sessions.get(&hash).?;
+        session.files_created = true;
+        session.auto_tmm = true;
+        try ctx.sm.category_store.create("Shows", .{ .save_path = "/other" });
+        try ctx.sm.setTorrentCategory(&hash, "Shows");
+        ctx.sm.tickMoveJobs();
+        try std.testing.expect(!session.auto_tmm);
+        try std.testing.expectEqualStrings("/data", session.save_path);
+        try expectWarning(&ctx, "autotmm_placement_frozen");
+        const query = try std.fmt.allocPrint(ctx.allocator, "/api/v2/torrents/info?hashes={s}", .{hash});
+        defer ctx.allocator.free(query);
+        const response = ctx.handle("GET", query, "");
+        defer freeBody(response);
+        try std.testing.expect(std.mem.indexOf(u8, response.body, "\"auto_tmm\":false") != null);
+        try std.testing.expect(std.mem.indexOf(u8, response.body, "\"content_path\":\"/data/tv") != null);
+        const body = try std.fmt.allocPrint(ctx.allocator, "hashes={s}&enable=true", .{hash});
+        defer ctx.allocator.free(body);
+        const denied = ctx.handle("POST", "/api/v2/torrents/setAutoManagement", body);
+        defer freeBody(denied);
+        try std.testing.expectEqual(409, denied.status);
+        try ctx.sm.removeTorrent(&peer);
+        try ctx.sm.setAutoManagement(&hash, true);
+        try std.testing.expect(!try hasWarning(&ctx, "autotmm_placement_frozen"));
+    }
+}
+
+test "AutoTMM bulk parent edits coalesce with at most two active moves" {
+    var ctx = try TestCtx.init();
+    defer ctx.deinit();
+    try ctx.sm.category_store.create("TV", .{});
+    try ctx.sm.category_store.create("TV/HD", .{});
+    ctx.sm.category_changed_tmm_enabled = true;
+    for (0..24) |i| {
+        var buf: [16]u8 = undefined;
+        const name = try std.fmt.bufPrint(&buf, "show{d}", .{i});
+        const hash = try ctx.insertTorrent(name, &.{.{ .path = "episode", .size = 15 }}, "/data/TV/HD", 1);
+        const session = ctx.sm.sessions.get(&hash).?;
+        try ctx.sm.setTorrentCategory(&hash, "TV/HD");
+        session.files_created = true;
+        session.auto_tmm = true;
+    }
+    try ctx.sm.changeCategoryLocked("TV", .{ .save_path = "/one" }, .edit);
+    try ctx.sm.changeCategoryLocked("TV", .{ .save_path = "/two" }, .edit);
+    try std.testing.expectEqual(24, ctx.sm.placement_count);
+    ctx.sm.tickMoveJobs();
+    try std.testing.expectEqual(2, ctx.sm.torrent_move_jobs.count());
+    try std.testing.expectEqual(22, ctx.sm.placement_count);
+    var jobs = ctx.sm.move_jobs.valueIterator();
+    while (jobs.next()) |job| try std.testing.expectEqualStrings("/two/HD", job.*.dst_root);
+}
+
+test "AutoTMM switches control reassignment, removal and changes to inherited defaults" {
+    var ctx = try TestCtx.init();
+    defer ctx.deinit();
+    const hash = try ctx.insertTorrent("tv", &.{.{ .path = "episode", .size = 15 }}, "/data", 1);
+    const session = ctx.sm.sessions.get(&hash).?;
+    try ctx.sm.changeCategoryLocked("TV", .{ .save_path = "/series" }, .create);
+    try ctx.sm.setAutoManagement(&hash, true);
+    ctx.sm.torrent_changed_tmm_enabled = false;
+    try ctx.sm.setTorrentCategory(&hash, "TV");
+    ctx.sm.tickMoveJobs();
+    try std.testing.expect(!session.auto_tmm);
+    try std.testing.expectEqualStrings("/data", session.save_path);
+    try ctx.sm.setAutoManagement(&hash, true);
+    ctx.sm.tickMoveJobs();
+    try std.testing.expectEqualStrings("/series", session.save_path);
+    const changed = ctx.handle("POST", "/api/v2/app/setPreferences", "json={\"save_path\":\"/other\"}");
+    defer freeBody(changed);
+    try std.testing.expectEqual(200, changed.status);
+    try std.testing.expect(session.auto_tmm);
+    ctx.sm.category_changed_tmm_enabled = true;
+    try ctx.sm.changeCategoryLocked("TV", .{}, .remove);
+    ctx.sm.tickMoveJobs();
+    try std.testing.expect(session.auto_tmm and session.category == null);
+    try std.testing.expectEqualStrings("/other", session.save_path);
+    const follow = ctx.handle("POST", "/api/v2/app/setPreferences", "json={\"save_path\":\"/new\",\"save_path_changed_tmm_enabled\":true}");
+    defer freeBody(follow);
+    try std.testing.expectEqual(200, follow.status);
+    ctx.sm.tickMoveJobs();
+    try std.testing.expect(session.auto_tmm);
+    try std.testing.expectEqualStrings("/new", session.save_path);
+    try ctx.sm.setLocation(&hash, "/new");
+    try std.testing.expect(!session.auto_tmm);
+}
+
+test "AutoTMM add uses the category before storage and validates derived paths" {
+    var ctx = try TestCtx.init();
+    defer ctx.deinit();
+    ctx.sm.auto_tmm_enabled = true;
+    ctx.sm.roots = .{ .entries = &.{.{ .path = "/data", .fd = 1 }} };
+    const outside = ctx.handle("POST", "/api/v2/torrents/createCategory", "category=TV&savePath=/outside");
+    defer freeBody(outside);
+    try std.testing.expectEqual(403, outside.status);
+    try std.testing.expect(ctx.sm.category_store.get("TV") == null);
+    const result = ctx.handle("POST", "/api/v2/torrents/add", "category=TV&stopped=true&useDownloadPath=false&urls=magnet:?xt=urn:btih:0123456789012345678901234567890123456789");
+    defer freeBody(result);
+    try std.testing.expectEqual(200, result.status);
+    const session = ctx.sm.sessions.get("0123456789012345678901234567890123456789").?;
+    try std.testing.expect(session.auto_tmm);
+    try std.testing.expectEqualStrings("/data/TV", session.save_path);
+    ctx.sm.roots = .{};
+    const update = ctx.handle("POST", "/api/v2/app/setPreferences", "json={\"save_path\":\"/data/moved\"}");
+    defer freeBody(update);
+    try std.testing.expectEqual(200, update.status);
+    try std.testing.expect(!session.auto_tmm);
+    try std.testing.expectEqualStrings("/data/TV", session.save_path);
+}
+
 test "runtime warnings are healthy by default, authenticated and read-only" {
     var ctx = try TestCtx.init();
     defer ctx.deinit();

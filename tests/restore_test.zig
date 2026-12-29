@@ -602,6 +602,118 @@ test "an incomplete download completion move preserves a conflicting file and ca
     try testing.expectEqual(files_per_torrent, try content.countFiles(world.tmp.dir, "new"));
 }
 
+test "AutoTMM places before first open and recovers a split staging move with its final path" {
+    var world = try World.init();
+    defer world.deinit();
+    const content = try Content.init(world.arena.allocator(), "staged");
+    var daemon = try Daemon.start(&world);
+    daemon.sm.category_changed_tmm_enabled = true;
+    try daemon.sm.changeCategoryLocked("TV", .{ .save_path = world.path("final"), .download_path = .{ .enabled = world.path("first") } }, .create);
+    _ = try daemon.sm.addTorrent(content.metainfo, world.path("ignored"), .{ .auto_tmm = true, .category = "TV" });
+    try daemon.settle();
+    try testing.expect(world.exists("first/staged/0"));
+    try testing.expect(!world.exists("ignored/staged/0"));
+    try daemon.sm.changeCategoryLocked("TV", .{ .save_path = world.path("finished") }, .edit);
+    try daemon.settle();
+    try testing.expectEqualStrings(world.path("finished"), (try world.saved(content.info_hash)).final_path);
+    try testing.expectEqual(1, daemon.sm.next_move_job_id);
+    try daemon.sm.changeCategoryLocked("TV", .{ .download_path = .{ .enabled = world.path("second") } }, .edit);
+    const start = nowMs();
+    while (!world.exists("second/staged/0") and nowMs() - start < Daemon.patience_ms) try daemon.pass();
+    try testing.expect(world.exists("second/staged/0") and world.exists("first/staged/2"));
+    daemon.kill();
+    const pending = try world.saved(content.info_hash);
+    try testing.expect(pending.auto_tmm and pending.move_purpose == .move_between_staging_roots);
+    try testing.expectEqualStrings(world.path("second"), pending.move_target);
+    daemon = try Daemon.start(&world);
+    defer daemon.stop();
+    try daemon.settle();
+    const saved = try world.saved(content.info_hash);
+    try testing.expectEqualStrings(world.path("second"), saved.save_path);
+    try testing.expectEqualStrings(saved.save_path, saved.download_path);
+    try testing.expectEqualStrings(world.path("finished"), saved.final_path);
+    try testing.expect(saved.move_target.len == 0 and saved.move_purpose == .move_to_final);
+    try testing.expect(world.exists("second/staged/2"));
+    try daemon.sm.changeCategoryLocked("TV", .{ .save_path = world.path("unwanted") }, .edit);
+    try daemon.settle();
+    const frozen = try world.saved(content.info_hash);
+    try testing.expect(!frozen.auto_tmm);
+    try testing.expectEqualStrings(world.path("finished"), frozen.final_path);
+}
+
+test "AutoTMM checks a new final destination after an in-flight staging move" {
+    var world = try World.init();
+    defer world.deinit();
+    const content = try Content.init(world.arena.allocator(), "episode");
+    const other = try Content.initVariant(world.arena.allocator(), "episode", "6:source1:x");
+    const daemon = try Daemon.start(&world);
+    defer daemon.stop();
+    daemon.sm.category_changed_tmm_enabled = true;
+    try daemon.sm.changeCategoryLocked("TV", .{ .save_path = world.path("final"), .download_path = .{ .enabled = world.path("first") } }, .create);
+    _ = try daemon.sm.addTorrent(content.metainfo, world.path("ignored"), .{ .auto_tmm = true, .category = "TV" });
+    _ = try daemon.sm.addTorrent(other.metainfo, world.path("occupied"), .{});
+    try daemon.settle();
+    try daemon.sm.changeCategoryLocked("TV", .{ .download_path = .{ .enabled = world.path("second") } }, .edit);
+    daemon.sm.tickMoveJobs();
+    try testing.expectEqual(1, daemon.sm.torrent_move_jobs.count());
+    try daemon.sm.changeCategoryLocked("TV", .{ .save_path = world.path("occupied") }, .edit);
+    try daemon.settle();
+    const saved = try world.saved(content.info_hash);
+    try testing.expectEqualStrings(world.path("second"), saved.save_path);
+    try testing.expectEqualStrings(world.path("final"), saved.final_path);
+    try testing.expect(!saved.auto_tmm and daemon.sm.frozenCount() == 1);
+}
+
+test "AutoTMM restart freezes a missing category before starting files" {
+    var world = try World.init();
+    defer world.deinit();
+    const content = try Content.init(world.arena.allocator(), "missing");
+    {
+        const daemon = try Daemon.start(&world);
+        defer daemon.stop();
+        daemon.sm.default_save_path = world.root;
+        _ = try daemon.sm.addTorrent(content.metainfo, world.path("ignored"), .{ .auto_tmm = true, .category = "TV" });
+        try daemon.settle();
+        try testing.expect(world.exists("TV/missing/0"));
+        try testing.expect(!world.exists("ignored/missing/0"));
+    }
+    try world.sql("DELETE FROM categories");
+    const daemon = try Daemon.start(&world);
+    defer daemon.stop();
+    try daemon.settle();
+    try testing.expectEqual(1, daemon.sm.frozenCount());
+    const saved = try world.saved(content.info_hash);
+    try testing.expect(!saved.auto_tmm and saved.category.len == 0);
+    try testing.expectEqualStrings(world.path("TV"), saved.save_path);
+}
+
+test "AutoTMM destination collision preserves seed data and persists the freeze" {
+    var world = try World.init();
+    defer world.deinit();
+    const content = try Content.init(world.arena.allocator(), "collision");
+    const daemon = try Daemon.start(&world);
+    defer daemon.stop();
+    try daemon.sm.changeCategoryLocked("Films", .{ .save_path = world.path("old") }, .create);
+    try content.write(world.tmp.dir, "old");
+    _ = try daemon.sm.addTorrent(content.metainfo, world.path("ignored"), .{ .category = "Films", .auto_tmm = true });
+    try daemon.settle();
+    try world.tmp.dir.makePath("new/collision");
+    try world.tmp.dir.writeFile(.{ .sub_path = "new/collision/1", .data = "unrelated" });
+    daemon.sm.category_changed_tmm_enabled = true;
+    try daemon.sm.changeCategoryLocked("Films", .{ .save_path = world.path("new") }, .edit);
+    try daemon.settle();
+    const frozen = try world.saved(content.info_hash);
+    try testing.expect(!frozen.auto_tmm and frozen.move_target.len == 0);
+    try testing.expectEqualStrings(world.path("old"), frozen.save_path);
+    try testing.expectEqual(1, daemon.sm.frozenCount());
+    try testing.expectEqual(files_per_torrent, try content.countFiles(world.tmp.dir, "old"));
+    try world.tmp.dir.deleteFile("new/collision/1");
+    try daemon.sm.setAutoManagement(&content.hex, true);
+    try daemon.settle();
+    try testing.expectEqual(0, daemon.sm.frozenCount());
+    try testing.expectEqual(files_per_torrent, try content.countFiles(world.tmp.dir, "new"));
+}
+
 test "an incomplete download completion move resumes after a crash between files" {
     var world = try World.init();
     defer world.deinit();
@@ -3346,7 +3458,7 @@ test "categories and tags that cannot be read stop the start and stay on the tor
     daemon.stop();
 
     for ([_][3][:0]const u8{
-        .{ "categories", "name, save_path", "'x', abs(-9223372036854775807 - 1)" },
+        .{ "categories", "name, save_path, download_path_mode, download_path, ratio_limit, seeding_time_limit, inactive_seeding_time_limit, share_limit_action, share_limits_mode", "'x', abs(-9223372036854775807 - 1), 0, '', -2, -2, -2, 0, 0" },
         .{ "global_tags", "name", "abs(-9223372036854775807 - 1)" },
         .{ "banned_ips", "address, source, reason, created_at", "'x', 0, '', abs(-9223372036854775807 - 1)" },
         .{ "banned_ranges", "start_addr, end_addr, source, id, created_at", "'x', 'x', 0, 0, abs(-9223372036854775807 - 1)" },

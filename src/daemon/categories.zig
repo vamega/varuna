@@ -6,8 +6,12 @@ const ShareLimitAction = @import("../share_limit_action.zig").ShareLimitAction;
 pub const ShareLimitsMode = enum {
     default,
     alternate,
+    match_all,
+    match_any,
 
     pub fn parse(text: []const u8) ShareLimitsMode {
+        if (std.mem.eql(u8, text, "MatchAll")) return .match_all;
+        if (std.mem.eql(u8, text, "MatchAny")) return .match_any;
         return if (std.mem.eql(u8, text, "Alternate")) .alternate else .default;
     }
 
@@ -15,7 +19,23 @@ pub const ShareLimitsMode = enum {
         return switch (self) {
             .default => "Default",
             .alternate => "Alternate",
+            .match_all => "MatchAll",
+            .match_any => "MatchAny",
         };
+    }
+};
+
+pub const DownloadPath = union(enum) {
+    inherit,
+    disabled,
+    enabled: []const u8,
+
+    pub fn jsonStringify(self: DownloadPath, writer: anytype) !void {
+        switch (self) {
+            .inherit => try writer.write(null),
+            .disabled => try writer.write(false),
+            .enabled => |path| try writer.write(json_body.text(path)),
+        }
     }
 };
 
@@ -24,7 +44,7 @@ pub const ShareLimitsMode = enum {
 /// request: what is left out keeps its previous value.
 pub const Options = struct {
     save_path: ?[]const u8 = null,
-    download_path: ?[]const u8 = null,
+    download_path: ?DownloadPath = null,
     ratio_limit: ?f64 = null,
     seeding_time_limit: ?i64 = null,
     inactive_seeding_time_limit: ?i64 = null,
@@ -48,12 +68,31 @@ pub const defaults = Options{
 pub const Category = struct {
     name: []const u8,
     save_path: []const u8,
-    download_path: ?[]const u8 = null,
+    download_path: DownloadPath = .inherit,
     ratio_limit: f64 = -2,
     seeding_time_limit: i64 = -2,
     inactive_seeding_time_limit: i64 = -2,
     share_limit_action: ShareLimitAction = .default,
     share_limits_mode: ShareLimitsMode = .default,
+
+    pub fn options(self: Category) Options {
+        var result: Options = .{};
+        inline for (comptime std.meta.fieldNames(Options)) |field| @field(result, field) = @field(self, field);
+        return result;
+    }
+
+    pub fn json(self: Category) CategoryJson {
+        return .{
+            .name = json_body.text(self.name),
+            .savePath = json_body.text(self.save_path),
+            .download_path = self.download_path,
+            .ratio_limit = self.ratio_limit,
+            .seeding_time_limit = self.seeding_time_limit,
+            .inactive_seeding_time_limit = self.inactive_seeding_time_limit,
+            .share_limit_action = self.share_limit_action.webapiName(),
+            .share_limits_mode = self.share_limits_mode.webapiName(),
+        };
+    }
 };
 
 /// qBittorrent's rule: `/` separates a category from its subcategory. Varuna
@@ -100,12 +139,12 @@ pub const CategoryStore = struct {
     fn freeCategory(self: *CategoryStore, category: Category) void {
         self.allocator.free(category.name);
         self.allocator.free(category.save_path);
-        if (category.download_path) |path| self.allocator.free(path);
+        if (category.download_path == .enabled) self.allocator.free(category.download_path.enabled);
     }
 
     /// Create a new category. Returns error if it already exists.
     pub fn create(self: *CategoryStore, name: []const u8, options: Options) !void {
-        if (name.len == 0) return error.InvalidCategoryName;
+        if (!isValidName(name)) return error.InvalidCategoryName;
         if (self.categories.contains(name)) return error.CategoryAlreadyExists;
 
         const owned_name = try self.allocator.dupe(u8, name);
@@ -114,7 +153,7 @@ pub const CategoryStore = struct {
         errdefer self.allocator.free(owned_path);
         var category: Category = .{ .name = owned_name, .save_path = owned_path };
         try self.applyOptions(&category, options);
-
+        errdefer if (category.download_path == .enabled) self.allocator.free(category.download_path.enabled);
         try self.categories.put(owned_name, category);
     }
 
@@ -122,23 +161,23 @@ pub const CategoryStore = struct {
     /// Returns error if the category is not found.
     pub fn edit(self: *CategoryStore, name: []const u8, options: Options) !void {
         const entry = self.categories.getPtr(name) orelse return error.CategoryNotFound;
-        if (options.save_path) |save_path| {
-            const owned_path = try self.allocator.dupe(u8, save_path);
+        const path = if (options.save_path) |p| try self.allocator.dupe(u8, p) else null;
+        errdefer if (path) |p| self.allocator.free(p);
+        try self.applyOptions(entry, options);
+        if (path) |owned_path| {
             self.allocator.free(entry.save_path);
             entry.save_path = owned_path;
         }
-        try self.applyOptions(entry, options);
     }
 
     fn applyOptions(self: *CategoryStore, category: *Category, options: Options) !void {
         if (options.download_path) |download_path| {
-            const owned = try self.allocator.dupe(u8, download_path);
-            errdefer self.allocator.free(owned);
-            if (category.download_path) |old| self.allocator.free(old);
-            category.download_path = if (owned.len == 0) blk: {
-                self.allocator.free(owned);
-                break :blk null;
-            } else owned;
+            const owned: DownloadPath = switch (download_path) {
+                .enabled => |path| .{ .enabled = try self.allocator.dupe(u8, path) },
+                else => download_path,
+            };
+            if (category.download_path == .enabled) self.allocator.free(category.download_path.enabled);
+            category.download_path = owned;
         }
         if (options.ratio_limit) |ratio_limit| category.ratio_limit = ratio_limit;
         if (options.seeding_time_limit) |limit| category.seeding_time_limit = limit;
@@ -170,16 +209,7 @@ pub const CategoryStore = struct {
         var iter = self.categories.valueIterator();
         while (iter.next()) |category| {
             try json_body.text(category.name).writeField(writer);
-            try writer.write(CategoryJson{
-                .name = json_body.text(category.name),
-                .savePath = json_body.text(category.save_path),
-                .download_path = if (category.download_path) |path| json_body.text(path) else null,
-                .ratio_limit = category.ratio_limit,
-                .seeding_time_limit = category.seeding_time_limit,
-                .inactive_seeding_time_limit = category.inactive_seeding_time_limit,
-                .share_limit_action = category.share_limit_action.webapiName(),
-                .share_limits_mode = category.share_limits_mode.webapiName(),
-            });
+            try writer.write(category.json());
         }
         try writer.endObject();
     }
@@ -189,7 +219,7 @@ pub const CategoryStore = struct {
 pub const CategoryJson = struct {
     name: json_body.Text,
     savePath: json_body.Text,
-    download_path: ?json_body.Text,
+    download_path: DownloadPath,
     ratio_limit: f64,
     seeding_time_limit: i64,
     inactive_seeding_time_limit: i64,
@@ -311,7 +341,7 @@ test "category options round-trip through JSON" {
     defer store.deinit();
     try store.create("opts", .{
         .save_path = "/srv/opts",
-        .download_path = "/srv/incomplete",
+        .download_path = .{ .enabled = "/srv/incomplete" },
         .ratio_limit = 2.5,
         .seeding_time_limit = 60,
         .inactive_seeding_time_limit = 30,
@@ -387,11 +417,11 @@ test "names are escaped in JSON" {
     const allocator = std.testing.allocator;
     var categories = CategoryStore.init(allocator);
     defer categories.deinit();
-    try categories.create("a \"b\" \\", .{ .save_path = "/c\xff" });
+    try categories.create("a \"b\"", .{ .save_path = "/c\xff\\" });
     const json = try categories.serializeJson(allocator);
     defer allocator.free(json);
-    try std.testing.expect(std.mem.indexOf(u8, json, "\"a \\\"b\\\" \\\\\":{") != null);
-    try std.testing.expect(std.mem.indexOf(u8, json, "\"savePath\":\"/c\u{FFFD}\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"a \\\"b\\\"\":{") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"savePath\":\"/c\u{FFFD}\\\\\"") != null);
     var tags = TagStore.init(allocator);
     defer tags.deinit();
     try tags.create("\"\n");

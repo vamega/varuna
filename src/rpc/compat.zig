@@ -166,7 +166,7 @@ const TorrentJsonBody = struct {
         if (self.include_partial_seed) {
             try writeField(writer, "partial_seed", stat.partial_seed);
         }
-        try writeField(writer, "auto_tmm", false);
+        try writeField(writer, "auto_tmm", stat.auto_tmm);
         try writeField(writer, "category", json_body.text(stat.category));
         try writeField(writer, "tags", json_body.text(stat.tags));
         try writeField(writer, "tracker", json_body.text(if (stat.trackers.len > 0) stat.trackers[0] else ""));

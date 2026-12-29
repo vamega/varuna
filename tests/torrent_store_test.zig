@@ -147,6 +147,10 @@ test "saved preferences merge sparse patches and survive reopening the database"
             .dl_limit = 10,
             .up_limit = std.math.maxInt(u64),
             .save_path = "/files/\xff",
+            .auto_tmm_enabled = true,
+            .torrent_changed_tmm_enabled = false,
+            .save_path_changed_tmm_enabled = true,
+            .category_changed_tmm_enabled = true,
             .current_network_interface = "",
             .max_inactive_seeding_time_enabled = true,
             .max_inactive_seeding_time = 12,
@@ -168,6 +172,10 @@ test "saved preferences merge sparse patches and survive reopening the database"
         .dl_limit = 0,
         .up_limit = std.math.maxInt(u64),
         .save_path = "/files/\xff",
+        .auto_tmm_enabled = true,
+        .torrent_changed_tmm_enabled = false,
+        .save_path_changed_tmm_enabled = true,
+        .category_changed_tmm_enabled = true,
         .current_network_interface = "",
         .max_inactive_seeding_time_enabled = true,
         .max_inactive_seeding_time = -1,
@@ -439,7 +447,7 @@ test "a database from before torrents were kept opens with its data" {
     );
     var store = try TorrentStore.open(fixture.path);
     defer store.close();
-    try testing.expectEqual(8, try fixture.number("PRAGMA user_version"));
+    try testing.expectEqual(9, try fixture.number("PRAGMA user_version"));
     try testing.expectEqual(0, (try store.list(arena)).len);
 
     // That version forgot the torrents, so the user adds them again. Their
@@ -479,6 +487,68 @@ test "the upgrade keeps the finished pieces and makes the file small" {
     try testing.expectEqual(0, try fixture.number("PRAGMA freelist_count"));
 }
 
+const remove_v9 =
+    \\ALTER TABLE torrents DROP COLUMN auto_tmm;
+    \\ALTER TABLE torrents DROP COLUMN move_purpose;
+    \\ALTER TABLE categories DROP COLUMN download_path_mode;
+    \\ALTER TABLE categories DROP COLUMN download_path;
+    \\ALTER TABLE categories DROP COLUMN ratio_limit;
+    \\ALTER TABLE categories DROP COLUMN seeding_time_limit;
+    \\ALTER TABLE categories DROP COLUMN inactive_seeding_time_limit;
+    \\ALTER TABLE categories DROP COLUMN share_limit_action;
+    \\ALTER TABLE categories DROP COLUMN share_limits_mode;
+;
+
+test "AutoTMM v8 migration is manual and category options survive reopen" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    {
+        var store = try TorrentStore.open(f.path);
+        defer store.close();
+        try store.apply(&.{add(simple(1))});
+    }
+    try f.sql(remove_v9 ++ "PRAGMA user_version=8");
+    const arena = f.arena.allocator();
+    {
+        var store = try TorrentStore.open(f.path);
+        defer store.close();
+        try testing.expectEqualDeep(simple(1), try store.load(arena, hash(1)));
+        try store.apply(&.{.{ .category_saved = .{ .name = "TV", .save_path = "shows", .download_path = .{ .enabled = "" }, .ratio_limit = 1.25, .seeding_time_limit = 30, .inactive_seeding_time_limit = 7, .share_limit_action = .remove_with_content, .share_limits_mode = .match_all } }});
+    }
+    var db = try ResumeDb.open(f.path);
+    defer db.close();
+    const cat = (try db.loadCategories(arena))[0];
+    try testing.expectEqualStrings("", cat.download_path.enabled);
+    try testing.expectEqual(1.25, cat.ratio_limit);
+    try testing.expectEqual(30, cat.seeding_time_limit);
+    try testing.expectEqual(7, cat.inactive_seeding_time_limit);
+    try testing.expect(cat.share_limit_action == .remove_with_content and cat.share_limits_mode == .match_all);
+}
+
+test "AutoTMM writer retries a category edit and every freeze as one change" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    var torrent = simple(1);
+    torrent.auto_tmm = true;
+    torrent.download_path = torrent.save_path;
+    torrent.final_path = "/final";
+    var store = try TorrentStore.open(f.path);
+    try store.apply(&.{add(torrent)});
+    try f.sql("CREATE TRIGGER reject_freeze BEFORE UPDATE OF auto_tmm ON torrents BEGIN SELECT RAISE(ABORT, 'freeze failed'); END");
+    const writer = try TorrentStoreWriter.create(testing.allocator, store, .{});
+    const change: Change = .{ .category_policy = .{ .name = "TV", .replacement = .{ .name = "TV", .save_path = "/tv" }, .freeze = &.{hash(1)} } };
+    const ticket = try writer.submit(change);
+    writer.flush();
+    try testing.expect(writer.status(ticket) == .rejected);
+    try testing.expectEqual(0, try f.number("SELECT count(*) FROM categories"));
+    try testing.expectEqual(1, try f.number("SELECT auto_tmm FROM torrents"));
+    try f.sql("DROP TRIGGER reject_freeze");
+    _ = try writer.submit(change);
+    try testing.expectEqual(1, writer.destroy());
+    try testing.expectEqual(1, try f.number("SELECT count(*) FROM categories"));
+    try testing.expectEqual(1, try f.number("SELECT count(*) FROM torrents WHERE auto_tmm=0 AND final_path='/final'"));
+}
+
 test "DHT searches are saved, also in a database from before that" {
     var fixture = try Fixture.init();
     defer fixture.deinit();
@@ -488,7 +558,7 @@ test "DHT searches are saved, also in a database from before that" {
         defer store.close();
         try store.apply(&.{ add(simple(1)), add(simple(2)) });
     }
-    try fixture.sql(
+    try fixture.sql(remove_v9 ++
         \\ALTER TABLE torrents DROP COLUMN dht_searched_on;
         \\ALTER TABLE torrents DROP COLUMN unchecked_pieces;
         \\ALTER TABLE torrents DROP COLUMN download_path;
@@ -520,7 +590,7 @@ test "an older database keeps its seeding time as the active time lower bound" {
         defer store.close();
         try store.apply(&.{add(simple(1))});
     }
-    try fixture.sql(
+    try fixture.sql(remove_v9 ++
         \\ALTER TABLE torrents DROP COLUMN active_time;
         \\ALTER TABLE torrents DROP COLUMN inactive_seeding_time;
         \\ALTER TABLE share_limits DROP COLUMN inactive_seeding_time_limit;
@@ -547,7 +617,7 @@ test "an older database gains inactive seeding columns with defaults" {
         defer store.close();
         try store.apply(&.{add(full)});
     }
-    try fixture.sql(
+    try fixture.sql(remove_v9 ++
         \\ALTER TABLE torrents DROP COLUMN inactive_seeding_time;
         \\ALTER TABLE share_limits DROP COLUMN inactive_seeding_time_limit;
         \\ALTER TABLE share_limits DROP COLUMN share_limit_action;
@@ -562,7 +632,7 @@ test "an older database gains inactive seeding columns with defaults" {
     try testing.expectEqual(@as(i64, -2), loaded.inactive_seeding_time_limit);
     try testing.expectEqual(varuna.share_limit_action.ShareLimitAction.default, loaded.share_limit_action);
     try testing.expectEqual(@as(i64, 0), loaded.inactive_seeding_time);
-    try testing.expectEqual(@as(i64, 8), try fixture.number("PRAGMA user_version"));
+    try testing.expectEqual(@as(i64, 9), try fixture.number("PRAGMA user_version"));
 }
 
 test "a database from a newer varuna is refused and left alone" {

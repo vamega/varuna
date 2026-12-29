@@ -184,6 +184,7 @@ pub const SyncTorrent = struct {
 
 /// Torrent fields used before a list page calls getStats on its rows.
 pub const ListFields = struct {
+    auto_tmm: bool = false,
     name: []const u8,
     category: []const u8,
     tags: []const u8,
@@ -207,6 +208,7 @@ pub const ListFields = struct {
 };
 
 pub const Stats = struct {
+    auto_tmm: bool = false,
     state: State,
     progress: f64,
     download_speed: u64 = 0,
@@ -604,6 +606,11 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         /// the resume DB. Without a job this is a move that did not end well: a
         /// resume or the next start of the daemon repeats it.
         move_target: []const u8 = "",
+        move_purpose: torrent_store.MovePurpose = .move_to_final,
+        auto_tmm: bool = false,
+        placement_frozen: bool = false,
+        placement_queued: bool = false,
+        placement_node: std.DoublyLinkedList.Node = .{},
         /// Some files may be only at `move_target`, and the others at `save_path`.
         move_split: bool = false,
         /// The user wants a recheck, but the move has to end first.
@@ -2276,6 +2283,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         /// The caller holds the session mutex while using the borrowed strings.
         pub fn listFieldsLocked(self: *Self, options: ListFields.Options) ListFields {
             var fields: ListFields = .{
+                .auto_tmm = self.auto_tmm,
                 .name = self.name,
                 .category = self.category orelse "",
                 .tags = self.getTagsString(),
@@ -2385,6 +2393,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             const creation_date = if (meta) |m| m.creation_date else null;
             const values = [_]u64{
                 self.sync_instance,
+                @intFromBool(self.auto_tmm),
                 tracker_source,
                 sample.pieces.pieces_have,
                 self.piece_count,
@@ -2511,6 +2520,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 .name = self.name,
                 .info_hash_hex = self.info_hash_hex,
                 .save_path = if (self.final_path.len > 0) self.final_path else self.save_path,
+                .auto_tmm = self.auto_tmm,
                 .download_path = self.download_path,
                 .storage_path = if (self.final_path.len > 0) self.save_path else null,
                 .added_on = self.added_on,
@@ -4320,6 +4330,8 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 .save_path = self.save_path,
                 .download_path = self.download_path,
                 .final_path = self.final_path,
+                .auto_tmm = self.auto_tmm,
+                .move_purpose = self.move_purpose,
                 .added_on = self.added_on,
                 .completed_on = self.completion_on,
                 .run_state = run_state,
@@ -4367,11 +4379,18 @@ pub fn TorrentSessionOf(comptime IO: type) type {
 
         /// The files stay where they are, also after a restart.
         pub fn forgetMove(self: *Self) void {
-            self.move_split = false;
             if (self.move_target.len == 0) return;
+            self.clearMove();
+            self.savePatch(.{ .move_target = "", .move_purpose = .move_to_final });
+        }
+
+        /// A successful move already clears both fields in its path patch.
+        /// A second ticket could clear recovery state if the first is rejected.
+        pub fn clearMove(self: *Self) void {
+            self.move_split = false;
             self.allocator.free(self.move_target);
             self.move_target = "";
-            self.savePatch(.{ .move_target = "" });
+            self.move_purpose = .move_to_final;
         }
 
         fn saveTrackers(self: *Self) void {

@@ -7,7 +7,7 @@ const json_response = @import("json_body.zig");
 const dns = @import("../io/dns.zig");
 const net = @import("net_compat");
 
-const max_warnings = 6;
+const max_warnings = 7;
 
 const WarningRow = struct {
     code: []const u8,
@@ -105,6 +105,10 @@ pub fn response(allocator: std.mem.Allocator, manager: anytype) server.Response 
         add(&rows, &count, &messages, &actions, "file_pool_pressure", "warning", "The data file handle pool is full; {d} file request(s) are waiting for capacity.", .{waiting}, "Increase storage.file_pool_size or reduce concurrent transfers.", .{});
     }
     const errors = manager.countErrorTorrents();
+    const frozen = manager.frozenCount();
+    if (frozen > 0) {
+        add(&rows, &count, &messages, &actions, "autotmm_placement_frozen", "warning", "Automatic management stopped for {d} torrent(s) because the requested placement was unavailable.", .{frozen}, "Check category paths and shared files, then re-enable automatic management or move the torrent manually.", .{});
+    }
     if (errors > 0) {
         add(&rows, &count, &messages, &actions, "torrents_in_error", "warning", "{d} torrent(s) are in the error state.", .{errors}, "Inspect the error message of each torrent in the torrent list.", .{});
     }
