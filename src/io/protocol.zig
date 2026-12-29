@@ -456,14 +456,7 @@ pub fn hasTooMuchUnsent(self: anytype, slot: u16) bool {
         const socket = manager.getSocket(peer.utp_slot orelse return false) orelse return false;
         return socket.pendingSendSlice().len > max_unsent_bytes;
     }
-    var messages: usize = 0;
-    var bytes: usize = 0;
-    for (self.pending_sends.items) |send| {
-        if (send.slot != slot or send.abandoned) continue;
-        messages += 1;
-        if (send.storage == .owned) bytes += send.storage.owned.buf.len;
-    }
-    return messages > max_unsent_messages or bytes > max_unsent_bytes;
+    return peer.unsent_messages > max_unsent_messages or peer.unsent_owned_bytes > max_unsent_bytes;
 }
 
 pub fn submitMessage(self: anytype, slot: u16, id: u8, payload: []const u8) !void {
