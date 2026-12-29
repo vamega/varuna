@@ -571,17 +571,29 @@ fn executeUtpMseAction(self: anytype, peer_slot: u16, action: mse.MseAction, is_
                     self.removePeer(peer_slot);
                     return;
                 };
-                peer.crypto = mi.result();
+                const result = mi.result();
                 self.allocator.destroy(mi);
                 peer.mse_initiator = null;
+                peer.installCrypto(self.allocator, result) catch {
+                    log.debug("uTP MSE crypto allocation failed, disconnecting", .{ .slot = peer_slot });
+                    self.removePeer(peer_slot);
+                    return;
+                };
                 log.info("initiator uTP MSE handshake complete", .{
                     .slot = peer_slot,
-                    .method = if (peer.crypto.crypto_method == mse.crypto_rc4) "RC4" else "plaintext",
+                    .method = if (peer.isEncrypted()) "RC4" else "plaintext",
                 });
                 peer_steps.sendOutboundHandshake(self, peer_slot);
             } else {
-                const mr = peer.mse_responder.?;
-                peer.crypto = mr.result();
+                const mr = peer.mse_responder orelse {
+                    self.removePeer(peer_slot);
+                    return;
+                };
+                peer.installCrypto(self.allocator, mr.result()) catch {
+                    log.debug("uTP MSE crypto allocation failed, disconnecting", .{ .slot = peer_slot });
+                    self.removePeer(peer_slot);
+                    return;
+                };
                 if (!peer_steps.rememberMseTorrent(self, peer_slot)) return;
                 // The peer may have put its BT handshake inside the MSE handshake.
                 const payload = mr.initialPayload();
@@ -591,7 +603,7 @@ fn executeUtpMseAction(self: anytype, peer_slot: u16, action: mse.MseAction, is_
                 peer.mse_responder = null;
                 log.info("responder uTP MSE handshake complete", .{
                     .slot = peer_slot,
-                    .method = if (peer.crypto.isEncrypted()) "RC4" else "plaintext",
+                    .method = if (peer.isEncrypted()) "RC4" else "plaintext",
                 });
                 peer.state = .inbound_handshake_recv;
                 peer_steps.continueInboundHandshake(self, peer_slot);
@@ -758,6 +770,7 @@ pub fn redial(self: anytype, peer_slot: u16) void {
     if (self.draining) return self.removePeer(peer_slot);
     self.allocator.destroy(peer.mse_initiator.?);
     peer.mse_initiator = null;
+    peer.clearCrypto(self.allocator);
     peer.mse_recv_remaining = &.{};
     const old_utp_slot = peer.utp_slot.?;
     self.detachUtpPeerOwner(old_utp_slot, peer_slot);
@@ -808,7 +821,7 @@ fn utpSendParts(self: anytype, peer_slot: u16, parts: []const []const u8) !void 
 
     // Encrypted last, because a message that is encrypted must also be sent.
     const queued = try sock.queueSendParts(parts);
-    peer.crypto.encryptBuf(queued);
+    peer.encryptBuf(queued);
     // The data is in the stream now. What cannot be sent yet follows later.
     flushUtpPendingData(self, utp_slot) catch |err| {
         log.debug("uTP flush failed", .{ .slot = peer_slot, .reason = err });
@@ -1834,4 +1847,114 @@ test "uTP redial moves the owner entry to the new connection generation" {
     try std.testing.expectEqual(peer_slot, owner.peer_slot);
     try std.testing.expectEqual(new_generation, owner.utp_generation);
     try std.testing.expectEqual(el.slot_generations[peer_slot], owner.peer_generation);
+}
+
+test "a uTP encrypted stream keeps independent tx and rx ciphers across fragments" {
+    const Random = @import("../runtime/random.zig").Random;
+    const allocator = std.testing.allocator;
+    const seeder = try TestSeeder.create();
+    defer seeder.destroy();
+    const el = &seeder.el;
+    el.encryption_mode = .forced;
+    var client: TestClient = .{ .el = el };
+    receiveTestPacket(el, TestClient.remote, .st_syn, 100, 1, 0, "");
+    const info_hash = seeder.session.metainfo.info_hash;
+
+    var random = Random.simRandom(5);
+    var handshake = mse.MseInitiatorHandshake.init(&random, info_hash, .forced);
+    var crypto: mse.PeerCrypto = undefined;
+    next: switch (handshake.start()) {
+        .send => |bytes| {
+            var rest = bytes;
+            while (rest.len > 0) {
+                const n = @min(rest.len, 3);
+                client.send(rest[0..n]);
+                rest = rest[n..];
+            }
+            continue :next handshake.feedSend();
+        },
+        .recv => |buf| {
+            try client.receive(buf);
+            continue :next handshake.feedRecv(buf.len);
+        },
+        .complete => crypto = handshake.result(),
+        .failed => return error.MseFailed,
+    }
+
+    var hello = pw.serializeHandshake(info_hash, @splat('q'));
+    crypto.encryptBuf(&hello);
+    client.send(hello[0..17]);
+    client.send(hello[17..]);
+    try std.testing.expectEqual(1, seeder.el.peerCountForTorrent(seeder.torrent_id));
+
+    var reply: [68]u8 = undefined;
+    try client.receive(&reply);
+    crypto.decryptBuf(&reply);
+    try std.testing.expectEqualSlices(u8, &pw.serializeHandshake(info_hash, @splat('p')), &reply);
+
+    const interested = [_]u8{ 0, 0, 0, 1, 2 };
+    var wire = interested;
+    crypto.encryptBuf(&wire);
+    for (wire) |byte| client.send(&.{byte});
+    try std.testing.expect(el.peers[0].peer_interested);
+
+    var stream: std.ArrayList(u8) = .empty;
+    defer stream.deinit(allocator);
+    var packet_iter = el.utp_send_queue.iterator();
+    while (packet_iter.nextPtr()) |packet| {
+        const header = utp_mod.Header.decode(packet.data[0..packet.len]).?;
+        if (header.packet_type == .st_data) try stream.appendSlice(allocator, packet.data[utp_mod.Header.size..packet.len]);
+    }
+    const rest = stream.items[client.received..];
+    crypto.decryptBuf(rest);
+    try std.testing.expect(std.mem.find(u8, rest, "\x00\x00\x00\x01\x01") != null);
+}
+
+test "uTP MSE crypto OOM disconnects instead of continuing plaintext" {
+    const Random = @import("../runtime/random.zig").Random;
+    const Rc4 = @import("../crypto/rc4.zig").Rc4;
+    for ([_]bool{ true, false }) |is_initiator| {
+        const seeder = try TestSeeder.create();
+        defer seeder.destroy();
+        const el = &seeder.el;
+        el.encryption_mode = .forced;
+        receiveTestPacket(el, TestClient.remote, .st_syn, 100, 1, 0, "");
+        const peer = &el.peers[0];
+        const info_hash = seeder.session.metainfo.info_hash;
+        peer.torrent_id = seeder.torrent_id;
+        peer.mode = if (is_initiator) .outbound else .inbound;
+        const original_allocator = el.allocator;
+        const known_hashes = [_][20]u8{info_hash};
+        var rng = Random.simRandom(13);
+        if (is_initiator) {
+            const mi = try original_allocator.create(mse.MseInitiatorHandshake);
+            mi.* = .init(&rng, info_hash, .forced);
+            const key: [20]u8 = @splat(0x51);
+            mi.enc_cipher = Rc4.initDiscardBep6(&key);
+            mi.dec_cipher = Rc4.initDiscardBep6(&key);
+            mi.crypto_method = mse.crypto_rc4;
+            peer.mse_initiator = mi;
+            peer.state = .mse_handshake_recv;
+        } else {
+            const mr = try original_allocator.create(mse.MseResponderHandshake);
+            mr.* = .init(&rng, &known_hashes, .forced);
+            mr.matched_hash = info_hash;
+            const key: [20]u8 = @splat(0x52);
+            mr.enc_cipher = Rc4.initDiscardBep6(&key);
+            mr.dec_cipher = Rc4.initDiscardBep6(&key);
+            mr.crypto_method = mse.crypto_rc4;
+            peer.mse_responder = mr;
+            peer.state = .mse_resp_recv;
+        }
+
+        var fail = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+        el.allocator = fail.allocator();
+        fail.fail_index = fail.alloc_index;
+        executeUtpMseAction(el, 0, .complete, is_initiator);
+        el.allocator = original_allocator;
+
+        try std.testing.expectEqual(@as(u16, 0), el.peer_count);
+        try std.testing.expectEqual(@import("event_loop.zig").PeerState.free, el.peers[0].state);
+        try std.testing.expect(el.peers[0].crypto == null);
+    }
 }

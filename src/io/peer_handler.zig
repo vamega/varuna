@@ -817,12 +817,17 @@ fn executeMseAction(self: anytype, slot: u16, action: mse.MseAction, is_initiato
             // MSE handshake succeeded -- extract crypto state and proceed to BT handshake
             if (is_initiator) {
                 if (peer.mse_initiator) |mi| {
-                    peer.crypto = mi.result();
+                    const result = mi.result();
                     self.allocator.destroy(mi);
                     peer.mse_initiator = null;
+                    peer.installCrypto(self.allocator, result) catch {
+                        log.debug("MSE crypto allocation failed, disconnecting", .{ .slot = slot });
+                        self.removePeer(slot);
+                        return;
+                    };
                     log.info("initiator MSE handshake complete", .{
                         .slot = slot,
-                        .method = if (peer.crypto.crypto_method == mse.crypto_rc4) "RC4" else "plaintext",
+                        .method = if (peer.isEncrypted()) "RC4" else "plaintext",
                     });
                     // Proceed to BT handshake
                     peer_steps.sendOutboundHandshake(self, slot);
@@ -831,7 +836,11 @@ fn executeMseAction(self: anytype, slot: u16, action: mse.MseAction, is_initiato
                 }
             } else {
                 if (peer.mse_responder) |mr| {
-                    peer.crypto = mr.result();
+                    peer.installCrypto(self.allocator, mr.result()) catch {
+                        log.debug("MSE crypto allocation failed, disconnecting", .{ .slot = slot });
+                        self.removePeer(slot);
+                        return;
+                    };
                     if (!peer_steps.rememberMseTorrent(self, slot)) return;
                     // The peer may have put its BT handshake inside the MSE handshake.
                     const payload = mr.initialPayload();
@@ -841,7 +850,7 @@ fn executeMseAction(self: anytype, slot: u16, action: mse.MseAction, is_initiato
                     peer.mse_responder = null;
                     log.info("responder MSE handshake complete", .{
                         .slot = slot,
-                        .method = if (peer.crypto.crypto_method == mse.crypto_rc4) "RC4" else "plaintext",
+                        .method = if (peer.isEncrypted()) "RC4" else "plaintext",
                     });
                     // Now receive the BT handshake (which follows MSE)
                     peer.state = .inbound_handshake_recv;
@@ -943,7 +952,7 @@ pub fn redial(self: anytype, slot: u16) void {
 
     // Reset peer state for reconnect
     peer.state = .connecting;
-    peer.crypto = mse.PeerCrypto.plaintext;
+    peer.clearCrypto(self.allocator);
     peer.handshake_offset = 0;
     peer.send_pending = peer.send_head != null or peer.untracked_send_pending;
 
@@ -1226,4 +1235,164 @@ test "body completion does not re-arm a slot removed by message processing" {
     handleRecvResult(&el, slot, 2);
 
     try std.testing.expectEqual(PeerState.free, el.peers[slot].state);
+}
+
+test "plaintext TCP handshake installs no PeerCrypto" {
+    const SimIO = @import("sim_io.zig").SimIO;
+    const EL = @import("event_loop.zig").EventLoopOf(SimIO);
+    var el = try EL.initBareWithIO(std.testing.allocator, try SimIO.init(std.testing.allocator, .{
+        .socket_capacity = 4,
+        .recv_queue_capacity_bytes = 1024,
+    }), 0);
+    defer el.deinit();
+    el.encryption_mode = .preferred;
+    const info_hash: [20]u8 = @splat(0xAB);
+    const tid = try el.addTorrentContext(.{ .shared_fds = &.{}, .info_hash = info_hash, .peer_id = @splat(0xCC) });
+    const fds = try el.io.createSocketpair();
+    const slot = try el.addInboundPeer(tid, fds[0], net.Address.initIp4(.{ 10, 0, 0, 4 }, 6881));
+    const hs = pw.serializeHandshake(info_hash, @splat('q'));
+    try el.io.pushSocketRecvBytes(fds[0], &hs);
+    for (0..16) |_| try el.tick();
+    const peer = &el.peers[slot];
+    try std.testing.expect(peer.crypto == null);
+    try std.testing.expect(!peer.isEncrypted());
+    try std.testing.expectEqual(@as(u16, 1), el.peer_count);
+    el.removePeer(slot);
+    for (0..8) |_| try el.tick();
+    try std.testing.expect(el.peers[slot].crypto == null);
+}
+
+test "MSE crypto OOM disconnects the TCP initiator instead of continuing plaintext" {
+    const SimIO = @import("sim_io.zig").SimIO;
+    const EL = @import("event_loop.zig").EventLoopOf(SimIO);
+    const Rc4 = @import("../crypto/rc4.zig").Rc4;
+    var fail = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const allocator = fail.allocator();
+    var el = try EL.initBareWithIO(allocator, try SimIO.init(std.testing.allocator, .{
+        .socket_capacity = 4,
+        .recv_queue_capacity_bytes = 1024,
+    }), 0);
+    defer {
+        fail.fail_index = std.math.maxInt(usize);
+        el.deinit();
+    }
+    const info_hash: [20]u8 = @splat(0xBC);
+    const tid = try el.addTorrentContext(.{ .shared_fds = &.{}, .info_hash = info_hash, .peer_id = @splat(0xCC) });
+    const fds = try el.io.createSocketpair();
+    const peer = &el.peers[0];
+    peer.* = .{
+        .fd = fds[0],
+        .state = .mse_handshake_recv,
+        .mode = .outbound,
+        .torrent_id = tid,
+        .address = net.Address.initIp4(.{ 10, 0, 0, 5 }, 6881),
+    };
+    el.peer_count = 1;
+    el.markActivePeer(0);
+    el.attachPeerToTorrent(tid, 0);
+
+    const mi = try allocator.create(mse.MseInitiatorHandshake);
+    var rng = @import("../runtime/random.zig").Random.simRandom(7);
+    mi.* = .init(&rng, info_hash, .forced);
+    const key: [20]u8 = @splat(0x42);
+    mi.enc_cipher = Rc4.initDiscardBep6(&key);
+    mi.dec_cipher = Rc4.initDiscardBep6(&key);
+    mi.crypto_method = mse.crypto_rc4;
+    peer.mse_initiator = mi;
+
+    fail.fail_index = fail.alloc_index;
+    executeMseAction(&el, 0, .complete, true);
+
+    try std.testing.expectEqual(@as(u16, 0), el.peer_count);
+    try std.testing.expectEqual(PeerState.free, el.peers[0].state);
+    try std.testing.expect(el.peers[0].crypto == null);
+}
+
+test "MSE crypto OOM disconnects the TCP responder instead of continuing plaintext" {
+    const SimIO = @import("sim_io.zig").SimIO;
+    const EL = @import("event_loop.zig").EventLoopOf(SimIO);
+    const Rc4 = @import("../crypto/rc4.zig").Rc4;
+    var fail = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const allocator = fail.allocator();
+    var el = try EL.initBareWithIO(allocator, try SimIO.init(std.testing.allocator, .{
+        .socket_capacity = 4,
+        .recv_queue_capacity_bytes = 1024,
+    }), 0);
+    defer {
+        fail.fail_index = std.math.maxInt(usize);
+        el.deinit();
+    }
+    const info_hash: [20]u8 = @splat(0xBD);
+    _ = try el.addTorrentContext(.{ .shared_fds = &.{}, .info_hash = info_hash, .peer_id = @splat(0xCC) });
+    const fds = try el.io.createSocketpair();
+    const peer = &el.peers[0];
+    peer.* = .{
+        .fd = fds[0],
+        .state = .mse_resp_recv,
+        .mode = .inbound,
+        .address = net.Address.initIp4(.{ 10, 0, 0, 6 }, 6881),
+    };
+    el.peer_count = 1;
+    el.markActivePeer(0);
+
+    const known_hashes = [_][20]u8{info_hash};
+    const mr = try allocator.create(mse.MseResponderHandshake);
+    var rng = @import("../runtime/random.zig").Random.simRandom(9);
+    mr.* = .init(&rng, &known_hashes, .forced);
+    mr.matched_hash = info_hash;
+    const key: [20]u8 = @splat(0x43);
+    mr.enc_cipher = Rc4.initDiscardBep6(&key);
+    mr.dec_cipher = Rc4.initDiscardBep6(&key);
+    mr.crypto_method = mse.crypto_rc4;
+    peer.mse_responder = mr;
+
+    fail.fail_index = fail.alloc_index;
+    executeMseAction(&el, 0, .complete, false);
+
+    try std.testing.expectEqual(@as(u16, 0), el.peer_count);
+    try std.testing.expectEqual(PeerState.free, el.peers[0].state);
+    try std.testing.expect(el.peers[0].crypto == null);
+}
+
+test "MSE fallback clears installed peer crypto state" {
+    const SimIO = @import("sim_io.zig").SimIO;
+    const EL = @import("event_loop.zig").EventLoopOf(SimIO);
+    const Rc4 = @import("../crypto/rc4.zig").Rc4;
+    var el = try EL.initBareWithIO(std.testing.allocator, try SimIO.init(std.testing.allocator, .{
+        .socket_capacity = 4,
+        .faults = .{ .connect_latency_ns = std.time.ns_per_s },
+    }), 0);
+    defer el.deinit();
+    el.encryption_mode = .preferred;
+    const info_hash: [20]u8 = @splat(0xAA);
+    const tid = try el.addTorrentContext(.{ .shared_fds = &.{}, .info_hash = info_hash, .peer_id = @splat(0xCC) });
+    const fds = try el.io.createSocketpair();
+    const peer = &el.peers[0];
+    peer.* = .{
+        .fd = fds[0],
+        .state = .connecting,
+        .torrent_id = tid,
+        .address = net.Address.initIp4(.{ 10, 0, 0, 1 }, 6881),
+    };
+    el.peer_count = 1;
+    el.markActivePeer(0);
+    el.attachPeerToTorrent(tid, 0);
+    handleConnectResult(&el, 0, 0);
+    for (0..4) |_| try el.tick();
+    try std.testing.expectEqual(PeerState.mse_handshake_recv, peer.state);
+
+    const key: [20]u8 = @splat(0x44);
+    try peer.installCrypto(el.allocator, .{
+        .encrypt = Rc4.initDiscardBep6(&key),
+        .decrypt = Rc4.initDiscardBep6(&key),
+        .crypto_method = mse.crypto_rc4,
+    });
+    try std.testing.expect(peer.crypto != null);
+
+    el.io.closeSocket(fds[1]);
+    for (0..4) |_| try el.tick();
+    try std.testing.expect(peer.mse_fallback);
+    try std.testing.expect(peer.crypto == null);
+    try std.testing.expect(!peer.isEncrypted());
+    try std.testing.expectEqual(@as(u16, 1), el.peer_count);
 }

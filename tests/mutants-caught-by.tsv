@@ -526,6 +526,8 @@ padding-of-any-size-deleted	tests.all	restore_test.test.a removal with files del
 padding-with-data-deleted	tests.all	restore_test.test.a removal with files deletes old padding files, if nothing can be lost
 page-cache-kept-after-disk-failure	tests.all	disk_failure_test.test.pieces covered by a failed fsync are not trusted after resume
 pause-without-goodbye	tests.all	magnet_test.test.a tracker hears that a torrent was paused, before it hears that it runs again
+peer-crypto-fallback-keeps-cipher	src.root	io.peer_handler.test.MSE fallback clears installed peer crypto state
+peer-crypto-oom-continues-plaintext	src.root	io.peer_handler.test.MSE crypto OOM disconnects the TCP initiator instead of continuing plaintext
 peer-length-in-pieces	tests.all	disk_failure_test.test.a download that ends during a recheck leaves the hashes for what the recheck finds broken
 peer-slot-no-quarantine	src.root	io.event_loop.test.a peer that closes the connection is dialed again after 30 seconds
 peer-sync-double-brackets-ipv6	src.root	rpc.sync.test.peer sync endpoint keys format inline and fall back to heap

@@ -172,11 +172,11 @@ const World = struct {
                 .body_expected = end.inbox.len,
             };
             end.el.attachUtpPeerOwner(end.slot, 0);
-            if (self.scenario.encrypted) peer.crypto = .{
+            if (self.scenario.encrypted) try peer.installCrypto(end.el.allocator, .{
                 .encrypt = .init(if (i == 0) "from a to b" else "from b to a"),
                 .decrypt = .init(if (i == 0) "from b to a" else "from a to b"),
                 .crypto_method = varuna.crypto.mse.crypto_rc4,
-            };
+            });
             end.last_progress = self.now;
             end.next_read = self.now;
         }

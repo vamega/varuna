@@ -226,8 +226,10 @@ pub const Peer = struct {
     hashfails: u8 = 0, // pieces that failed hash verification from this peer
     trust_points: i8 = 0, // reputation: decremented on failure, incremented on success
 
-    // MSE/PE (BEP 6) encryption state
-    crypto: mse.PeerCrypto = mse.PeerCrypto.plaintext,
+    // MSE/PE (BEP 6) encryption state. Allocated only for encrypted peers, so
+    // plaintext and unused slots carry a single null pointer instead of two
+    // RC4 cipher states.
+    crypto: ?*mse.PeerCrypto = null,
     // Async MSE handshake state (heap-allocated, freed on completion/disconnect)
     proxy_tls: ?*@import("proxy_tls.zig").Tunnel = null,
     proxy_handshake: ?*@import("proxy.zig").Handshake = null,
@@ -271,6 +273,46 @@ pub const Peer = struct {
     /// sends are gated by `send_pending` and serialized per peer.
     /// Tracked sends (PendingSend) embed their own completion.
     send_completion: io_interface.Completion = .{},
+
+    /// True when the peer has an established RC4 cipher.
+    pub fn isEncrypted(self: *const Peer) bool {
+        return if (self.crypto) |c| c.isEncrypted() else false;
+    }
+
+    /// Encrypt a buffer in-place before sending. No-op for plaintext peers.
+    pub fn encryptBuf(self: *Peer, buf: []u8) void {
+        if (self.crypto) |c| c.encryptBuf(buf);
+    }
+
+    /// Decrypt a buffer in-place after receiving. No-op for plaintext peers.
+    pub fn decryptBuf(self: *Peer, buf: []u8) void {
+        if (self.crypto) |c| c.decryptBuf(buf);
+    }
+
+    /// Attach established MSE state. Plaintext values allocate nothing and
+    /// clear any old state; installing over an existing encrypted peer reuses
+    /// its allocation. Allocation failure leaves `crypto` untouched.
+    pub fn installCrypto(self: *Peer, allocator: std.mem.Allocator, value: mse.PeerCrypto) !void {
+        if (!value.isEncrypted()) {
+            self.clearCrypto(allocator);
+            return;
+        }
+        if (self.crypto) |ptr| {
+            ptr.* = value;
+            return;
+        }
+        const ptr = try allocator.create(mse.PeerCrypto);
+        ptr.* = value;
+        self.crypto = ptr;
+    }
+
+    /// Free any installed MSE state. Safe to call more than once.
+    pub fn clearCrypto(self: *Peer, allocator: std.mem.Allocator) void {
+        if (self.crypto) |ptr| {
+            allocator.destroy(ptr);
+            self.crypto = null;
+        }
+    }
 };
 
 // ── Torrent context (per-torrent state within shared event loop) ──
@@ -390,3 +432,146 @@ pub const TorrentContext = struct {
     /// cache after it moved.
     seed_cache_generation: u32 = 0,
 };
+
+fn testEncryptedCrypto(enc_key: [20]u8, dec_key: [20]u8) mse.PeerCrypto {
+    const Rc4 = @import("../crypto/rc4.zig").Rc4;
+    return .{
+        .encrypt = Rc4.initDiscardBep6(&enc_key),
+        .decrypt = Rc4.initDiscardBep6(&dec_key),
+        .crypto_method = mse.crypto_rc4,
+    };
+}
+
+test "Peer installCrypto allocates nothing for plaintext and no-ops buffers" {
+    var counter = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const allocator = counter.allocator();
+    var peer: Peer = .{};
+
+    try peer.installCrypto(allocator, mse.PeerCrypto.plaintext);
+    try std.testing.expect(peer.crypto == null);
+    try std.testing.expect(!peer.isEncrypted());
+    try std.testing.expectEqual(@as(usize, 0), counter.allocations);
+
+    const original = "plaintext bytes";
+    var buf: [original.len]u8 = undefined;
+    @memcpy(&buf, original);
+    peer.encryptBuf(&buf);
+    peer.decryptBuf(&buf);
+    try std.testing.expectEqualSlices(u8, original, &buf);
+}
+
+test "Peer installCrypto allocates once, reuses, and clears" {
+    var counter = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const allocator = counter.allocator();
+    var peer: Peer = .{};
+
+    try peer.installCrypto(allocator, testEncryptedCrypto(@splat(0x11), @splat(0x22)));
+    try std.testing.expect(peer.crypto != null);
+    try std.testing.expect(peer.isEncrypted());
+    try std.testing.expectEqual(@as(usize, 1), counter.allocations);
+    const first = peer.crypto.?;
+
+    try peer.installCrypto(allocator, testEncryptedCrypto(@splat(0x33), @splat(0x44)));
+    try std.testing.expectEqual(first, peer.crypto.?);
+    try std.testing.expectEqual(@as(usize, 1), counter.allocations);
+
+    try peer.installCrypto(allocator, mse.PeerCrypto.plaintext);
+    try std.testing.expect(peer.crypto == null);
+    try std.testing.expect(!peer.isEncrypted());
+    try std.testing.expectEqual(@as(usize, 1), counter.deallocations);
+    peer.clearCrypto(allocator);
+    try std.testing.expectEqual(@as(usize, 1), counter.deallocations);
+
+    try peer.installCrypto(allocator, testEncryptedCrypto(@splat(0x55), @splat(0x66)));
+    try std.testing.expectEqual(@as(usize, 2), counter.allocations);
+    peer.clearCrypto(allocator);
+    try std.testing.expectEqual(@as(usize, 2), counter.deallocations);
+}
+
+test "Peer installCrypto fails without state on OOM" {
+    var counter = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const allocator = counter.allocator();
+    var peer: Peer = .{};
+
+    counter.fail_index = counter.alloc_index;
+    try std.testing.expectError(error.OutOfMemory, peer.installCrypto(allocator, testEncryptedCrypto(@splat(0x11), @splat(0x22))));
+    try std.testing.expect(peer.crypto == null);
+    try std.testing.expect(!peer.isEncrypted());
+
+    counter.fail_index = std.math.maxInt(usize);
+    try peer.installCrypto(allocator, testEncryptedCrypto(@splat(0x11), @splat(0x22)));
+    const before = peer.crypto.?;
+    counter.fail_index = counter.alloc_index;
+    try peer.installCrypto(allocator, testEncryptedCrypto(@splat(0x33), @splat(0x44)));
+    try std.testing.expectEqual(before, peer.crypto.?);
+    try std.testing.expectEqual(@as(usize, 1), counter.allocations);
+    peer.clearCrypto(allocator);
+}
+
+test "Peer crypto keeps independent tx and rx RC4 state across fragments" {
+    const allocator = std.testing.allocator;
+    var alice: Peer = .{};
+    var bob: Peer = .{};
+    const key_a = @as([20]u8, @splat(0xA1));
+    const key_b = @as([20]u8, @splat(0xB2));
+    try alice.installCrypto(allocator, testEncryptedCrypto(key_a, key_b));
+    defer alice.clearCrypto(allocator);
+    try bob.installCrypto(allocator, testEncryptedCrypto(key_b, key_a));
+    defer bob.clearCrypto(allocator);
+    try std.testing.expect(alice.crypto != null and bob.crypto != null);
+    try std.testing.expect(alice.crypto.? != bob.crypto.?);
+
+    const outbound = "fragmented encrypted message from alice to bob, split across writes";
+    const inbound = "and a different reply from bob to alice";
+    var out_wire: [outbound.len]u8 = undefined;
+    @memcpy(&out_wire, outbound);
+    var in_wire: [inbound.len]u8 = undefined;
+    @memcpy(&in_wire, inbound);
+
+    const chunks = [_]usize{ 1, 2, 3, 5, 8, 13, 21 };
+    var offset: usize = 0;
+    for (chunks) |chunk| {
+        if (offset == out_wire.len) break;
+        const n = @min(chunk, out_wire.len - offset);
+        alice.encryptBuf(out_wire[offset..][0..n]);
+        offset += n;
+    }
+    if (offset < out_wire.len) alice.encryptBuf(out_wire[offset..]);
+    offset = 0;
+    for (chunks) |chunk| {
+        if (offset == in_wire.len) break;
+        const n = @min(chunk, in_wire.len - offset);
+        bob.encryptBuf(in_wire[offset..][0..n]);
+        offset += n;
+    }
+    if (offset < in_wire.len) bob.encryptBuf(in_wire[offset..]);
+
+    try std.testing.expect(!std.mem.eql(u8, outbound, &out_wire));
+    try std.testing.expect(!std.mem.eql(u8, inbound, &in_wire));
+
+    offset = 0;
+    for (chunks) |chunk| {
+        if (offset == out_wire.len) break;
+        const n = @min(chunk, out_wire.len - offset);
+        bob.decryptBuf(out_wire[offset..][0..n]);
+        offset += n;
+    }
+    if (offset < out_wire.len) bob.decryptBuf(out_wire[offset..]);
+    offset = 0;
+    for (chunks) |chunk| {
+        if (offset == in_wire.len) break;
+        const n = @min(chunk, in_wire.len - offset);
+        alice.decryptBuf(in_wire[offset..][0..n]);
+        offset += n;
+    }
+    if (offset < in_wire.len) alice.decryptBuf(in_wire[offset..]);
+
+    try std.testing.expectEqualSlices(u8, outbound, &out_wire);
+    try std.testing.expectEqualSlices(u8, inbound, &in_wire);
+}
+
+test "Peer stores MSE state behind an optional pointer" {
+    // 2216 bytes with inline PeerCrypto; 1696 with a lazy pointer.
+    try std.testing.expect(@sizeOf(Peer) <= 1704);
+    try std.testing.expect(@sizeOf(mse.PeerCrypto) >= 512);
+}

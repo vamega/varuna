@@ -511,7 +511,6 @@ fn runSeedPlaintextBurst(
         .state = .active_recv_header,
         .mode = .inbound,
         .torrent_id = 0,
-        .crypto = mse_mod.PeerCrypto.plaintext,
     };
     event_loop.peer_count = 1;
     event_loop.markActivePeer(0);

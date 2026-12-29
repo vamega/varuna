@@ -4783,7 +4783,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
                     flags_buf[fpos] = 'u';
                     fpos += 1;
                 }
-                if (peer.crypto.isEncrypted()) {
+                if (peer.isEncrypted()) {
                     flags_buf[fpos] = 'E';
                     fpos += 1;
                 }
