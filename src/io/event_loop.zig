@@ -335,6 +335,7 @@ pub fn EventLoopOf(comptime IO: type) type {
         info_hash_to_torrent: std.AutoHashMap([20]u8, TorrentId),
         mse_req2_to_hash: std.AutoHashMap([20]u8, [20]u8),
         torrent_count: TorrentId = 0,
+        next_torrent_context_epoch: u64 = 0,
         // Process counters deliberately exclude restored or rechecked bytes.
         payload_received: u64 = 0,
         payload_submitted: u64 = 0,
@@ -1287,6 +1288,9 @@ pub fn EventLoopOf(comptime IO: type) type {
             const entry = &self.torrents.items[torrentIndex(torrent_id)];
             entry.* = tc;
             entry.*.?.id = torrent_id;
+            self.next_torrent_context_epoch +%= 1;
+            if (self.next_torrent_context_epoch == 0) self.next_torrent_context_epoch = 1;
+            entry.*.?.context_epoch = self.next_torrent_context_epoch;
             errdefer entry.* = null;
 
             try self.registerTorrentHashes(torrent_id, tc.info_hash, tc.info_hash_v2);

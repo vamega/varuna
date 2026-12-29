@@ -534,6 +534,8 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         doubt_dirty: bool = true,
         /// Event-loop torrent the last successful doubt save was for.
         saved_doubt_tid: ?TorrentId = null,
+        /// Event-loop context lifetime covered by the last successful save.
+        saved_doubt_context_epoch: u64 = 0,
         /// `pending_resume_gen` covered by the last successful doubt save.
         saved_doubt_pending_gen: u64 = 0,
         /// `startup_recheck_requested` covered by the last successful save.
@@ -4458,24 +4460,31 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         /// that were written but that no fsync has covered. The next start reads
         /// those pieces back, which is cheaper than downloading them again.
         pub fn saveDoubt(self: *Self) void {
+            // `save()` treats an unstored torrent as written. Nothing is in
+            // the resume DB yet, so doubt stays dirty for the first real save.
+            if (self.store_writer == null or !self.stored) return;
+
             const tid = self.torrent_id_in_shared;
             const tc = if (tid) |id|
                 if (self.shared_event_loop) |sel| sel.getTorrentContext(id) else null
             else
                 null;
             const pending: []const u32 = if (tc) |context| context.pending_resume_durability.items else &.{};
+            const context_epoch: u64 = if (tc) |context| context.context_epoch else 0;
             const pending_gen: u64 = if (tc) |context| context.pending_resume_gen else 0;
 
             const doubt = pending.len > 0 or self.unverified_pieces != null or self.startup_recheck_requested;
             if (!doubt and !self.doubt_saved) {
                 self.doubt_dirty = false;
                 self.saved_doubt_tid = tid;
+                self.saved_doubt_context_epoch = context_epoch;
                 self.saved_doubt_pending_gen = pending_gen;
                 self.saved_doubt_needs_recheck = false;
                 return;
             }
             if (doubt and self.doubt_saved and !self.doubt_dirty and
                 self.saved_doubt_tid == tid and
+                self.saved_doubt_context_epoch == context_epoch and
                 self.saved_doubt_pending_gen == pending_gen and
                 self.saved_doubt_needs_recheck == self.startup_recheck_requested)
             {
@@ -4489,6 +4498,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 self.doubt_saved = false;
                 self.doubt_dirty = false;
                 self.saved_doubt_tid = tid;
+                self.saved_doubt_context_epoch = context_epoch;
                 self.saved_doubt_pending_gen = pending_gen;
                 self.saved_doubt_needs_recheck = false;
                 return;
@@ -4529,6 +4539,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             self.doubt_saved = true;
             self.doubt_dirty = false;
             self.saved_doubt_tid = tid;
+            self.saved_doubt_context_epoch = context_epoch;
             self.saved_doubt_pending_gen = pending_gen;
             self.saved_doubt_needs_recheck = needs_recheck;
         }
@@ -5688,4 +5699,88 @@ test "saveDoubt stack and heap bitfields match Bitfield.set" {
         try std.testing.expectEqual(@as(u64, 1), h.writer.submitted);
         try h.expectSavedDoubt(case.pieces, case.pending);
     }
+}
+
+test "saveDoubt waits until persistence is active" {
+    {
+        var h: DoubtTest = undefined;
+        try h.init(40);
+        defer h.deinit();
+        try h.loop.markPieceAwaitingDurability(h.tid, 3);
+
+        h.session.stored = false;
+        h.session.saveDoubt();
+        try std.testing.expectEqual(@as(u64, 0), h.writer.submitted);
+        try std.testing.expect(h.session.doubt_dirty);
+        try std.testing.expect(!h.session.doubt_saved);
+
+        h.session.stored = true;
+        h.session.saveDoubt();
+        try std.testing.expectEqual(@as(u64, 1), h.writer.submitted);
+        try std.testing.expect(!h.session.doubt_dirty);
+        try std.testing.expect(h.session.doubt_saved);
+        try h.expectSavedDoubt(40, &.{3});
+    }
+    {
+        var h: DoubtTest = undefined;
+        try h.init(40);
+        defer h.deinit();
+
+        h.session.store_writer = null;
+        h.session.noteUnverified(&.{4});
+        h.session.saveDoubt();
+        try std.testing.expectEqual(@as(u64, 0), h.writer.submitted);
+        try std.testing.expect(h.session.doubt_dirty);
+        try std.testing.expect(!h.session.doubt_saved);
+
+        h.session.store_writer = h.writer;
+        h.session.saveDoubt();
+        try std.testing.expectEqual(@as(u64, 1), h.writer.submitted);
+        try std.testing.expect(!h.session.doubt_dirty);
+        try std.testing.expect(h.session.doubt_saved);
+        try h.expectSavedDoubt(40, &.{4});
+    }
+}
+
+test "saveDoubt ignores out-of-range pending pieces on the stack path" {
+    var h: DoubtTest = undefined;
+    try h.init(40);
+    defer h.deinit();
+    try h.loop.markPieceAwaitingDurability(h.tid, 2);
+    try h.loop.markPieceAwaitingDurability(h.tid, 40);
+    try h.loop.markPieceAwaitingDurability(h.tid, 10_000);
+
+    h.session.saveDoubt();
+    try std.testing.expectEqual(@as(u64, 1), h.writer.submitted);
+    try h.expectSavedDoubt(40, &.{2});
+}
+
+test "saveDoubt writes after TorrentId reuse" {
+    var h: DoubtTest = undefined;
+    try h.init(40);
+    defer h.deinit();
+
+    // Save at generation zero so only the context identity distinguishes
+    // the next context with the same numeric TorrentId.
+    h.session.noteUnverified(&.{1});
+    h.session.saveDoubt();
+    try std.testing.expectEqual(@as(u64, 1), h.writer.submitted);
+
+    h.loop.removeTorrent(h.tid);
+    h.loop.free_torrent_ids.clearRetainingCapacity();
+    try h.loop.free_torrent_ids.append(h.allocator, h.tid);
+    const reused = try h.loop.addTorrentContext(.{
+        .shared_fds = &.{},
+        .info_hash = h.info_hash,
+        .peer_id = @splat(2),
+    });
+    try std.testing.expectEqual(h.tid, reused);
+    const tc = h.loop.getTorrentContext(reused).?;
+    try std.testing.expectEqual(@as(u64, 0), tc.pending_resume_gen);
+    try tc.pending_resume_durability.append(h.allocator, 5);
+    h.session.torrent_id_in_shared = reused;
+
+    h.session.saveDoubt();
+    try std.testing.expectEqual(@as(u64, 2), h.writer.submitted);
+    try h.expectSavedDoubt(40, &.{ 1, 5 });
 }

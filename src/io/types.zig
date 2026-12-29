@@ -292,6 +292,9 @@ pub const SeedCounts = struct {
 pub const TorrentContext = struct {
     /// Set by `EventLoop.addTorrentContext`.
     id: TorrentId = 0,
+    /// Unique per `EventLoop.addTorrentContext` call. A slot can be reused
+    /// with the same numeric id; this still tells the sessions apart.
+    context_epoch: u64 = 0,
     session: ?*const session_mod.Session = null,
     piece_tracker: ?*PieceTracker = null,
     shared_fds: []const posix.fd_t,
