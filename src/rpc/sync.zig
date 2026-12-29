@@ -521,14 +521,17 @@ pub const PeerSyncState = struct {
     const Snapshot = struct {
         rid: u64,
         torrent_hash: [40]u8,
-        peer_hashes: std.StringHashMap(u64),
+        peer_hashes: PeerEndpointKey.Map,
+        /// Heap keys are rare (endpoint strings longer than 64 bytes).
+        /// Skipping the map walk keeps deinit O(1) for real peers.
+        has_heap_keys: bool = false,
 
-        fn deinit(self: *Snapshot) void {
-            var iter = self.peer_hashes.iterator();
-            while (iter.next()) |entry| {
-                self.peer_hashes.allocator.free(entry.key_ptr.*);
+        fn deinit(self: *Snapshot, allocator: std.mem.Allocator) void {
+            if (self.has_heap_keys) {
+                var iter = self.peer_hashes.keyIterator();
+                while (iter.next()) |key| key.deinit(allocator);
             }
-            self.peer_hashes.deinit();
+            self.peer_hashes.deinit(allocator);
         }
     };
 
@@ -539,7 +542,7 @@ pub const PeerSyncState = struct {
     pub fn deinit(self: *PeerSyncState) void {
         for (&self.snapshots) |*slot| {
             if (slot.*) |*snap| {
-                snap.deinit();
+                snap.deinit(self.allocator);
                 slot.* = null;
             }
         }
@@ -563,11 +566,13 @@ pub const PeerSyncState = struct {
         var current: Snapshot = .{
             .rid = response_rid,
             .torrent_hash = if (torrent_hash.len == 40) torrent_hash[0..40].* else @splat(0),
-            .peer_hashes = .init(self.allocator),
+            .peer_hashes = .empty,
         };
-        errdefer current.deinit();
+        errdefer current.deinit(self.allocator);
+        try current.peer_hashes.ensureTotalCapacity(self.allocator, @intCast(peers.len));
 
-        var out = std.Io.Writer.Allocating.init(allocator);
+        const estimate = @min(128 +| peers.len *| @as(usize, if (full_update) 512 else 64), 1024 * 1024);
+        var out = try std.Io.Writer.Allocating.initCapacity(allocator, estimate);
         errdefer out.deinit();
 
         var json: std.json.Stringify = .{ .writer = &out.writer, .options = .{} };
@@ -584,21 +589,22 @@ pub const PeerSyncState = struct {
             // Several connections can share the WebAPI's address and port.
             // The first slot represents the endpoint in both the reply and
             // the snapshot, even if it is unchanged since the last poll.
-            const key = try peerKeyAlloc(self.allocator, peer);
-            const entry = current.peer_hashes.getOrPut(key) catch |err| {
-                self.allocator.free(key);
+            var key = try PeerEndpointKey.fromPeer(self.allocator, peer.ip, peer.port);
+            const entry = current.peer_hashes.getOrPut(self.allocator, key) catch |err| {
+                key.deinit(self.allocator);
                 return err;
             };
             if (entry.found_existing) {
-                self.allocator.free(key);
+                key.deinit(self.allocator);
                 continue;
             }
+            if (key.isHeap()) current.has_heap_keys = true;
             const hash = peerHash(peer);
             entry.value_ptr.* = hash;
             if (prev_snapshot) |prev| {
                 if (prev.peer_hashes.get(key) == hash) continue;
             }
-            try json.objectField(key);
+            try json.objectField(key.slice());
             try json.write(peerJson(peer));
         }
         try json.endObject();
@@ -606,10 +612,10 @@ pub const PeerSyncState = struct {
         try json.objectField("peers_removed");
         try json.beginArray();
         if (prev_snapshot) |prev| {
-            var iter = prev.peer_hashes.iterator();
-            while (iter.next()) |entry| {
-                if (!current.peer_hashes.contains(entry.key_ptr.*)) {
-                    try json.write(entry.key_ptr.*);
+            var iter = prev.peer_hashes.keyIterator();
+            while (iter.next()) |key| {
+                if (!current.peer_hashes.contains(key.*)) {
+                    try json.write(key.slice());
                 }
             }
         }
@@ -624,9 +630,9 @@ pub const PeerSyncState = struct {
         self.current_rid = response_rid;
         if (torrent_hash.len == 40) {
             const slot = response_rid % max_snapshots;
-            if (self.snapshots[slot]) |*old| old.deinit();
+            if (self.snapshots[slot]) |*old| old.deinit(self.allocator);
             self.snapshots[slot] = current;
-        } else current.deinit();
+        } else current.deinit(self.allocator);
         return body;
     }
 
@@ -709,12 +715,66 @@ fn peerHash(peer: anytype) u64 {
     return hasher.final();
 }
 
-fn peerKeyAlloc(allocator: std.mem.Allocator, peer: anytype) ![]u8 {
-    if (std.mem.indexOfScalar(u8, peer.ip, ':') != null and !std.mem.startsWith(u8, peer.ip, "[")) {
-        return std.fmt.allocPrint(allocator, "[{s}]:{}", .{ peer.ip, peer.port });
+/// A peer endpoint key ("ip:port" or "[ipv6]:port") stored inline when it fits.
+/// Real endpoints fit well within 64 bytes, so snapshots avoid per-peer heap
+/// allocations and can be freed without walking the map. Rare longer strings
+/// fall back to heap storage with identical behavior.
+const PeerEndpointKey = union(enum) {
+    inline_buf: Inline,
+    heap: []u8,
+
+    pub const max_inline = 64;
+
+    const Inline = struct {
+        len: u8,
+        buf: [max_inline]u8,
+    };
+
+    pub const Context = struct {
+        pub fn hash(_: Context, key: PeerEndpointKey) u64 {
+            return std.hash.Wyhash.hash(0, key.slice());
+        }
+
+        pub fn eql(_: Context, a: PeerEndpointKey, b: PeerEndpointKey) bool {
+            return std.mem.eql(u8, a.slice(), b.slice());
+        }
+    };
+
+    pub const Map = std.HashMapUnmanaged(PeerEndpointKey, u64, Context, 80);
+
+    fn fromPeer(allocator: std.mem.Allocator, ip: []const u8, port: u16) !PeerEndpointKey {
+        const bracketed = std.mem.indexOfScalar(u8, ip, ':') != null and !std.mem.startsWith(u8, ip, "[");
+        var buf: [max_inline]u8 = undefined;
+        const formatted = if (bracketed)
+            std.fmt.bufPrint(&buf, "[{s}]:{d}", .{ ip, port })
+        else
+            std.fmt.bufPrint(&buf, "{s}:{d}", .{ ip, port });
+        if (formatted) |bytes| {
+            var key: PeerEndpointKey = .{ .inline_buf = .{ .len = @intCast(bytes.len), .buf = undefined } };
+            @memcpy(key.inline_buf.buf[0..bytes.len], bytes);
+            return key;
+        } else |_| {
+            const owned = if (bracketed)
+                try std.fmt.allocPrint(allocator, "[{s}]:{d}", .{ ip, port })
+            else
+                try std.fmt.allocPrint(allocator, "{s}:{d}", .{ ip, port });
+            return .{ .heap = owned };
+        }
     }
-    return std.fmt.allocPrint(allocator, "{s}:{}", .{ peer.ip, peer.port });
-}
+
+    fn slice(self: *const PeerEndpointKey) []const u8 {
+        if (self.* == .inline_buf) return self.inline_buf.buf[0..self.inline_buf.len];
+        return self.heap;
+    }
+
+    fn isHeap(self: *const PeerEndpointKey) bool {
+        return self.* == .heap;
+    }
+
+    fn deinit(self: *PeerEndpointKey, allocator: std.mem.Allocator) void {
+        if (self.* == .heap) allocator.free(self.heap);
+    }
+};
 
 const PeerJson = struct {
     client: json_body.Text,
@@ -1275,6 +1335,157 @@ fn peerSnapshotAllocationFailure(a: std.mem.Allocator) !void {
 
 test "peer sync publishes only complete snapshots on allocation failure" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, peerSnapshotAllocationFailure, .{});
+}
+
+test "peer sync endpoint keys format inline and fall back to heap" {
+    const a = std.testing.allocator;
+    var v4 = try PeerEndpointKey.fromPeer(a, "127.0.0.1", 6881);
+    defer v4.deinit(a);
+    try std.testing.expect(!v4.isHeap());
+    try std.testing.expectEqualStrings("127.0.0.1:6881", v4.slice());
+
+    var v6 = try PeerEndpointKey.fromPeer(a, "2001:db8::1", 6881);
+    defer v6.deinit(a);
+    try std.testing.expect(!v6.isHeap());
+    try std.testing.expectEqualStrings("[2001:db8::1]:6881", v6.slice());
+
+    var bracketed = try PeerEndpointKey.fromPeer(a, "[2001:db8::1]", 6881);
+    defer bracketed.deinit(a);
+    try std.testing.expect(!bracketed.isHeap());
+    try std.testing.expectEqualStrings("[2001:db8::1]:6881", bracketed.slice());
+
+    var expected_buf: [128]u8 = undefined;
+    var long_ip: [70]u8 = @splat('a');
+    var long = try PeerEndpointKey.fromPeer(a, &long_ip, 6881);
+    defer long.deinit(a);
+    try std.testing.expect(long.isHeap());
+    try std.testing.expectEqualStrings(
+        try std.fmt.bufPrint(&expected_buf, "{s}:6881", .{@as([]const u8, &long_ip)}),
+        long.slice(),
+    );
+
+    var long_v6_ip: [64]u8 = @splat('a');
+    long_v6_ip[8] = ':';
+    var long_v6 = try PeerEndpointKey.fromPeer(a, &long_v6_ip, 6881);
+    defer long_v6.deinit(a);
+    try std.testing.expect(long_v6.isHeap());
+    try std.testing.expectEqualStrings(
+        try std.fmt.bufPrint(&expected_buf, "[{s}]:6881", .{@as([]const u8, &long_v6_ip)}),
+        long_v6.slice(),
+    );
+}
+
+test "peer sync delta handles IPv6 endpoints, changes and removals" {
+    var state = PeerSyncState.init(std.testing.allocator);
+    defer state.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var first = TestPeerList.peer;
+    first.ip = "2001:db8::1";
+    first.port = 6881;
+    first.client = "v6";
+    var duplicate = first;
+    duplicate.client = "duplicate";
+    var second = TestPeerList.peer;
+    second.ip = "[2001:db8::2]";
+    second.port = 6882;
+    second.client = "bracketed";
+    var rows = [_]SessionManager.PeerInfo{ first, duplicate, second };
+    var manager = TestPeerList{ .rows = &rows };
+    const key_first = "[2001:db8::1]:6881";
+    const key_second = "[2001:db8::2]:6882";
+
+    const full = try manager.poll(&state, a);
+    const peers = full.object.get("peers").?.object;
+    try std.testing.expectEqual(2, peers.count());
+    try std.testing.expectEqualStrings("v6", peers.get(key_first).?.object.get("client").?.string);
+    try std.testing.expectEqualStrings("bracketed", peers.get(key_second).?.object.get("client").?.string);
+
+    rows[2].downloaded += 1;
+    const changed = try manager.poll(&state, a);
+    const changed_peers = changed.object.get("peers").?.object;
+    try std.testing.expectEqual(1, changed_peers.count());
+    try std.testing.expectEqual(@as(i64, 4), changed_peers.get(key_second).?.object.get("downloaded").?.integer);
+    try std.testing.expectEqual(0, changed.object.get("peers_removed").?.array.items.len);
+
+    const unchanged = try manager.poll(&state, a);
+    try std.testing.expectEqual(0, unchanged.object.get("peers").?.object.count());
+    try std.testing.expectEqual(0, unchanged.object.get("peers_removed").?.array.items.len);
+
+    manager.rows = rows[0..2];
+    const removed = try manager.poll(&state, a);
+    const removed_items = removed.object.get("peers_removed").?.array.items;
+    try std.testing.expectEqual(1, removed_items.len);
+    try std.testing.expectEqualStrings(key_second, removed_items[0].string);
+
+    manager.rows = &.{};
+    const gone = try manager.poll(&state, a);
+    const gone_items = gone.object.get("peers_removed").?.array.items;
+    try std.testing.expectEqual(1, gone_items.len);
+    try std.testing.expectEqualStrings(key_first, gone_items[0].string);
+}
+
+test "peer sync frees long endpoint keys held by snapshots" {
+    var state = PeerSyncState.init(std.testing.allocator);
+    defer state.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var long_ip: [70]u8 = @splat('b');
+    var rows = [_]SessionManager.PeerInfo{TestPeerList.peer};
+    rows[0].ip = &long_ip;
+    var manager = TestPeerList{ .rows = &rows };
+    const key = try std.fmt.allocPrint(a, "{s}:6881", .{@as([]const u8, &long_ip)});
+
+    const full = try manager.poll(&state, a);
+    try std.testing.expect(full.object.get("peers").?.object.get(key) != null);
+    const unchanged = try manager.poll(&state, a);
+    try std.testing.expectEqual(0, unchanged.object.get("peers").?.object.count());
+
+    manager.rows = &.{};
+    const gone = try manager.poll(&state, a);
+    const removed_items = gone.object.get("peers_removed").?.array.items;
+    try std.testing.expectEqual(1, removed_items.len);
+    try std.testing.expectEqualStrings(key, removed_items[0].string);
+}
+
+test "peer sync snapshots allocate once per poll regardless of peer count" {
+    var counting = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var state = PeerSyncState.init(counting.allocator());
+    defer state.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const count = 50;
+    var rows: [count]SessionManager.PeerInfo = undefined;
+    var ips: [count][32]u8 = undefined;
+    for (&rows, &ips, 0..) |*row, *buf, i| {
+        const ip = if (i % 2 == 0)
+            try std.fmt.bufPrint(buf, "10.0.{d}.{d}", .{ i / 256, i % 256 })
+        else
+            try std.fmt.bufPrint(buf, "2001:db8::{x}", .{i});
+        row.* = TestPeerList.peer;
+        row.ip = ip;
+        row.port = @intCast(6881 + i);
+    }
+    var manager = TestPeerList{ .rows = &rows };
+
+    const before_full = counting.allocations;
+    const full_body = try state.computeDelta(&manager, a, TestPeerList.hash, 0);
+    try std.testing.expectEqual(before_full + 1, counting.allocations);
+    const full = try std.json.parseFromSliceLeaky(std.json.Value, a, full_body, .{});
+    try std.testing.expectEqual(@as(usize, count), full.object.get("peers").?.object.count());
+
+    const before_delta = counting.allocations;
+    const delta_body = try state.computeDelta(&manager, a, TestPeerList.hash, state.current_rid);
+    try std.testing.expectEqual(before_delta + 1, counting.allocations);
+    const delta = try std.json.parseFromSliceLeaky(std.json.Value, a, delta_body, .{});
+    try std.testing.expectEqual(@as(usize, 0), delta.object.get("peers").?.object.count());
+    try std.testing.expectEqual(@as(usize, 0), delta.object.get("peers_removed").?.array.items.len);
 }
 
 test "global ratio is a string and is - without downloads or uploads" {
