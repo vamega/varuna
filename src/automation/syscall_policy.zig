@@ -208,7 +208,62 @@ pub fn run(shell: *Shell, args: []const []const u8) !void {
     const trace_dir = try shell.path(&.{ dir, "trace" });
     try shell.makePath(trace_dir);
     try work(shell, dir, trace_dir);
+    try expectNodeTraces(trace_dir, trace_prefixes[0..]);
     try check(shell, trace_dir);
+}
+
+/// Every daemon that `work` starts, by the start of its trace file names.
+const trace_prefixes = [_][]const u8{
+    "seeder.trace.",
+    "tcp.trace.",
+    "utp.trace.",
+    "v2-seeder.trace.",
+    "v2-leecher.trace.",
+};
+
+/// Fails unless `trace_dir` has a non-empty trace for each named daemon. strace
+/// with `-ff` names each thread's file `<label>.trace.<tid>`, and threads with
+/// no traced calls leave empty files. `check` stays general for other trace
+/// directories; this guard belongs to the full `run`.
+fn expectNodeTraces(trace_dir: []const u8, comptime prefixes: []const []const u8) !void {
+    var traces = try fs.cwd().openDir(trace_dir, .{ .iterate = true });
+    defer traces.close();
+    var seen: [prefixes.len]bool = @splat(false);
+    var files = traces.iterate();
+    while (try files.next()) |file| {
+        const stat = traces.statFile(file.name) catch continue;
+        if (stat.size == 0) continue;
+        for (prefixes, 0..) |prefix, i| {
+            if (std.mem.startsWith(u8, file.name, prefix)) seen[i] = true;
+        }
+    }
+    for (prefixes, seen) |prefix, present| {
+        if (!present) {
+            printReport("no trace of the daemon {s} in {s}\n", .{ prefix, trace_dir });
+            return error.MissingTrace;
+        }
+    }
+}
+
+test "a missing daemon trace is an error" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer allocator.free(dir_path);
+
+    // All but one daemon, plus an empty file for the missing one.
+    var name_buf: [64]u8 = undefined;
+    for (trace_prefixes[0 .. trace_prefixes.len - 1]) |prefix| {
+        const name = try std.fmt.bufPrint(&name_buf, "{s}1", .{prefix});
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = name, .data = "x" });
+    }
+    const last = try std.fmt.bufPrint(&name_buf, "{s}1", .{trace_prefixes[trace_prefixes.len - 1]});
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = last, .data = "" });
+    try std.testing.expectError(error.MissingTrace, expectNodeTraces(dir_path, trace_prefixes[0..]));
+
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = last, .data = "x" });
+    try expectNodeTraces(dir_path, trace_prefixes[0..]);
 }
 
 /// Judges the traces in a directory, as `straceArgv` writes them.
@@ -315,10 +370,13 @@ fn fileRoot(allocator: std.mem.Allocator, hashes: []const [32]u8, piece_length: 
     return try layerRoot(allocator, padded);
 }
 
-/// Writes a single-file pure v2 torrent without `piece layers`. A seeder of it
-/// has to read the file to build the tree that a BEP 52 peer asks for; a
-/// torrent with the layers answers from memory. The returned Fixture carries
-/// only the fields that `Node` uses, and its payload is this one file.
+/// Writes a single-file pure v2 torrent without `piece layers`. BEP 52
+/// `.torrent` files normally carry `piece layers` for files with more than one
+/// piece, but we intentionally omit that dictionary (as a magnet-fetched v2
+/// `info` dictionary would) so the seeder cannot answer from metainfo memory
+/// and must read the file from disk to build the Merkle tree a peer asks for.
+/// The returned Fixture carries only the fields that `Node` uses, and its
+/// payload is this one file.
 fn createV2Fixture(shell: *Shell, dir: []const u8, tracker_url: []const u8) !Fixture {
     const allocator = shell.arena.allocator();
     const root = try shell.path(&.{ dir, "source" });
@@ -331,8 +389,8 @@ fn createV2Fixture(shell: *Shell, dir: []const u8, tracker_url: []const u8) !Fix
     const root_hash = try fileRoot(allocator, hashes, v2.piece_length);
 
     var output: std.ArrayList(u8) = .empty;
-    try output.print(allocator, "d8:announce{d}:{s}4:infod9:file treed6:{s}d0:d6:lengthi{d}e11:pieces root32:", .{
-        tracker_url.len, tracker_url, v2.name, v2.size,
+    try output.print(allocator, "d8:announce{d}:{s}4:infod9:file treed{d}:{s}d0:d6:lengthi{d}e11:pieces root32:", .{
+        tracker_url.len, tracker_url, v2.name.len, v2.name, v2.size,
     });
     try output.appendSlice(allocator, &root_hash);
     try output.print(allocator, "eee12:meta versioni2e4:name{d}:{s}12:piece lengthi{d}eee", .{
