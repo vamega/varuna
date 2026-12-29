@@ -1932,7 +1932,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
 
             self.endSeeding();
             self.state = .checking;
-            sel.startRecheckOf(
+            sel.startLiveRecheckOf(
                 session,
                 self.shared_fds.?,
                 self.shared_file_devices orelse &.{},

@@ -1531,6 +1531,53 @@ test "a read-only live recheck survives NoSpaceLeft from another torrent on the 
     try w.pump(5);
 }
 
+test "live recheck and disk-op timeouts on torrent id zero share one origin on a multi-device pool" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const a = try w.add("zero-a.bin");
+    try testing.expectEqual(@as(TorrentId, 0), a.session.torrent_id_in_shared.?);
+    const b = try w.add("zero-b.bin");
+    const c = try w.add("zero-c.bin");
+    const pool = StorageDevice{ .backing = 50, .mount = 50, .multi_device_pool = true };
+    try w.setStorageDevice(a, pool);
+    try w.setStorageDevice(b, pool);
+    try w.setStorageDevice(c, pool);
+    const a_slot = try w.connectSeeder(a);
+    try w.pump(20);
+    try testing.expectEqual(.seeding, a.stats().state);
+    const b_tid = b.session.torrent_id_in_shared.?;
+    const c_tid = c.session.torrent_id_in_shared.?;
+    try testing.expect(b_tid != 0 and c_tid != 0);
+
+    w.el.io.config.hostility = .none;
+    w.el.io.config.faults.read_latency_ns = 10 * std.time.ns_per_s;
+    w.el.io.config.faults.uncancellable_disk = true;
+    w.el.disk_watchdog.timeout_ms = 1_000;
+
+    // Queue the disk-op read first so its watchdog expires before the recheck.
+    const request = [_]u8{ 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, piece_size };
+    varuna.io.seed_handler.servePieceRequest(&w.el, a_slot, &request);
+    try w.pump(1);
+    try testing.expectEqual(@as(usize, 1), w.el.pending_reads.items.len);
+
+    try testing.expect(try a.session.forceRecheckLive());
+    try w.pump(8);
+    try testing.expectEqual(.@"error", a.stats().state);
+    try testing.expectEqual(@as(?disk_failure.Failure, null), w.el.getTorrentContext(b_tid).?.disk.failure);
+    try testing.expect(b.stats().state != .@"error");
+    try testing.expectEqual(@as(?disk_failure.Failure, null), w.el.getTorrentContext(c_tid).?.disk.failure);
+
+    // A distinct torrent timing out on the same pool still confirms it.
+    disk_io.failTorrent(&w.el, c_tid, .{ .operation = .write, .err = error.DiskIoTimeout, .file_index = 0 });
+    try testing.expectEqual(error.DiskIoTimeout, w.el.getTorrentContext(b_tid).?.disk.failure.?.err);
+
+    try w.el.io.advance(10 * std.time.ns_per_s);
+    try w.pump(20);
+    try testing.expectEqual(@as(usize, 0), w.el.pending_reads.items.len);
+    try testing.expectEqual(@as(u32, 0), w.el.open_rechecks);
+}
+
 test "two detached eviction timeouts from one torrent do not confirm a multi-device pool" {
     const sim_io = try SimIO.init(testing.allocator, .{
         .hostility = .none,

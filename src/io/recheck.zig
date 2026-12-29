@@ -88,6 +88,9 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
         io: *IO,
         hasher: *Hasher,
         torrent_id: u32,
+        /// Attached torrent for a live recheck; null for startup rechecks,
+        /// whose placeholder `torrent_id` may collide with a live id zero.
+        owner_torrent_id: ?types.TorrentId = null,
         /// Routes hash results back here; see `EventLoop.startRecheckOf`.
         id: u32 = 0,
 
@@ -332,7 +335,9 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
                 if (!self.failure_propagated) {
                     self.failure_propagated = true;
                     if (self.event_loop) |el| {
-                        disk_io.failDeviceFrom(el, device, failure, null, disk_io.recheckTimeoutSourceKey(self.id));
+                        const origin_tid = self.owner_torrent_id;
+                        const origin_key: u64 = if (origin_tid) |tid| @as(u64, tid) else disk_io.recheckTimeoutSourceKey(self.id);
+                        disk_io.failDeviceFrom(el, device, failure, origin_tid, origin_key);
                     }
                 }
             }

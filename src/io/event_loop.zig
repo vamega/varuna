@@ -3821,6 +3821,38 @@ pub fn EventLoopOf(comptime IO: type) type {
             on_complete: ?*const fn (*AsyncRecheck) void,
             caller_ctx: ?*anyopaque,
         ) !void {
+            return self.startRecheckInternal(session, fds, file_devices, torrent_id, known_complete, candidates, on_complete, caller_ctx, null);
+        }
+
+        /// Like `startRecheckOf`, but for a live recheck attached to
+        /// `owner_torrent_id`. Share that torrent's origin key so concurrent
+        /// recheck and disk-op timeouts cannot confirm a multi-device pool.
+        pub fn startLiveRecheckOf(
+            self: *Self,
+            session: *const @import("../torrent/session.zig").Session,
+            fds: []const posix.fd_t,
+            file_devices: []const ?disk_failure.StorageDevice,
+            torrent_id: TorrentId,
+            known_complete: ?*const Bitfield,
+            candidates: ?*const Bitfield,
+            on_complete: ?*const fn (*AsyncRecheck) void,
+            caller_ctx: ?*anyopaque,
+        ) !void {
+            return self.startRecheckInternal(session, fds, file_devices, torrent_id, known_complete, candidates, on_complete, caller_ctx, torrent_id);
+        }
+
+        fn startRecheckInternal(
+            self: *Self,
+            session: *const @import("../torrent/session.zig").Session,
+            fds: []const posix.fd_t,
+            file_devices: []const ?disk_failure.StorageDevice,
+            torrent_id: TorrentId,
+            known_complete: ?*const Bitfield,
+            candidates: ?*const Bitfield,
+            on_complete: ?*const fn (*AsyncRecheck) void,
+            caller_ctx: ?*anyopaque,
+            owner_torrent_id: ?TorrentId,
+        ) !void {
             if (self.is_deiniting) return error.Canceled;
             self.wireDiskWatchdog();
             const h = self.hasher orelse return error.NoHasher;
@@ -3846,6 +3878,7 @@ pub fn EventLoopOf(comptime IO: type) type {
                 return err;
             };
             rc.file_devices = file_devices;
+            rc.owner_torrent_id = owner_torrent_id;
             // Rechecks at startup run before the torrent has an id, so hash
             // results are routed by this one.
             rc.id = self.next_recheck_id;
