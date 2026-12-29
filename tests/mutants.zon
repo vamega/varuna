@@ -5802,7 +5802,7 @@
     .{
         .name = "merkle-reader-cap-unbounded",
         .file = "src/io/hash_messages.zig",
-        .old = "        if (self.merkle_readers.items.len >= max_merkle_readers or\n            (self.merkle_readers.items.len > 0 and\n                self.merkle_reader_bytes +| sizing.total_bytes > self.merkle_reader_bytes_limit))\n        {\n            return error.TooManyMerkleReaders;\n        }",
+        .old = "        if (self.merkle_readers.items.len >= max_merkle_readers or\n            self.merkle_reader_bytes +| sizing.total_bytes > self.merkle_reader_bytes_limit)\n        {\n            return error.TooManyMerkleReaders;\n        }",
         .new = "        if (false) return error.TooManyMerkleReaders;",
     },
     .{

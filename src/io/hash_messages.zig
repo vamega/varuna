@@ -36,9 +36,8 @@ const pause_seconds = 60;
 const max_cached_trees = 32;
 /// Maximum concurrent async BEP 52 Merkle readers across the event loop.
 pub const max_merkle_readers: usize = 16;
-/// Maximum combined `chunk_buf` + `hashes` bytes held by concurrent readers.
-/// When no readers are active, a single reader is still admitted so a file
-/// with a large piece or tree can always make progress.
+/// Maximum combined `chunk_buf` + `hashes` bytes held by active readers.
+/// Enforced unconditionally, including when no readers are currently active.
 pub const max_merkle_reader_bytes: usize = 32 * 1024 * 1024;
 
 pub fn addTorrent(self: anytype, tc: *TorrentContext) !void {
@@ -600,8 +599,7 @@ fn submitJob(self: anytype, tc: *TorrentContext, slot: u16, request: Request, jo
     // New readers are bounded by both count and combined buffer/hash memory.
     if (!cache.hasPendingJob(job)) {
         if (self.merkle_readers.items.len >= max_merkle_readers or
-            (self.merkle_readers.items.len > 0 and
-                self.merkle_reader_bytes +| sizing.total_bytes > self.merkle_reader_bytes_limit))
+            self.merkle_reader_bytes +| sizing.total_bytes > self.merkle_reader_bytes_limit)
         {
             return error.TooManyMerkleReaders;
         }
@@ -1594,8 +1592,8 @@ test "active Merkle readers enforce count and byte caps while allowing coalescin
         try testing.expectEqual(@as(usize, 0), fixture.el.merkle_reader_bytes);
     }
 
-    // 2. Byte cap: a single reader is still admitted when idle even above the limit,
-    //    a second distinct reader exceeding `merkle_reader_bytes_limit` is rejected,
+    // 2. Byte cap: enforced unconditionally even when 0 readers are active,
+    //    rejects a second distinct reader exceeding `merkle_reader_bytes_limit`,
     //    while a coalescing request onto the active reader still attaches.
     {
         var fixture: SimFixture = undefined;
@@ -1606,15 +1604,24 @@ test "active Merkle readers enforce count and byte caps while allowing coalescin
         });
         defer fixture.deinit();
 
-        // Set limit smaller than one reader's 32 KiB chunk_buf so the first
-        // reader is allowed (idle progress guarantee) and any 2nd distinct reader is rejected.
-        fixture.el.merkle_reader_bytes_limit = 16 * 1024;
+        const one_reader_bytes = piece_len + 2 * @sizeOf([32]u8);
         const req0: Request = .{ .pieces_root = big_root, .base_layer = 0, .index = 0, .length = 2, .proof_layers = 5 };
         const req1: Request = .{ .pieces_root = big_root, .base_layer = 0, .index = 2, .length = 2, .proof_layers = 5 };
 
+        // Even with 0 active readers, a request exceeding the byte cap is rejected without allocating.
+        fixture.el.merkle_reader_bytes_limit = 16 * 1024;
+        try fixture.receive(0, 21, &req0.encode());
+        try testing.expectEqual(@as(usize, 0), fixture.el.merkle_readers.items.len);
+        try testing.expectEqual(@as(usize, 0), fixture.el.merkle_reader_bytes);
+        try testing.expectEqual(@as(usize, 1), fixture.sent(0).len);
+        try testing.expectEqual(@as(u8, 23), fixture.sent(0)[0][0]);
+        try testing.expectEqualSlices(u8, &req0.encode(), fixture.sent(0)[0][1..]);
+
+        // Room for exactly one reader: first reader fits, second distinct reader is rejected.
+        fixture.el.merkle_reader_bytes_limit = one_reader_bytes;
         try fixture.receive(0, 21, &req0.encode());
         try testing.expectEqual(@as(usize, 1), fixture.el.merkle_readers.items.len);
-        try testing.expectEqual(piece_len + 2 * @sizeOf([32]u8), fixture.el.merkle_reader_bytes);
+        try testing.expectEqual(one_reader_bytes, fixture.el.merkle_reader_bytes);
 
         // Second distinct reader hits byte cap -> rejected.
         try fixture.receive(1, 21, &req1.encode());
@@ -1627,7 +1634,8 @@ test "active Merkle readers enforce count and byte caps while allowing coalescin
 
         try fixture.el.io.advance(10 * std.time.ns_per_ms);
         takeResults(fixture.el);
-        try testing.expectEqual(@as(u8, 22), fixture.sent(0)[0][0]);
+        try testing.expectEqual(@as(usize, 2), fixture.sent(0).len);
+        try testing.expectEqual(@as(u8, 22), fixture.sent(0)[1][0]);
         try testing.expectEqual(@as(u8, 22), fixture.sent(1)[1][0]);
         try testing.expectEqual(@as(usize, 0), fixture.el.merkle_reader_bytes);
     }
