@@ -41,7 +41,9 @@
   forced rechecks enroll in `SessionManager.busy` on both live and restart
   paths, and disk failures / completed downloads append to the event loop's
   O(1)-empty `urgent_torrents` list, which `tickSessions` drains before the
-  periodic scan. Idle ticks only read an empty list length.
+  periodic scan. Idle ticks only read an empty list length. Urgent lookup
+  also resolves hybrid torrents keyed by their truncated v2 hash and checks
+  the session's attached `torrent_id`.
 - Added regression tests and mutants for the lazy peer view, the pending-send
   fresh cursor, and the many-session scan cadence.
 

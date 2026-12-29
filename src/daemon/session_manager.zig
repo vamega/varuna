@@ -3943,7 +3943,12 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 while (el.urgent_torrents.pop()) |torrent_id| {
                     const tc = el.getTorrentContext(torrent_id) orelse continue;
                     const hex = std.fmt.bytesToHex(tc.info_hash, .lower);
-                    const session = self.sessions.get(&hex) orelse continue;
+                    const session = self.sessions.get(&hex) orelse blk: {
+                        const v2 = tc.info_hash_v2 orelse continue;
+                        const v2_hex = std.fmt.bytesToHex(v2, .lower);
+                        break :blk self.sessions.get(&v2_hex) orelse continue;
+                    };
+                    if (session.torrent_id_in_shared != torrent_id) continue;
                     if (self.stepSession(session, &completing_move)) new_seed = true;
                     if (isBusy(session)) self.noteBusy(session);
                 }
@@ -5481,6 +5486,73 @@ test "disk failure and completion step a large collection on the next pass" {
     loop.clock.advanceMs(std.time.ms_per_s);
     _ = sm.tickSessions();
     try std.testing.expectEqual(@as(usize, 3 + count), sm.step_steps);
+}
+
+test "a hybrid torrent keyed by its v2 hash steps immediately on an urgent notification" {
+    const a = std.testing.allocator;
+    const SimIO = @import("../io/sim_io.zig").SimIO;
+    const SimLoop = event_loop_mod.EventLoopOf(SimIO);
+    const SimSession = torrent_session_mod.TorrentSessionOf(SimIO);
+    const SimManager = SessionManagerOf(SimIO);
+    var loop = try SimLoop.initBareWithIOCapacity(a, try SimIO.init(a, .{}), 0, 1);
+    defer loop.deinit();
+    loop.clock = Clock.simAtMs(0);
+    var sm = SimManager.init(a);
+    defer sm.deinit();
+    defer sm.sessions.clearRetainingCapacity();
+    sm.shared_event_loop = &loop;
+
+    const count = SessionScan.per_pass_max + 1;
+    const sessions = try a.alloc(SimSession, count);
+    defer a.free(sessions);
+    var v2: [32]u8 = undefined;
+    for (&v2, 0..) |*byte, i| byte.* = @truncate(0x80 + i);
+    const v2_truncated: [20]u8 = v2[0..20].*;
+    for (sessions, 0..) |*session, i| {
+        session.* = .{
+            .allocator = a,
+            .state = .paused,
+            .torrent_bytes = "",
+            .save_path = "",
+            .info_hash = @splat(0x33),
+            .info_hash_hex = undefined,
+            .name = "",
+            .total_size = 0,
+            .piece_count = 0,
+            .added_on = 0,
+            .peer_id = @splat(0),
+            .tracker_key = @splat(0),
+            .shared_event_loop = &loop,
+        };
+        if (i == 0) {
+            // A hybrid torrent added through a v2-only magnet is keyed by
+            // its truncated v2 hash, which differs from its v1 info hash.
+            session.info_hash_v2 = v2;
+            session.info_hash_hex = std.fmt.bytesToHex(v2_truncated, .lower);
+        } else {
+            var suffix: [8]u8 = undefined;
+            std.mem.writeInt(u64, &suffix, i, .big);
+            @memcpy(session.info_hash[12..20], &suffix);
+            session.info_hash_hex = std.fmt.bytesToHex(session.info_hash, .lower);
+        }
+        try sm.sessions.put(&session.info_hash_hex, session);
+    }
+    // Start the one-second schedule.
+    _ = sm.tickSessions();
+    try std.testing.expectEqual(@as(usize, 0), sm.step_steps);
+
+    const hybrid = &sessions[0];
+    try std.testing.expect(!std.mem.eql(u8, &hybrid.info_hash, &v2_truncated));
+    const tid = try loop.addTorrentContext(.{
+        .shared_fds = &.{},
+        .info_hash = hybrid.info_hash,
+        .peer_id = @splat(0),
+        .info_hash_v2 = v2_truncated,
+    });
+    hybrid.torrent_id_in_shared = tid;
+    loop.noteSessionAttention(tid);
+    _ = sm.tickSessions();
+    try std.testing.expectEqual(@as(usize, 1), sm.step_steps);
 }
 
 test "torrents that wait for a check get their steps a part in each pass" {
