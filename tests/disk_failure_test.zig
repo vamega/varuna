@@ -1183,3 +1183,80 @@ test "a destroyed recheck timeout uses its snapshotted device after session slic
     try testing.expectEqual(@as(u32, 0), w.el.open_rechecks);
     try testing.expectEqual(@as(usize, 0), w.el.disk_watchdog.expired_pending);
 }
+
+test "canceling many concurrent hung rechecks tracks every ending recheck" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const t = try w.add("many.bin");
+    const unrelated = try w.add("unrelated.bin");
+
+    w.el.io.config.hostility = .none;
+    w.el.io.config.faults.read_latency_ns = 10 * std.time.ns_per_s;
+    w.el.io.config.faults.uncancellable_disk = true;
+    w.el.recheck_budget.max_reads = 1_000;
+    const tid = t.session.torrent_id_in_shared.?;
+    for (0..20) |_| {
+        try w.el.startRecheckOf(
+            &t.session.session.?,
+            t.session.shared_fds.?,
+            t.session.shared_file_devices orelse &.{},
+            tid,
+            null,
+            null,
+            null,
+            null,
+        );
+    }
+    try testing.expectEqual(@as(usize, 20), w.el.rechecks.items.len);
+    try testing.expectEqual(@as(u32, 20), w.el.open_rechecks);
+
+    w.el.cancelAllRechecks();
+    try testing.expectEqual(@as(usize, 0), w.el.rechecks.items.len);
+    try testing.expectEqual(@as(usize, 0), w.el.untracked_ending_rechecks);
+    try testing.expectEqual(@as(usize, 20), w.el.ending_rechecks.items.len);
+    try testing.expectEqual(@as(u32, 20), w.el.open_rechecks);
+
+    // An unrelated store retires cleanly while all ending rechecks hang.
+    unrelated.session.stop();
+    try testing.expectEqual(@as(usize, 0), w.el.retired_stores.items.len);
+
+    try w.el.io.advance(10 * std.time.ns_per_s);
+    try w.el.tick();
+    try testing.expectEqual(@as(usize, 0), w.el.ending_rechecks.items.len);
+    try testing.expectEqual(@as(u32, 0), w.el.open_rechecks);
+    t.session.stop();
+    try w.pump(5);
+}
+
+test "a late physical completion after a fresh torrent starts does not fail the fresh torrent" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    w.el.io.config.hostility = .none;
+    w.el.io.config.faults.write_latency_ns = 10 * std.time.ns_per_s;
+    w.el.io.config.faults.uncancellable_disk = true;
+    w.el.disk_watchdog.timeout_ms = 1_000;
+
+    const old = try w.add("old.bin");
+    try w.setDevice(old, 1);
+    _ = try w.connectSeeder(old);
+    try w.pump(8);
+    try testing.expectEqual(.@"error", old.stats().state);
+    try testing.expect(old.session.torrent_id_in_shared == null);
+    try testing.expect(w.el.pending_writes.count() > 0);
+
+    const fresh = try w.add("fresh.bin");
+    try w.setDevice(fresh, 1);
+    const fresh_tid = fresh.session.torrent_id_in_shared.?;
+    try testing.expect(w.el.getTorrentContext(fresh_tid) != null);
+    try testing.expectEqual(@as(?disk_failure.Failure, null), w.el.getTorrentContext(fresh_tid).?.disk.failure);
+
+    // Deliver the old op's late completion. Its timeout was already reported,
+    // so it must not fail the new torrent on the same device.
+    try w.pump(50);
+    try testing.expectEqual(@as(usize, 0), w.el.pending_writes.count());
+    try testing.expect(w.el.getTorrentContext(fresh_tid) != null);
+    try testing.expectEqual(@as(?disk_failure.Failure, null), w.el.getTorrentContext(fresh_tid).?.disk.failure);
+    try testing.expect(fresh.stats().state != .@"error");
+}

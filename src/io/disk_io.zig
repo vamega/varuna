@@ -44,6 +44,7 @@ pub fn DiskOpOf(comptime EL: type) type {
         /// Called once, after returning the op to its pool.
         on_done: *const fn (el: *EL, owner_id: u32, ok: bool) void,
         retries: u8 = 0,
+        timeout_reported: bool = false,
 
         pub fn submit(self: *Self) void {
             if (comptime @hasField(@TypeOf(self.el.*), "disk_watchdog")) {
@@ -102,6 +103,8 @@ pub fn DiskOpOf(comptime EL: type) type {
         }
 
         fn failTimeout(self: *Self) void {
+            if (self.timeout_reported) return;
+            self.timeout_reported = true;
             const failure: Failure = .{
                 .operation = switch (self.data) {
                     .read => .read,

@@ -3808,9 +3808,12 @@ pub fn EventLoopOf(comptime IO: type) type {
                 on_complete,
                 caller_ctx,
             );
-            // Reserve the tracker slot now so destroyRecheck cannot fail open
-            // on OOM after reads are in flight.
-            self.ending_rechecks.ensureUnusedCapacity(self.allocator, 1) catch |err| {
+            // Reserve slots for every active and ending recheck plus this
+            // one so destroying them together cannot fail open on OOM.
+            self.ending_rechecks.ensureTotalCapacity(
+                self.allocator,
+                self.ending_rechecks.items.len + self.rechecks.items.len + 1,
+            ) catch |err| {
                 rc.destroy();
                 return err;
             };

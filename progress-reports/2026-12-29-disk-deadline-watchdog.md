@@ -15,6 +15,7 @@
 - Track `cancel_submitted` to prevent duplicate cancels when an inline cancel completes inside `on_timeout`; track `timed_out_changes` so quarantined eviction flushes do not starve healthy pool files.
 - Finalize a waiting `LastSync` immediately with `failed = true` after a fatal earlier-sweep error instead of submitting another fsync onto a failed disk.
 - Reworked `disk-timeout-sync-publishes-durable` to bypass only the timeout guards, and confirmed it is caught by `periodic sync watchdog timeout never publishes durable pieces`.
+- Reserved `ending_rechecks` capacity for every active plus ending recheck at start time, and guarded `DiskOp.failTimeout` with `timeout_reported` so a late physical completion cannot fail a fresh torrent started on the same `st_dev`.
 
 ## What was learned
 - Expiration must be sequenced before blocking I/O, but existing tests that simulate long wall-clock jumps with real kernel I/O need an explicit larger watchdog deadline; a real `io_uring` CQE may not have been dispatched yet even when the filesystem work finished.
