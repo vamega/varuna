@@ -1102,6 +1102,71 @@ test "disk scheduler: early-canceled target decrements physical without read sam
     try testing.expect(observed.read_ok);
 }
 
+test "disk scheduler: rechecks with trailing known-complete pieces complete together" {
+    const allocator = testing.allocator;
+    const piece_count: u32 = 6;
+    const piece_len: u32 = 64;
+    const fd: posix.fd_t = 123;
+    const built = try buildRecheckSession(allocator, piece_count, piece_len);
+    defer built.session.deinit(allocator);
+    defer allocator.free(built.data);
+
+    var known = try Bitfield.init(allocator, piece_count);
+    defer known.deinit(allocator);
+    try known.set(4);
+    try known.set(5);
+
+    var el = try initLoop(allocator, .{ .hostility = .none });
+    defer el.deinit();
+    try el.io.setFileBytes(fd, built.data);
+    const devs = [_]?StorageDevice{.{ .backing = 851, .mount = 851 }};
+    const fds = [_]posix.fd_t{fd};
+
+    const Done = struct {
+        done: bool = false,
+        fn cb(rc: *EL.AsyncRecheck) void {
+            const self: *@This() = @ptrCast(@alignCast(rc.caller_ctx.?));
+            self.done = true;
+        }
+    };
+    var done0: Done = .{};
+    var done1: Done = .{};
+    try el.startRecheckOf(&built.session, &fds, &devs, 0, &known, null, Done.cb, &done0);
+    try el.startRecheckOf(&built.session, &fds, &devs, 1, &known, null, Done.cb, &done1);
+
+    for (0..800) |_| {
+        const step = 100 * ns_per_us;
+        el.clock.advanceNs(step);
+        try el.io.advance(step);
+        try el.tick();
+        if (done0.done and done1.done) break;
+    }
+    try testing.expect(done0.done);
+    try testing.expect(done1.done);
+    try testing.expectEqual(piece_count, el.rechecks.items[0].complete_pieces.count);
+    try testing.expectEqual(piece_count, el.rechecks.items[1].complete_pieces.count);
+    const id = el.disk_scheduler.resolve(devs[0], el.clock.monotonicMs());
+    try testing.expectEqual(@as(u32, 0), el.disk_scheduler.domain(id).totalOutstanding());
+    try testing.expectEqual(@as(u32, 0), el.disk_scheduler.domain(id).totalPhysical());
+}
+
+test "disk scheduler: t=0 samples still resample after a 16 second idle gap" {
+    var sched: ds.Scheduler = .{};
+    const id = sched.resolve(.{ .backing = 861, .mount = 861 }, 0);
+    const d = sched.domain(id);
+    for (0..16) |_| {
+        const sample = sched.onPhysicalStart(id, .fast_read, 0);
+        try testing.expect(sample.sampled);
+        sched.onPhysicalComplete(sample, 0, true);
+    }
+    try testing.expect(d.read_delay.total_samples >= 16);
+    try testing.expect(d.read_delay.isFastStable(d.profile));
+    d.sample_counter = 0;
+    const after = 16 * std.time.us_per_s;
+    const sample = sched.onPhysicalStart(id, .fast_read, after);
+    try testing.expect(sample.sampled);
+}
+
 test "disk scheduler: 16 second idle gap samples the first renewed read" {
     var sched: ds.Scheduler = .{};
     const id = sched.resolve(.{ .backing = 841, .mount = 841 }, 1_000);

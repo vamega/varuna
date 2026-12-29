@@ -466,7 +466,7 @@ pub const StorageDomain = struct {
 
     fn decideSampled(self: *StorageDomain, now_us: u64) bool {
         if (now_us < self.full_sample_until_us) return true;
-        if (self.read_delay.last_sample_us != 0 and
+        if (self.read_delay.total_samples != 0 and
             now_us >= self.read_delay.last_sample_us and
             now_us - self.read_delay.last_sample_us >= DelayController.history_us)
         {

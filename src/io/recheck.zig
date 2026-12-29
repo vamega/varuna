@@ -555,6 +555,7 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
             self.enterLifecycle();
             defer self.leaveLifecycle();
             self.submitPieces();
+            self.checkComplete();
         }
 
         /// Like `fill`, reporting whether any piece slot or progress occurred.
@@ -564,7 +565,10 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
             const before_next = self.next_piece;
             const before_inflight = self.in_flight_reads +| self.in_flight_hashes;
             self.submitPieces();
-            return self.next_piece != before_next or (self.in_flight_reads +| self.in_flight_hashes) > before_inflight;
+            const progressed = self.next_piece != before_next or
+                (self.in_flight_reads +| self.in_flight_hashes) > before_inflight;
+            self.checkComplete();
+            return progressed;
         }
 
         fn submitPieces(self: *Self) void {

@@ -49,7 +49,7 @@ unchanged.
   with earliest-available-worker scheduling
   (`src/io/sim_io.zig:268`, `:1163`); files without a profile keep the legacy
   latency model.
-- **Tests, mutants, benchmark**: 24 deterministic `tests/disk_scheduler_test.zig`
+- **Tests, mutants, benchmark**: 26 deterministic `tests/disk_scheduler_test.zig`
   scenarios cover NVMe/HDD isolation, mergerfs branches, RAID/SimIO capacity,
   burst recovery, recheck fairness (including 1-piece budget alternation),
   zero-delay, rollback/short-read/cancel/hung-target quiescence, fragmented
@@ -70,7 +70,10 @@ optionals, `findIndex` is bounds-correct, idle-gap sampling samples the first
 renewed read, `setProfile` preserves live counters, and decrements are asserted;
 early-canceled targets decrement physical without read-latency samples; Merkle
 reader creation OOM avoids duplicate rejects; and denied seed reads requeue
-with upload tokens refunded instead of being dropped.
+with upload tokens refunded instead of being dropped. Final hardening also
+completes rechecks whose trailing pieces are known-complete after a deferred
+`fill()`, and uses `total_samples` (not `last_sample_us`) for the 16 s idle
+resampling guard so `t = 0` simulated samples resample correctly.
 
 ## What was learned
 
