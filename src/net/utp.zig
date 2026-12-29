@@ -1153,9 +1153,21 @@ pub const UtpSocket = struct {
             break :blk created;
         };
 
-        // Free any prior occupant of this slot. A duplicate retransmit at
-        // the same sequence number, or a stale entry left over after a
-        // delivery cycle that didn't visit this slot, would otherwise leak.
+        // A duplicate of the sequence we already hold is a no-op. Do not
+        // free or reallocate it: it is already SACKed, and an allocation
+        // failure here would otherwise drop valid data and stall the stream.
+        if (r.reorder_buf[idx].present and r.reorder_buf[idx].seq_nr == seq) return;
+
+        // Copy the payload into per-slot owned storage before touching any
+        // prior occupant. The source slice points into
+        // `event_loop.utp_recv_buf`, which is reused on every datagram — a
+        // borrowed slice would be a use-after-free by the time the gap is
+        // filled and the deliverer reads it. Allocating first also means OOM
+        // leaves the existing slot and `reorder_count` intact.
+        const owned = alloc.alloc(u8, data.len) catch return;
+        @memcpy(owned, data);
+
+        // Free any stale occupant of this slot (a different sequence number).
         if (r.reorder_buf[idx].data) |old| {
             alloc.free(old);
             r.reorder_buf[idx].data = null;
@@ -1164,16 +1176,6 @@ pub const UtpSocket = struct {
             r.reorder_buf[idx].present = false;
             r.reorder_count -= 1;
         }
-
-        // Copy the payload into per-slot owned storage. The source slice
-        // points into `event_loop.utp_recv_buf`, which is reused on every
-        // datagram — a borrowed slice would be a use-after-free by the
-        // time the gap is filled and the deliverer reads it.
-        const owned = alloc.alloc(u8, data.len) catch {
-            r.reorder_buf[idx].present = false;
-            return;
-        };
-        @memcpy(owned, data);
 
         r.reorder_buf[idx] = .{
             .seq_nr = seq,
@@ -1703,13 +1705,10 @@ test "reorder buffer delivers across multiple bursts without slot collision" {
     try std.testing.expectEqual(@as(u16, 6), sock.ack_nr);
 }
 
-test "reorder buffer slot eviction frees prior occupant" {
-    // If a peer (re)transmits a duplicate out-of-order packet to the
-    // same slot, bufferReorder must free the previous occupant before
-    // writing the new copy. testing.allocator catches leaks. This also
-    // exercises the slot-eviction path: reorder slots filled with full-sized
-    // payloads, then re-filled with new payloads after the first batch
-    // is delivered.
+test "reorder buffer keeps the first payload of a duplicate packet" {
+    // A duplicate of a buffered sequence is already SACKed; it must not
+    // evict or reallocate the existing payload. testing.allocator catches
+    // any leak from the ignored copy.
     const allocator = std.testing.allocator;
     var sock = UtpSocket{};
     sock.allocator = allocator;
@@ -1718,17 +1717,39 @@ test "reorder buffer slot eviction frees prior occupant" {
     sock.ack_nr = 0;
     defer sock.deinit();
 
-    // Buffer seq 3 once; then again with different content (eviction).
+    // Buffer seq 3 once; then again with different content.
     _ = sock.processPacket(makeReorderHdr(3), "FIRST", 200);
     _ = sock.processPacket(makeReorderHdr(3), "SECOND", 200);
+    try std.testing.expectEqual(@as(u16, 1), sock.reorder.?.reorder_count);
+    try std.testing.expectEqualStrings("FIRST", sock.reorder.?.reorder_buf[3].data.?);
 
     // Buffer seq 2 and deliver via seq 1.
     _ = sock.processPacket(makeReorderHdr(2), "TWO", 200);
     const r = sock.processPacket(makeReorderHdr(1), "ONE", 200);
     try std.testing.expectEqual(@as(u16, 2), r.reorder_delivered);
-    // The latest copy of seq 3 should have won; SECOND, not FIRST.
+    // The original copy of seq 3 stays; FIRST, not SECOND.
     try std.testing.expectEqualStrings("TWO", r.reorder_data[0].?);
-    try std.testing.expectEqualStrings("SECOND", r.reorder_data[1].?);
+    try std.testing.expectEqualStrings("FIRST", r.reorder_data[1].?);
+}
+
+test "reorder buffer replaces a stale slot occupant after allocating" {
+    const allocator = std.testing.allocator;
+    var sock = UtpSocket{};
+    sock.allocator = allocator;
+    sock.state = .connected;
+    sock.send_id = 10;
+    sock.ack_nr = 0;
+    defer sock.deinit();
+
+    _ = sock.processPacket(makeReorderHdr(3), "OLD", 200);
+    const r = sock.reorder.?;
+    // Simulate a stale occupant with a different sequence at the same slot.
+    r.reorder_buf[3].seq_nr = 3 + max_reorder_buf;
+    _ = sock.processPacket(makeReorderHdr(3), "NEW", 200);
+    try std.testing.expectEqual(@as(u16, 1), r.reorder_count);
+    try std.testing.expect(r.reorder_buf[3].present);
+    try std.testing.expectEqual(@as(u16, 3), r.reorder_buf[3].seq_nr);
+    try std.testing.expectEqualStrings("NEW", r.reorder_buf[3].data.?);
 }
 
 test "reorder buffer fills window slots and delivers cleanly" {
@@ -2971,7 +2992,7 @@ test "in-order data never allocates reorder state or selective ACK" {
     try std.testing.expect(sock.buildSelectiveAck() == null);
 }
 
-test "reorder count stays exact on duplicate replacement and OOM" {
+test "reorder count stays exact on duplicate and OOM" {
     const allocator = std.testing.allocator;
     var sock = UtpSocket{};
     sock.allocator = allocator;
@@ -2980,30 +3001,45 @@ test "reorder count stays exact on duplicate replacement and OOM" {
     sock.ack_nr = 0;
     defer sock.deinit();
 
-    _ = sock.processPacket(makeReorderHdr(3), "one", 200);
+    _ = sock.processPacket(makeReorderHdr(3), "three", 200);
     try std.testing.expectEqual(@as(u16, 1), sock.reorder.?.reorder_count);
-    _ = sock.processPacket(makeReorderHdr(3), "two", 200);
+    _ = sock.processPacket(makeReorderHdr(3), "dup", 200);
     try std.testing.expectEqual(@as(u16, 1), sock.reorder.?.reorder_count);
-    _ = sock.processPacket(makeReorderHdr(2), "two-gap", 200);
+    try std.testing.expectEqualStrings("three", sock.reorder.?.reorder_buf[3].data.?);
+    _ = sock.processPacket(makeReorderHdr(2), "two", 200);
     try std.testing.expectEqual(@as(u16, 2), sock.reorder.?.reorder_count);
 
-    // OOM on a duplicate replacement: the prior occupant was freed, so the
-    // slot and its count contribution must be dropped cleanly.
     var failing: std.testing.FailingAllocator = .init(allocator, .{});
     sock.allocator = failing.allocator();
     failing.fail_index = failing.alloc_index;
-    _ = sock.processPacket(makeReorderHdr(3), "oom", 200);
-    try std.testing.expectEqual(@as(u16, 1), sock.reorder.?.reorder_count);
-    try std.testing.expect(!sock.reorder.?.reorder_buf[3].present);
+
+    // A duplicate of buffered seq 3 under OOM must preserve seq 3 without
+    // even attempting an allocation.
+    _ = sock.processPacket(makeReorderHdr(3), "oom-dup", 200);
+    try std.testing.expectEqual(@as(u16, 2), sock.reorder.?.reorder_count);
+    try std.testing.expect(sock.reorder.?.reorder_buf[3].present);
+    try std.testing.expectEqualStrings("three", sock.reorder.?.reorder_buf[3].data.?);
+    try std.testing.expect(!failing.has_induced_failure);
+
+    // OOM on a brand-new out-of-order sequence leaves existing entries and
+    // their count intact too.
+    _ = sock.processPacket(makeReorderHdr(4), "oom-new", 200);
+    try std.testing.expect(failing.has_induced_failure);
+    try std.testing.expectEqual(@as(u16, 2), sock.reorder.?.reorder_count);
+    try std.testing.expect(sock.reorder.?.reorder_buf[2].present);
+    try std.testing.expect(sock.reorder.?.reorder_buf[3].present);
+    try std.testing.expectEqualStrings("three", sock.reorder.?.reorder_buf[3].data.?);
+    try std.testing.expect(!sock.reorder.?.reorder_buf[4].present);
     sock.allocator = allocator;
 
-    // Fill the gap: only seq 2 survives to be delivered.
-    const result = sock.processPacket(makeReorderHdr(1), "one-gap", 200);
-    try std.testing.expectEqual(@as(u16, 1), result.reorder_delivered);
-    try std.testing.expectEqual(@as(usize, 1), result.reorder_data.len);
-    try std.testing.expectEqualStrings("two-gap", result.reorder_data[0].?);
+    // Filling the gap delivers both seq 2 and the preserved seq 3.
+    const result = sock.processPacket(makeReorderHdr(1), "one", 200);
+    try std.testing.expectEqual(@as(u16, 2), result.reorder_delivered);
+    try std.testing.expectEqual(@as(usize, 2), result.reorder_data.len);
+    try std.testing.expectEqualStrings("two", result.reorder_data[0].?);
+    try std.testing.expectEqualStrings("three", result.reorder_data[1].?);
     try std.testing.expectEqual(@as(u16, 0), sock.reorder.?.reorder_count);
-    try std.testing.expectEqual(@as(u16, 2), sock.ack_nr);
+    try std.testing.expectEqual(@as(u16, 3), sock.ack_nr);
 }
 
 test "reorder delivered batch is freed on next in-order packet" {

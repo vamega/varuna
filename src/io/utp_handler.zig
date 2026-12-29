@@ -1004,6 +1004,39 @@ test "bytes of a uTP connection that has ended do not reach the next one in its 
     try std.testing.expectEqual(1, el.peerCountForTorrent(seeder.torrent_id));
 }
 
+test "uTP reorder delivery stops via generation guard after socket close" {
+    const seeder = try TestSeeder.create();
+    defer seeder.destroy();
+    const el = &seeder.el;
+    // Let the invalid plaintext prefix reach the handshake validator.
+    el.encryption_mode = .disabled;
+    receiveTestPacket(el, TestClient.remote, .st_syn, 100, 1, 0, "");
+    try std.testing.expectEqual(1, el.peer_count);
+    const utp_slot = el.peers[0].utp_slot.?;
+    const mgr = el.utp_manager.?;
+    const generation = mgr.generations[utp_slot];
+
+    var hello = pw.serializeHandshake(seeder.session.metainfo.info_hash, @splat('q'));
+    hello[1] = 'X';
+
+    // Buffer seq 4 and seq 3 behind the gap at seq 2. Delivering seq 3 will
+    // complete the invalid 68-byte handshake and remove the peer + socket.
+    receiveTestPacket(el, TestClient.remote, .st_data, 101, 4, 0, "never-deliver");
+    receiveTestPacket(el, TestClient.remote, .st_data, 101, 3, 0, hello[10..]);
+    try std.testing.expectEqual(generation, mgr.generations[utp_slot]);
+    try std.testing.expectEqual(@as(u16, 2), mgr.getSocket(utp_slot).?.reorder.?.reorder_count);
+    try std.testing.expect(mgr.getSocket(utp_slot) != null);
+
+    // seq 2 fills the gap: the handler delivers hello[0..10], then hello[10..]
+    // removes the peer and frees the socket's ReorderState. The generation
+    // guard must stop the loop before reading seq 4's freed slice.
+    receiveTestPacket(el, TestClient.remote, .st_data, 101, 2, 0, hello[0..10]);
+
+    try std.testing.expectEqual(0, el.peer_count);
+    try std.testing.expect(mgr.getSocket(utp_slot) == null);
+    try std.testing.expect(mgr.generations[utp_slot] != generation);
+}
+
 /// A seeder of one piece. All that it sends stays in the queue.
 const TestSeeder = struct {
     const SimIO = @import("sim_io.zig").SimIO;
