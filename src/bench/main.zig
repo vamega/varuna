@@ -451,6 +451,10 @@ pub fn main() !void {
     try benchUtpWindow256(stdout);
     try benchBitfieldWords20k(stdout);
     try benchRc416k(stdout);
+    try benchSaveDoubtUnchanged(stdout);
+    try benchStoreWriterBatch64(stdout);
+    try benchPeerSync200(stdout);
+    try benchCandidateList3k(stdout);
 }
 
 fn benchUtpOwnerLookup(stdout: *std.Io.Writer) !void {
@@ -935,4 +939,261 @@ fn benchSeedInterleaved(stdout: *std.Io.Writer) !void {
         amp_x100 % 100,
     });
     try printResult(stdout, "seed_interleaved_8p_time", total_blocks, elapsed, uploaded_bytes, checksum);
+}
+
+fn benchSaveDoubtUnchanged(stdout: *std.Io.Writer) !void {
+    const SimIO = varuna.io.sim_io.SimIO;
+    const SimLoop = varuna.io.event_loop.EventLoopOf(SimIO);
+    const TorrentSession = varuna.daemon.torrent_session.TorrentSessionOf(SimIO);
+    const torrent_store = varuna.storage.torrent_store;
+    const TorrentStoreWriter = varuna.storage.torrent_store_writer.TorrentStoreWriter;
+    const allocator = std.heap.c_allocator;
+
+    const info_hash: [20]u8 = @splat(0x33);
+    var store = try torrent_store.TorrentStore.open(":memory:");
+    errdefer store.close();
+    try store.apply(&.{.{ .add = .{ .torrent = .{
+        .info_hash = info_hash,
+        .source = .{ .magnet = "magnet:?xt=urn:btih:3333333333333333333333333333333333333333" },
+        .name = "doubt-bench",
+        .save_path = "/tmp",
+        .added_on = 0,
+    } } }});
+    const writer = try TorrentStoreWriter.create(allocator, store, .{});
+    defer _ = writer.destroy();
+
+    var loop = try SimLoop.initBareWithIO(allocator, try SimIO.init(allocator, .{}), 0);
+    defer loop.deinit();
+    const tid = try loop.addTorrentContext(.{
+        .shared_fds = &.{},
+        .info_hash = info_hash,
+        .peer_id = @splat(2),
+    });
+    for (0..16) |i| try loop.markPieceAwaitingDurability(tid, @intCast(i * 1000));
+
+    var session: TorrentSession = .{
+        .allocator = allocator,
+        .torrent_bytes = "",
+        .save_path = try allocator.dupe(u8, "/tmp"),
+        .info_hash = info_hash,
+        .info_hash_hex = std.fmt.bytesToHex(info_hash, .lower),
+        .name = try allocator.dupe(u8, "doubt-bench"),
+        .total_size = 0,
+        .piece_count = 20_000,
+        .added_on = 0,
+        .peer_id = @splat(2),
+        .tracker_key = @splat(0),
+        .shared_event_loop = &loop,
+        .torrent_id_in_shared = tid,
+        .store_writer = writer,
+        .stored = true,
+    };
+    defer session.deinit();
+
+    // First save populates initial doubt state.
+    session.saveDoubt();
+    writer.flush();
+    const before_submits = writer.submitted;
+
+    const iterations: usize = 500;
+    var timer = try BenchTimer.start();
+    for (0..iterations) |_| {
+        session.saveDoubt();
+    }
+    writer.flush();
+    const elapsed = timer.read();
+    const extra_submits = writer.submitted - before_submits;
+    try stdout.print("save_doubt_20k_unchanged: iterations={}, extra_submits={}, ns_per_iteration={}\n", .{
+        iterations,
+        extra_submits,
+        @divTrunc(elapsed, iterations),
+    });
+    try stdout.flush();
+}
+
+fn benchStoreWriterBatch64(stdout: *std.Io.Writer) !void {
+    const torrent_store = varuna.storage.torrent_store;
+    const TorrentStoreWriter = varuna.storage.torrent_store_writer.TorrentStoreWriter;
+    const allocator = std.heap.c_allocator;
+
+    var store = try torrent_store.TorrentStore.open(":memory:");
+    errdefer store.close();
+    var hashes: [64][20]u8 = undefined;
+    for (&hashes, 0..) |*h, i| {
+        h.* = @splat(@intCast(i + 1));
+        var mag: [60]u8 = undefined;
+        const hex = std.fmt.bytesToHex(h.*, .lower);
+        const link = try std.fmt.bufPrint(&mag, "magnet:?xt=urn:btih:{s}", .{hex});
+        try store.apply(&.{.{ .add = .{ .torrent = .{
+            .info_hash = h.*,
+            .source = .{ .magnet = link },
+            .name = "batch",
+            .save_path = "/tmp",
+            .added_on = 0,
+        } } }});
+    }
+    const writer = try TorrentStoreWriter.create(allocator, store, .{});
+    defer _ = writer.destroy();
+
+    const rounds: usize = 20;
+    var timer = try BenchTimer.start();
+    for (0..rounds) |r| {
+        if (@hasDecl(TorrentStoreWriter, "beginBatch")) writer.beginBatch();
+        for (&hashes, 0..) |h, i| {
+            _ = try writer.submit(.{ .transfer_stats = .{
+                .info_hash = h,
+                .totals = .{
+                    .total_uploaded = @as(u64, r + 1) * 1024 + i,
+                    .total_downloaded = @as(u64, r + 1) * 2048 + i,
+                    .total_wasted = 0,
+                },
+            } });
+        }
+        if (@hasDecl(TorrentStoreWriter, "endBatch")) writer.endBatch();
+        writer.flush();
+    }
+    const elapsed = timer.read();
+    const commits: u64 = if (@hasDecl(TorrentStoreWriter, "commitCount")) writer.commitCount() else 0;
+    try stdout.print("store_writer_batch_64: rounds={}, commits={}, ns_per_round={}\n", .{
+        rounds,
+        commits,
+        @divTrunc(elapsed, rounds),
+    });
+    try stdout.flush();
+}
+
+fn benchPeerSync200(stdout: *std.Io.Writer) !void {
+    const sync_mod = varuna.rpc.sync;
+    const PeerInfo = varuna.daemon.session_manager.SessionManager.PeerInfo;
+
+    const CountingAllocator = struct {
+        parent: std.mem.Allocator,
+        allocs: usize = 0,
+
+        fn allocator(self: *@This()) std.mem.Allocator {
+            return .{ .ptr = self, .vtable = &.{
+                .alloc = allocFn,
+                .resize = resizeFn,
+                .remap = remapFn,
+                .free = freeFn,
+            } };
+        }
+        fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.allocs += 1;
+            return self.parent.rawAlloc(len, alignment, ret_addr);
+        }
+        fn resizeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.parent.rawResize(memory, alignment, new_len, ret_addr);
+        }
+        fn remapFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.parent.rawRemap(memory, alignment, new_len, ret_addr);
+        }
+        fn freeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.parent.rawFree(memory, alignment, ret_addr);
+        }
+    };
+
+    const FakePeers = struct {
+        rows: []const PeerInfo,
+        pub fn getTorrentPeers(self: *@This(), _: std.mem.Allocator, _: []const u8) ![]const PeerInfo {
+            return self.rows;
+        }
+        pub fn freePeerInfos(_: std.mem.Allocator, _: []const PeerInfo) void {}
+    };
+
+    var ip_bufs: [200][40]u8 = undefined;
+    var rows: [200]PeerInfo = undefined;
+    for (0..200) |i| {
+        const ip = if (i % 2 == 0)
+            try std.fmt.bufPrint(&ip_bufs[i], "198.51.{d}.{d}", .{ (i / 250) + 1, (i % 250) + 1 })
+        else
+            try std.fmt.bufPrint(&ip_bufs[i], "2001:db8::{x}:{x}", .{ i / 16 + 1, i % 16 + 1 });
+        rows[i] = .{
+            .ip = ip,
+            .port = @intCast(10000 + i),
+            .client = "varuna 0.5.0",
+            .flags = "D uE",
+            .dl_speed = @intCast(i * 1024),
+            .ul_speed = @intCast(i * 512),
+            .downloaded = @intCast(i * 65536),
+            .uploaded = @intCast(i * 32768),
+            .progress = 0.5,
+        };
+    }
+
+    var state_alloc = CountingAllocator{ .parent = std.heap.c_allocator };
+    var state = sync_mod.PeerSyncState.init(state_alloc.allocator());
+    defer state.deinit();
+    var mgr = FakePeers{ .rows = &rows };
+    const hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    // Prime snapshot 1.
+    const first = try state.computeDelta(&mgr, std.heap.c_allocator, hash, 0);
+    std.heap.c_allocator.free(first);
+    const allocs_before = state_alloc.allocs;
+
+    const iterations: usize = 500;
+    var checksum: u64 = 0;
+    var timer = try BenchTimer.start();
+    for (0..iterations) |it| {
+        // Mutate 10 peers (5% churn) each poll.
+        for (0..10) |j| {
+            const idx = (it * 10 + j) % rows.len;
+            rows[idx].downloaded += 16384;
+        }
+        const body = try state.computeDelta(&mgr, std.heap.c_allocator, hash, state.current_rid);
+        checksum +%= body.len;
+        std.heap.c_allocator.free(body);
+    }
+    const elapsed = timer.read();
+    const state_allocs = state_alloc.allocs - allocs_before;
+    try stdout.print("peer_sync_delta_200p: iterations={}, state_allocs={}, ns_per_iteration={}, checksum={}\n", .{
+        iterations,
+        state_allocs,
+        @divTrunc(elapsed, iterations),
+        checksum,
+    });
+    try stdout.flush();
+}
+
+fn benchCandidateList3k(stdout: *std.Io.Writer) !void {
+    const pc = varuna.io.peer_candidates;
+    const net = @import("net_compat");
+    const allocator = std.heap.c_allocator;
+
+    var list: pc.PeerCandidateList = .{};
+    defer list.deinit(allocator);
+    const hash: [20]u8 = @splat(0x7a);
+
+    var addrs: [pc.max_candidates_per_torrent]net.Address = undefined;
+    for (0..pc.max_candidates_per_torrent) |i| {
+        addrs[i] = net.Address.initIp4(.{ 10, @intCast((i >> 8) & 0xff), @intCast(i & 0xff), 1 }, @intCast(6881 + (i % 1000)));
+        _ = try list.add(allocator, addrs[i], hash, .tracker, 1000);
+    }
+
+    // 1. Duplicate ingestion / find lookup at full capacity (3,000 entries).
+    const lookup_iters: usize = 50_000;
+    var checksum: u64 = 0;
+    var timer = try BenchTimer.start();
+    for (0..lookup_iters) |i| {
+        const target = addrs[(i * 73) % pc.max_candidates_per_torrent];
+        if (list.find(target, hash)) |idx| checksum +%= idx;
+    }
+    try printResult(stdout, "candidate_find_3k", lookup_iters, timer.read(), null, checksum);
+
+    // 2. Mark all 3,000 attempted (in retry backoff) and poll nextConnectableIndex.
+    for (0..pc.max_candidates_per_torrent) |i| list.markAttempt(i, 1000);
+    const poll_iters: usize = 100_000;
+    var poll_sum: u64 = 0;
+    timer = try BenchTimer.start();
+    for (0..poll_iters) |_| {
+        const next = list.nextConnectableIndex(1010);
+        std.mem.doNotOptimizeAway(next);
+        if (next) |idx| poll_sum +%= idx;
+    }
+    try printResult(stdout, "candidate_backoff_poll_3k", poll_iters, timer.read(), null, poll_sum);
 }
