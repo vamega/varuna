@@ -846,6 +846,11 @@ utp-fast-resend-for-ever	src.root	net.utp.test.packets that later ones overtake 
 utp-fin-before-data	tests.all	utp_property_test.test.uTP delivers every byte in order over a bad network
 utp-first-byte-of-a-key-lost	src.root	io.utp_handler.test.a uTP peer that starts with an MSE handshake gets an encrypted answer
 utp-foreign-reset-ignored	src.root	net.utp_manager.test.a connection ends when the other side has forgotten it
+utp-idle-keepalive-appends-behind-pending	tests.all	utp_link_test.test.uTP idle keepalive does not append behind pending data
+utp-idle-keepalive-duplicates-outstanding	tests.all	utp_link_test.test.uTP idle keepalive does not duplicate outstanding DATA
+utp-idle-keepalive-ignores-recent-ack	tests.all	utp_link_test.test.uTP idle keepalive respects recent ACK traffic across timestamp wrap
+utp-idle-keepalive-skips-closed-window	tests.all	utp_link_test.test.uTP idle keepalive uses the existing zero-window probe
+utp-idle-keepalive-too-late	tests.all	utp_link_test.test.uTP idle keepalive detects a silent remote after receiving data
 utp-idle-times-out	src.root	net.utp.test.timeout detection
 utp-late-ack-is-rtt	src.root	net.utp.test.an ACK ends the backoff
 utp-late-ack-overflow	src.root	net.utp.test.an ACK that is an hour late does not overflow the RTT estimate

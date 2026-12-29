@@ -2914,6 +2914,36 @@
         .new = "var timeout_buf: [64]u16",
     },
     .{
+        .name = "utp-idle-keepalive-too-late",
+        .file = "src/io/peer_policy.zig",
+        .old = "const utp_keepalive_interval_secs: i64 = 15;",
+        .new = "const utp_keepalive_interval_secs: i64 = 90;",
+    },
+    .{
+        .name = "utp-idle-keepalive-duplicates-outstanding",
+        .file = "src/io/peer_policy.zig",
+        .old = "if (sock.outBufCount() != 0) continue;",
+        .new = "if (sock.outBufCount() > 1) continue;",
+    },
+    .{
+        .name = "utp-idle-keepalive-appends-behind-pending",
+        .file = "src/io/peer_policy.zig",
+        .old = "if (sock.hasPendingSend()) continue;",
+        .new = "if (sock.hasPendingSend() and sock.outBufCount() != 0) continue;",
+    },
+    .{
+        .name = "utp-idle-keepalive-ignores-recent-ack",
+        .file = "src/io/peer_policy.zig",
+        .old = "if (self.clock.nowUs32() -% sock.last_recv_time < utp_keepalive_interval_us) continue;",
+        .new = "if (self.clock.nowUs32() -% sock.last_recv_time < 1) continue;",
+    },
+    .{
+        .name = "utp-idle-keepalive-skips-closed-window",
+        .file = "src/io/peer_policy.zig",
+        .old = "if (sock.hasPendingSend()) continue;",
+        .new = "if (sock.hasPendingSend() or sock.peer_wnd_size == 0) continue;",
+    },
+    .{
         .name = "ledbat-zero-delay",
         .file = "src/net/ledbat.zig",
         .old = "if (delay_us != 0) {",

@@ -1369,6 +1369,8 @@ pub fn checkPeerTimeouts(self: anytype) void {
 }
 
 const keepalive_interval_secs: i64 = 90; // send keep-alive if we've been quiet for this long
+const utp_keepalive_interval_secs: i64 = 15;
+const utp_keepalive_interval_us: u32 = @intCast(utp_keepalive_interval_secs * std.time.us_per_s);
 
 /// Send keep-alive messages to peers we haven't sent anything to recently.
 /// Prevents remote peers from disconnecting us for inactivity.
@@ -1378,8 +1380,12 @@ pub fn sendKeepAlives(self: anytype) void {
     var deferred = false;
     for (self.active_peer_slots.items) |slot| {
         const times = &self.peer_times[slot];
-        if (times.last_activity == 0 or now - times.last_activity <= keepalive_interval_secs) continue;
         const peer = &self.peers[slot];
+        if (peer.transport == .utp) {
+            if (times.last_activity == 0 or now - times.last_activity < utp_keepalive_interval_secs) continue;
+        } else {
+            if (times.last_activity == 0 or now - times.last_activity <= keepalive_interval_secs) continue;
+        }
         if (peer.state != .active_recv_header and peer.state != .active_recv_body) continue;
         if (peer.send_pending) {
             // Retry at once if the queue clears in this same second.
@@ -1389,6 +1395,13 @@ pub fn sendKeepAlives(self: anytype) void {
 
         // BEP 3 keep-alive: 4 zero bytes (length-prefix only, no message ID)
         if (peer.transport == .utp) {
+            const utp_slot = peer.utp_slot orelse continue;
+            const mgr = self.utp_manager orelse continue;
+            const sock = mgr.getSocket(utp_slot) orelse continue;
+            if (sock.state != .connected) continue;
+            if (sock.outBufCount() != 0) continue;
+            if (sock.hasPendingSend()) continue;
+            if (self.clock.nowUs32() -% sock.last_recv_time < utp_keepalive_interval_us) continue;
             var keepalive = [_]u8{ 0, 0, 0, 0 };
             utp_handler.utpSendData(self, slot, &keepalive) catch continue;
         } else {
@@ -2547,6 +2560,38 @@ test "sendKeepAlives skips peer with send already pending" {
 
     // Should not modify anything since send_pending is already true
     try std.testing.expectEqual(original_activity, el.peer_times[slot].last_activity);
+}
+
+test "TCP keepalive still waits 90 seconds" {
+    var el = try EventLoop.initBare(std.testing.allocator, 0);
+    defer el.deinit();
+    el.clock = .simAtSecs(1000);
+
+    const slot: u16 = 0;
+    const peer = &el.peers[slot];
+    peer.state = .active_recv_header;
+    peer.mode = .outbound;
+    peer.send_pending = false;
+    const fds = posix.socketpair(posix.AF.UNIX, posix.SOCK.STREAM, 0) catch return error.SkipZigTest;
+    peer.fd = fds[0];
+    defer posix.close(fds[1]);
+    el.markActivePeer(slot);
+    el.peer_times[slot].last_activity = 1000;
+
+    el.clock.setSecs(1015);
+    sendKeepAlives(&el);
+    try std.testing.expect(!peer.send_pending);
+    try std.testing.expectEqual(@as(i64, 1000), el.peer_times[slot].last_activity);
+
+    el.clock.setSecs(1090);
+    sendKeepAlives(&el);
+    try std.testing.expect(!peer.send_pending);
+    try std.testing.expectEqual(@as(i64, 1000), el.peer_times[slot].last_activity);
+
+    el.clock.setSecs(1091);
+    sendKeepAlives(&el);
+    try std.testing.expect(peer.send_pending);
+    try std.testing.expectEqual(@as(i64, 1091), el.peer_times[slot].last_activity);
 }
 
 test "sendKeepAlives skips non-active peers" {
