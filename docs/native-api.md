@@ -188,7 +188,7 @@ includes queried hostnames, tracker URLs, passkeys or log paths. See
 | Workflow | Gap and proposed behavior |
 | --- | --- |
 | Run jobs from automation | Track URL adds and magnet metadata retrieval, rechecks, deletes, moves and imports by operation ID. Report queued, running, complete, failed and canceled states with per-item outcomes. Put results that survive restart behind a documented retention policy. Explain which work can still be canceled. Today a native move can be polled by ID. qBittorrent add and recheck use torrent actions and do not provide a common job contract. |
-| Import an existing client collection | Preview discovered torrents, missing and existing files, renamed paths, duplicate torrents, and which priorities and limits carry over. Apply in bounded batches and retain per-item results. Repeating an import should recognize items already imported. Varuna's `skip_checking` handles one add containing already present files. It does not import session settings. Phase 1 is implemented as the offline, read-only `varuna-tools import` dry-run inspector for qBittorrent and rTorrent ([notes](../progress-reports/2026-12-28-collection-importer-phase1.md)); applying an approved plan remains Phase 2. |
+| Import an existing client collection | Preview discovered torrents, missing and existing files, renamed paths, duplicate torrents, and which priorities and limits carry over. Apply in bounded batches and retain per-item results. Repeating an import should recognize items already imported. Varuna's `skip_checking` handles one add containing already present files. It does not import session settings. Both Phase 1 (offline read-only `varuna-tools import` dry-run inspection for qBittorrent and rTorrent, [notes](../progress-reports/2026-12-28-collection-importer-phase1.md)) and Phase 2 (explicit offline `resume.db` apply with stopped-by-default state, stat-only revalidation, bounded batch or `--atomic` transactions, and idempotent duplicate detection, [notes](../progress-reports/2026-12-28-collection-importer-phase2.md)) are implemented. |
 | React to completion and recovery | Provide ordered events for torrent completion, files ready at their final location, move or recheck failure, and capacity changes. A companion service could run imports and schedules from a saved cursor. Plan for restart and explicit resync after missed events. qBittorrent's `maindata` offers snapshots and deltas rather than a replayable event history. |
 | Manage a large collection | Allow filtered, bounded listings and narrow field selection. For batch priority changes, start, stop or removal, state whether the selection was fixed at submission and return each item's result. For example, an automation script can see which of 500 selected torrents were stopped, missing or already moving. |
 | Read accurate transfer and disk counters | Separate bytes verified on disk, bytes downloaded in the current or prior runs, and bytes announced to each tracker. Show free space and active reservations per storage location, particularly when incomplete downloads and completed data use different filesystems. |
@@ -216,3 +216,96 @@ includes queried hostnames, tracker URLs, passkeys or log paths. See
   perhaps push updates. Automation needs stable IDs, predictable retries and
   clear failures. Compare REST resources and GraphQL queries or mutations by
   how well they support these workflows and by their cost in the daemon.
+
+## Native command and event bus architecture
+
+The decisions below settle how UIs, `varuna-ctl`, and external automation or
+plugins interact with the daemon without sharing filesystem privileges or
+embedding a scripting runtime in core. See also [DECISIONS.md](../DECISIONS.md).
+
+### Sole filesystem ownership and transport model
+
+`varuna` remains the sole owner of torrent data on disk. UIs (`qui`, a future
+custom WebUI, `varuna-tui`), `varuna-ctl`, and external plugins never require
+local filesystem permissions matching the daemon: they can run under
+`DynamicUser=yes` or on a separate host, speaking only over HTTPS or a local
+`AF_UNIX` socket.
+
+Direct file and archive downloads stay daemon-mediated:
+
+- **Remote HTTPS**: manifest-scoped `io_uring` streaming via
+  `GET /api/v2/torrents/downloadFile` with HTTP `Range` support, plus optional
+  native uncompressed `.tar` or store-mode `.zip` archive streaming. Paths are
+  resolved strictly against the torrent manifest (and `[storage] allowed_roots`
+  descriptor-relative containment when configured), never exposing arbitrary
+  host filesystem reads.
+- **Local `AF_UNIX`**: supports `SO_PEERCRED` peer authentication and optional
+  `SCM_RIGHTS` read-only file-descriptor handoff for zero-copy streaming so a
+  co-located UI or proxy can serve file bytes without receiving directory or
+  path access to the storage tree.
+
+Varuna does not embed Lua, JavaScript, or drop-in qBittorrent/rTorrent script
+runtimes, search providers, or RSS fetchers in the daemon core. Extensibility
+runs out of process against the typed command boundary and event bus.
+
+### Typed command boundary and scoped authorization
+
+All state mutations—from the qBittorrent WebAPI compatibility layer, native
+clients, and external plugins—route through one validated typed command
+boundary so file-ownership checks, AutoTMM rules, and storage containment apply
+uniformly.
+
+- **Scoped capability tokens**: separate least-privilege scopes for read-only
+  inspection, manifest-scoped file streaming, normal torrent mutations,
+  destructive actions (such as deleting files), and administrative settings.
+- **Torrent incarnation IDs**: pair each torrent record with a unique
+  incarnation ID alongside its info-hash so commands and events distinguish a
+  re-added torrent from a previously removed instance of the same hash.
+- **Idempotency keys and expected revisions**: accept an optional
+  `idempotency_key` so retried requests return the original committed outcome
+  without re-applying side effects, and an `expected_revision` precondition to
+  reject stale concurrent edits explicitly.
+- **Causal loop prevention**: propagate `actor_id`, `correlation_id`, and
+  `causation_seq` from commands onto the events they produce so plugins and
+  automation can trace provenance and ignore their own side effects instead of
+  forming feedback loops.
+- **Namespaced `plugin_data`**: persist bounded, per-plugin key-value state
+  under explicit plugin namespaces through the same validated boundary, keeping
+  extension metadata isolated from core schema columns across restarts.
+
+### Two-tier event bus and event catalog
+
+Event delivery is split into two tiers so live dashboards stay zero-disk-cost
+while automation can opt into durable milestone delivery:
+
+1. **Always-on bounded in-memory live ring**: zero disk cost, ordered by
+   `(boot_epoch, seq)` and exposed over HTTP cursor polling, SSE, or `AF_UNIX`.
+   If a consumer falls behind the ring capacity or observes a new `boot_epoch`
+   after a daemon restart, the server signals a gap and the consumer resyncs
+   from a fresh state snapshot.
+2. **Opt-in transactional SQLite durable outbox**: records coarse lifecycle
+   milestones atomically inside the same SQLite transaction as the underlying
+   `TorrentStoreWriter` state `Change`, with bounded retention and explicit
+   cursor acknowledgement.
+
+The event catalog covers coarse lifecycle and operational milestones—not
+high-frequency transfer telemetry:
+
+- **Completion vs. final storage readiness**: explicitly separate
+  `torrent.download_completed` (all wanted pieces downloaded and verified, even
+  while still in a staging or incomplete directory) from `torrent.storage_ready`
+  (verified files coherent in their final `save_path`, ready for downstream
+  consumers such as Sonarr, Radarr, or `cross-seed`).
+- **Storage, moves, and AutoTMM**: torrent add/remove, state transitions,
+  recheck completion or failure, `MoveJob` progress/completion/failure, AutoTMM
+  path placement, and automatic `auto_tmm = false` freeze on definitive
+  preflight conflicts.
+- **Tracker state transitions**: `tracker.status_changed` emitted on
+  announce/error state transitions only, with tracker passkeys, credentials,
+  and query secrets redacted by default.
+- **Daemon warnings**: active warning raised, updated, and cleared events
+  mirroring `GET /api/v2/varuna/warnings` (such as DNS binding, file pool
+  headroom, and AutoTMM conflict warnings).
+- **Excluded high-frequency telemetry**: per-second transfer rates, byte
+  counters, and peer churn remain on Prometheus [runtime metrics](metrics.md)
+  and coalesced UI telemetry/sync endpoints rather than the event bus.

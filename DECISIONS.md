@@ -15,6 +15,59 @@ Use [STATUS.md](STATUS.md) for the running list of completed work, next work, an
 
 ## Decision Entries
 
+### 2026-12-28 Keep deterministic AutoTMM in core with minimal persisted state and explicit containment
+
+Automatic Torrent Management (AutoTMM) stays in the daemon core because initial
+path placement must resolve before `PieceStore.init` touches disk (required by
+Sonarr, Radarr, `cross-seed`, and `qui`), atomic category-freeze updates require
+a single compound SQLite `Change` in `TorrentStoreWriter` (batch retries replay
+one `Change` at a time), and storage placement must not depend on an external
+sidecar being online.
+
+Keep schema v9 minimal: add only two columns on `torrents` (`auto_tmm`, with
+migration default `false`, and `move_purpose` distinguishing `move_to_final`
+from `move_between_staging_roots` so staging moves preserve `final_path`) plus
+extended `categories` options. Derive desired paths deterministically on startup
+rather than caching them on disk. When a preflight relocation hits a definitive
+conflict (shared cross-seeded source or destination collision), automatically
+freeze `auto_tmm = false`, keep `save_path` and `content_path` truthful at the
+actual coherent disk location, and emit an active warning in
+`GET /api/v2/varuna/warnings`. Run bulk category or preference policy moves
+through a bounded reconciliation queue over the existing `MoveJob`.
+
+Unconditionally reject `.`, `..`, NUL, and control characters in category names.
+Add an optional `[storage] allowed_roots` setting (empty/unrestricted by default
+for qBittorrent parity); when configured, enforce fail-closed
+descriptor-relative containment via Linux `openat2(RESOLVE_BENEATH)` and macOS
+component-wise `openat(O_DIRECTORY|O_NOFOLLOW)` so intermediate directory
+symlinks cannot escape.
+
+### 2026-12-28 Keep the daemon as the sole filesystem owner with an out-of-process Native Command and Event Bus
+
+Keep `varuna` as the sole filesystem owner of torrent data. UIs (`qui`, a future
+custom WebUI, `varuna-tui`), `varuna-ctl`, and external plugins never require
+local filesystem permissions matching `varuna`: they can run under
+`DynamicUser=yes` or on a separate host, speaking only over HTTPS or a local
+`AF_UNIX` socket. Direct file and archive downloads stay daemon-mediated: over
+HTTPS via manifest-scoped `io_uring` streaming
+(`GET /api/v2/torrents/downloadFile` with `Range`, plus optional native
+uncompressed `.tar`/store-`.zip` streaming); over a local `AF_UNIX` socket,
+optionally via `SO_PEERCRED` local auth and `SCM_RIGHTS` read-only
+file-descriptor handoff for zero-copy streaming without giving the UI directory
+or path access.
+
+Do not embed Lua, JavaScript, or drop-in qBittorrent/rTorrent script runtimes,
+search providers, or RSS fetchers in the daemon core. Route all mutations
+through one validated typed command boundary with scoped capability tokens,
+torrent incarnation IDs, idempotency keys, expected revisions, and namespaced
+`plugin_data`. Expose a two-tier event bus: an always-on, zero-disk-cost bounded
+in-memory live ring addressed by `(boot_epoch, seq)` (over HTTP cursor, SSE, or
+`AF_UNIX`, with snapshot resync on gap or restart) plus an opt-in transactional
+SQLite durable outbox for coarse lifecycle milestones. Explicitly distinguish
+`torrent.download_completed` from `torrent.storage_ready` (verified files in
+their final `save_path`), and redact tracker passkeys and secrets by default.
+See the [native command and event bus architecture](docs/native-api.md#native-command-and-event-bus-architecture).
+
 ### 2026-12-28 Report passive connection status and keep add stop conditions in memory
 
 Keep `connection_status` passive and derived from observed facts:
