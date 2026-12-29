@@ -2796,8 +2796,8 @@
     .{
         .name = "flush-enters-for-nothing",
         .file = "src/io/real_io.zig",
-        .old = "if (self.ring.sq_ready() > 0 or self.ring.cq_ready() > 0) try self.tick(0);",
-        .new = "try self.tick(0);",
+        .old = "if (self.ring.sq_ready() > 0 or self.ring.cq_ready() > 0 or self.hasDeferredTaskWork()) try self.tick(0);",
+        .new = "_ = self.ring.enter(0, 0, 0) catch 0;\n        try self.tick(0);",
     },
     .{
         .name = "delayed-hash-lets-loop-sleep",
@@ -5190,8 +5190,8 @@
     .{
         .name = "real-io-tick-ends-on-signal",
         .file = "src/io/real_io.zig",
-        .old = "error.SignalInterrupt => continue,",
-        .new = "error.SignalInterrupt => return err,",
+        .old = "_ = self.ring.submit_and_wait(1) catch |err| switch (err) {\n                        error.SignalInterrupt => continue,",
+        .new = "_ = self.ring.submit_and_wait(1) catch |err| switch (err) {\n                        error.SignalInterrupt => return err,",
     },
     .{
         .name = "real-io-wakeup-ends-batch-without-memory",

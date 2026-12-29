@@ -189,16 +189,19 @@ pub fn initOneshotFor(comptime IO: type, allocator: std.mem.Allocator) !IO {
 /// Used by `EventLoopOf(IO).initBare`, which previously hard-coded the
 /// io_uring init shape (256 entries + COOP_TASKRUN/SINGLE_ISSUER flags).
 /// Each backend gets a sizing appropriate for production daemon
-/// throughput; the io_uring branch preserves the historical 256-entry
-/// shape with its kernel-aware flags so behavior is identical under
-/// `-Dio=io_uring`.
+/// throughput; the io_uring branch uses a 512-entry ring with the modern
+/// Linux 6.1+ single-issuer / deferred-task-work setup flags. `RealIO.init`
+/// degrades those flags in layers when an older kernel rejects them.
 ///
 /// Same `@compileError` rationale as `initOneshot` for `.sim`.
 pub fn initEventLoopFor(comptime IO: type, allocator: std.mem.Allocator) !IO {
     if (IO == IoUringBackend) {
         return IO.init(.{
-            .entries = 256,
-            .flags = std.os.linux.IORING_SETUP_COOP_TASKRUN | std.os.linux.IORING_SETUP_SINGLE_ISSUER,
+            .entries = 512,
+            .flags = std.os.linux.IORING_SETUP_SINGLE_ISSUER |
+                std.os.linux.IORING_SETUP_DEFER_TASKRUN |
+                std.os.linux.IORING_SETUP_TASKRUN_FLAG |
+                std.os.linux.IORING_SETUP_SUBMIT_ALL,
         });
     } else if (IO == EpollPosixBackend) {
         return IO.init(allocator, .{ .max_completions = 1024, .file_pool_workers = 4 });

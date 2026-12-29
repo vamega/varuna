@@ -17,6 +17,7 @@ const builtin = @import("builtin");
 const posix = @import("posix_compat");
 const fs = @import("fs_compat");
 const net = @import("net_compat");
+const thread = @import("thread_compat");
 const linux = std.os.linux;
 const assert = std.debug.assert;
 
@@ -119,7 +120,8 @@ comptime {
 pub const Config = struct {
     /// Number of SQEs / CQEs in the ring. Must be a power of two.
     entries: u16 = 1024,
-    /// Optional ring init flags (e.g. IORING_SETUP_COOP_TASKRUN).
+    /// Optional ring init flags (e.g. `IORING_SETUP_COOP_TASKRUN`, or the
+    /// modern deferred-task-work set in `event_loop_flags`).
     flags: u32 = 0,
     /// Allocator for the fallback blocking-op pool and wake context. The
     /// production backend normally passes the event-loop allocator; tests
@@ -129,6 +131,44 @@ pub const Config = struct {
     file_pool_workers: u32 = 4,
     file_pool_copy_scratch_bytes: usize = 1024 * 1024,
 };
+
+/// Modern Linux 6.1+ io_uring setup flags requested by the daemon event loop:
+/// one issuer, deferred task work, `IORING_SQ_TASKRUN` notification so a
+/// nonblocking enter still drains that work, and keeping submission going
+/// past a single SQE error.
+pub const event_loop_flags = linux.IORING_SETUP_SINGLE_ISSUER |
+    linux.IORING_SETUP_DEFER_TASKRUN |
+    linux.IORING_SETUP_TASKRUN_FLAG |
+    linux.IORING_SETUP_SUBMIT_ALL;
+
+const cooperative_flags = linux.IORING_SETUP_COOP_TASKRUN | linux.IORING_SETUP_SINGLE_ISSUER;
+
+/// Initialize the ring with the requested setup flags, degrading only when the
+/// kernel rejects the flags themselves with EINVAL. Resource errors (ENOMEM,
+/// EMFILE, ...) are real failures and propagate without retrying.
+fn initRingWith(entries: u16, requested: u32, init: anytype) !linux.IoUring {
+    const candidates = [_]u32{ requested, cooperative_flags, 0 };
+    for (candidates, 0..) |flags, index| {
+        var duplicate = false;
+        for (candidates[0..index]) |previous| {
+            if (previous == flags) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (duplicate) continue;
+        const ring = init(entries, flags) catch |err| {
+            if (err == error.ArgumentsInvalid) continue;
+            return err;
+        };
+        return ring;
+    }
+    return error.ArgumentsInvalid;
+}
+
+fn initRing(entries: u16, requested: u32) !linux.IoUring {
+    return initRingWith(entries, requested, linux.IoUring.init);
+}
 
 // ── RealIO ────────────────────────────────────────────────
 
@@ -156,11 +196,10 @@ pub const RealIO = struct {
 
     pub fn init(config: Config) !RealIO {
         if (config.file_pool_workers == 0) return error.NoFilePoolWorkers;
-        // Fall back to plain init if the kernel doesn't accept the requested
-        // flags (e.g. COOP_TASKRUN / SINGLE_ISSUER on older kernels). Mirrors
-        // the policy in `ring.zig:initIoUring`.
-        var ring = linux.IoUring.init(config.entries, config.flags) catch
-            try linux.IoUring.init(config.entries, 0);
+        // Older kernels reject newer setup flags with EINVAL. Degrade in
+        // layers: requested flags, then COOP_TASKRUN + SINGLE_ISSUER, then
+        // plain init. Never hide resource failures behind that fallback.
+        var ring = try initRing(config.entries, config.flags);
         errdefer ring.deinit();
         const features = ring_mod.probeFeatures(&ring);
 
@@ -262,17 +301,41 @@ pub const RealIO = struct {
             if (wait_at_least != 0 and fired > 0) return;
 
             try self.armWakeup();
-            // The kernel reports a signal only if it has taken no submission,
-            // so nothing is submitted twice.
-            while (true) {
-                _ = self.ring.submit_and_wait(if (wait_at_least == 0) 0 else 1) catch |err| switch (err) {
-                    error.SignalInterrupt => continue,
-                    else => return err,
-                };
-                break;
+            if (wait_at_least == 0) {
+                const has_taskrun = self.hasDeferredTaskWork();
+                const to_submit = self.ring.flush_sq();
+                if (to_submit > 0 or has_taskrun) {
+                    const flags: u32 = if (has_taskrun) linux.IORING_ENTER_GETEVENTS else 0;
+                    // The kernel reports a signal only if it has taken no
+                    // submission, so nothing is submitted twice.
+                    while (true) {
+                        _ = self.ring.enter(to_submit, 0, flags) catch |err| switch (err) {
+                            error.SignalInterrupt => continue,
+                            else => return err,
+                        };
+                        break;
+                    }
+                }
+                // With `IORING_SETUP_DEFER_TASKRUN`, a submission can itself
+                // queue fresh deferred task work after `enter` returned.
+                if (self.hasDeferredTaskWork()) try self.drainDeferredTaskWork();
+            } else {
+                // The kernel reports a signal only if it has taken no submission,
+                // so nothing is submitted twice.
+                while (true) {
+                    _ = self.ring.submit_and_wait(1) catch |err| switch (err) {
+                        error.SignalInterrupt => continue,
+                        else => return err,
+                    };
+                    break;
+                }
+                // `submit_and_wait(1)` enters with GETEVENTS, which already
+                // runs deferred task work. Drain again only if new work arrived
+                // after that syscall returned.
+                if (self.hasDeferredTaskWork()) try self.drainDeferredTaskWork();
             }
 
-            var cqes: [32]linux.io_uring_cqe = undefined;
+            var cqes: [64]linux.io_uring_cqe = undefined;
             while (true) {
                 const count = try self.ring.copy_cqes(&cqes, 0);
                 if (count == 0) break;
@@ -291,9 +354,33 @@ pub const RealIO = struct {
 
     /// `io_uring_enter` is needed only if something is queued: `submit_and_wait`
     /// makes the call in any case. What has not reached the completion queue yet
-    /// waits for the next `tick`, which always enters the kernel.
+    /// waits for the next `tick`, which always enters the kernel. Under
+    /// `DEFER_TASKRUN`, `IORING_SQ_TASKRUN` reports completed task work that
+    /// `copy_cqes` cannot see yet, even with an empty SQ and CQ.
     pub fn flush(self: *RealIO) !void {
-        if (self.ring.sq_ready() > 0 or self.ring.cq_ready() > 0) try self.tick(0);
+        if (self.ring.sq_ready() > 0 or self.ring.cq_ready() > 0 or self.hasDeferredTaskWork()) try self.tick(0);
+    }
+
+    /// Whether the kernel has task work queued that was deferred by
+    /// `IORING_SETUP_DEFER_TASKRUN`. `IORING_SETUP_TASKRUN_FLAG` exposes this
+    /// as `IORING_SQ_TASKRUN` in the shared SQ flags.
+    fn hasDeferredTaskWork(self: *const RealIO) bool {
+        return (@atomicLoad(u32, self.ring.sq.flags, .acquire) & linux.IORING_SQ_TASKRUN) != 0;
+    }
+
+    /// Run deferred task work before draining the CQ. Enters with
+    /// `IORING_ENTER_GETEVENTS` and `min_complete = 0` so the call stays
+    /// nonblocking; the kernel clears `IORING_SQ_TASKRUN` and posts the
+    /// resulting CQEs.
+    fn drainDeferredTaskWork(self: *RealIO) !void {
+        if (!self.hasDeferredTaskWork()) return;
+        while (true) {
+            _ = self.ring.enter(0, 0, linux.IORING_ENTER_GETEVENTS) catch |err| switch (err) {
+                error.SignalInterrupt => continue,
+                else => return err,
+            };
+            break;
+        }
     }
 
     pub fn waker(self: *RealIO) ifc.Waker {
@@ -2178,4 +2265,375 @@ test "RealIO bind/listen ops round-trip through caller-owned wait" {
     const client_fd = try posix.socket(posix.AF.INET, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, posix.IPPROTO.TCP);
     defer posix.close(client_fd);
     try posix.connect(client_fd, &taken_addr, taken_len);
+}
+
+// ── Modern io_uring setup & DEFER_TASKRUN tests ────────────
+
+test "RealIO ring init falls back from rejected flags only on EINVAL" {
+    const Fallback = struct {
+        var attempts: [4]u32 = undefined;
+        var count: usize = 0;
+
+        fn rejectUntilPlain(entries: u16, flags: u32) anyerror!linux.IoUring {
+            attempts[count] = flags;
+            count += 1;
+            if (flags != 0) return error.ArgumentsInvalid;
+            return linux.IoUring.init(entries, 0);
+        }
+
+        fn outOfMemory(_: u16, _: u32) anyerror!linux.IoUring {
+            count += 1;
+            return error.SystemResources;
+        }
+
+        fn processFdQuotaExceeded(_: u16, _: u32) anyerror!linux.IoUring {
+            count += 1;
+            return error.ProcessFdQuotaExceeded;
+        }
+    };
+
+    Fallback.count = 0;
+    var ring = try initRingWith(16, event_loop_flags, Fallback.rejectUntilPlain);
+    defer ring.deinit();
+    try testing.expectEqual(@as(usize, 3), Fallback.count);
+    try testing.expectEqual(event_loop_flags, Fallback.attempts[0]);
+    try testing.expectEqual(cooperative_flags, Fallback.attempts[1]);
+    try testing.expectEqual(@as(u32, 0), Fallback.attempts[2]);
+
+    // Resource failures (ENOMEM, EMFILE) are real failures, not setup-flag
+    // rejections, and must not be masked by retrying lower flag layers.
+    Fallback.count = 0;
+    try testing.expectError(error.SystemResources, initRingWith(16, event_loop_flags, Fallback.outOfMemory));
+    try testing.expectEqual(@as(usize, 1), Fallback.count);
+
+    Fallback.count = 0;
+    try testing.expectError(error.ProcessFdQuotaExceeded, initRingWith(16, event_loop_flags, Fallback.processFdQuotaExceeded));
+    try testing.expectEqual(@as(usize, 1), Fallback.count);
+
+    // A request already equal to the cooperative fallback is not retried.
+    Fallback.count = 0;
+    var ring2 = try initRingWith(16, cooperative_flags, Fallback.rejectUntilPlain);
+    defer ring2.deinit();
+    try testing.expectEqual(@as(usize, 2), Fallback.count);
+    try testing.expectEqual(cooperative_flags, Fallback.attempts[0]);
+    try testing.expectEqual(@as(u32, 0), Fallback.attempts[1]);
+}
+
+test "RealIO init falls back to a supported layer when requested flags are rejected" {
+    var io = RealIO.init(.{ .entries = 16, .flags = 1 << 31 }) catch return error.SkipZigTest;
+    defer io.deinit();
+    try testing.expectEqual(@as(u32, 0), io.ring.flags & (1 << 31));
+    // The kernel may support the cooperative layer or only plain init.
+    try testing.expect(io.ring.flags == cooperative_flags or io.ring.flags == 0);
+}
+
+fn skipIfDeferTaskrunUnavailable() !RealIO {
+    var io = RealIO.init(.{ .entries = 32, .flags = event_loop_flags }) catch return error.SkipZigTest;
+    if ((io.ring.flags & event_loop_flags) != event_loop_flags) {
+        io.deinit();
+        return error.SkipZigTest;
+    }
+    return io;
+}
+
+test "RealIO DEFER_TASKRUN timer completes on blocking tick" {
+    var io = try skipIfDeferTaskrunUnavailable();
+    defer io.deinit();
+
+    var c = Completion{};
+    var ctx = TestCtx{};
+    try io.timeout(.{ .ns = 1_000_000 }, &c, &ctx, testCallback);
+    try io.tick(1);
+    try testing.expectEqual(@as(u32, 1), ctx.calls);
+    switch (ctx.last_result.?) {
+        .timeout => |r| try r,
+        else => try testing.expect(false),
+    }
+}
+
+test "RealIO DEFER_TASKRUN nonblocking flush drains socket recv task work" {
+    var io = try skipIfDeferTaskrunUnavailable();
+    defer io.deinit();
+
+    var fds: [2]i32 = undefined;
+    if (linux.errno(linux.socketpair(posix.AF.UNIX, posix.SOCK.STREAM, 0, &fds)) != .SUCCESS) return error.SkipZigTest;
+    defer posix.close(fds[0]);
+    defer posix.close(fds[1]);
+
+    const SocketState = struct {
+        recv_calls: u32 = 0,
+        send_calls: u32 = 0,
+        recv_bytes: usize = 0,
+        send_bytes: usize = 0,
+        buf: [16]u8 = undefined,
+
+        fn recvCb(ud: ?*anyopaque, _: *Completion, result: Result) CallbackAction {
+            const self: *@This() = @ptrCast(@alignCast(ud.?));
+            self.recv_calls += 1;
+            switch (result) {
+                .recv => |r| self.recv_bytes = r catch 0,
+                else => {},
+            }
+            return .disarm;
+        }
+
+        fn sendCb(ud: ?*anyopaque, _: *Completion, result: Result) CallbackAction {
+            const self: *@This() = @ptrCast(@alignCast(ud.?));
+            self.send_calls += 1;
+            switch (result) {
+                .send => |r| self.send_bytes = r catch 0,
+                else => {},
+            }
+            return .disarm;
+        }
+    };
+
+    var st = SocketState{};
+    var recv_c = Completion{};
+    var send_c = Completion{};
+
+    // Arm a recv, submit it without GETEVENTS, then make it complete from
+    // outside. The completion starts as deferred task work: no CQE is
+    // visible until the nonblocking flush enters with GETEVENTS.
+    try io.recv(.{ .fd = fds[0], .buf = &st.buf }, &recv_c, &st, SocketState.recvCb);
+    try io.tick(0);
+    try testing.expectEqual(@as(u32, 0), st.recv_calls);
+
+    try testing.expectEqual(@as(usize, 4), try posix.write(fds[1], "ping"));
+    try testing.expect(io.hasDeferredTaskWork());
+    try testing.expectEqual(@as(u32, 0), io.ring.cq_ready());
+    try io.flush();
+    try testing.expectEqual(@as(u32, 1), st.recv_calls);
+    try testing.expectEqual(@as(usize, 4), st.recv_bytes);
+    try testing.expectEqualStrings("ping", st.buf[0..4]);
+
+    // A send + recv round trip submitted together is drained by tick(0).
+    try io.recv(.{ .fd = fds[0], .buf = &st.buf }, &recv_c, &st, SocketState.recvCb);
+    try io.send(.{ .fd = fds[1], .buf = "pong" }, &send_c, &st, SocketState.sendCb);
+    try io.tick(0);
+    try testing.expectEqual(@as(u32, 2), st.recv_calls);
+    try testing.expectEqual(@as(u32, 1), st.send_calls);
+    try testing.expectEqual(@as(usize, 4), st.send_bytes);
+    try testing.expectEqual(@as(usize, 4), st.recv_bytes);
+    try testing.expectEqualStrings("pong", st.buf[0..4]);
+}
+
+test "RealIO DEFER_TASKRUN nonblocking flush drains disk read and write" {
+    var io = try skipIfDeferTaskrunUnavailable();
+    defer io.deinit();
+
+    var tmp = fs.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile("defer_disk", .{ .truncate = true, .read = true });
+    defer file.close();
+
+    const payload = "disk payload";
+    var write_buf: [payload.len]u8 = payload.*;
+    var read_buf: [payload.len]u8 = undefined;
+    var write_c = Completion{};
+    var read_c = Completion{};
+    var write_ctx = TestCtx{};
+    var read_ctx = TestCtx{};
+
+    try io.write(.{ .fd = file.handle, .buf = &write_buf, .offset = 0 }, &write_c, &write_ctx, testCallback);
+    for (0..1000) |_| {
+        if (write_ctx.calls != 0) break;
+        try io.flush();
+        thread.sleep(std.time.ns_per_ms);
+    }
+    try testing.expectEqual(@as(u32, 1), write_ctx.calls);
+    switch (write_ctx.last_result.?) {
+        .write => |r| try testing.expectEqual(payload.len, try r),
+        else => try testing.expect(false),
+    }
+
+    try io.read(.{ .fd = file.handle, .buf = &read_buf, .offset = 0 }, &read_c, &read_ctx, testCallback);
+    for (0..1000) |_| {
+        if (read_ctx.calls != 0) break;
+        try io.flush();
+        thread.sleep(std.time.ns_per_ms);
+    }
+    try testing.expectEqual(@as(u32, 1), read_ctx.calls);
+    switch (read_ctx.last_result.?) {
+        .read => |r| try testing.expectEqual(payload.len, try r),
+        else => try testing.expect(false),
+    }
+    try testing.expectEqualStrings(payload, &read_buf);
+}
+
+test "RealIO DEFER_TASKRUN multishot accept and closeSocket complete" {
+    var io = try skipIfDeferTaskrunUnavailable();
+    defer io.deinit();
+
+    const AcceptLog = struct {
+        accepted: u32 = 0,
+        canceled: u32 = 0,
+        failed: u32 = 0,
+
+        fn callback(userdata: ?*anyopaque, _: *Completion, result: Result) CallbackAction {
+            const self: *@This() = @ptrCast(@alignCast(userdata.?));
+            if (result.accept) |accepted| {
+                posix.close(accepted.fd);
+                self.accepted += 1;
+                return .rearm;
+            } else |err| {
+                if (err == error.OperationCanceled) {
+                    self.canceled += 1;
+                } else {
+                    self.failed += 1;
+                }
+                return .disarm;
+            }
+        }
+    };
+
+    const listener = try posix.socket(posix.AF.INET, posix.SOCK.STREAM | posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK, posix.IPPROTO.TCP);
+    errdefer posix.close(listener);
+    const addr = try net.Address.parseIp4("127.0.0.1", 0);
+    try posix.bind(listener, &addr.any, addr.getOsSockLen());
+    try posix.listen(listener, 8);
+    var bound: posix.sockaddr = undefined;
+    var bound_len: posix.socklen_t = @sizeOf(posix.sockaddr);
+    try posix.getsockname(listener, &bound, &bound_len);
+
+    var accept_c = Completion{};
+    var accept_log = AcceptLog{};
+    try io.accept(.{ .fd = listener, .multishot = true }, &accept_c, &accept_log, AcceptLog.callback);
+    try io.tick(0);
+
+    const client = try posix.socket(posix.AF.INET, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, posix.IPPROTO.TCP);
+    defer posix.close(client);
+    try posix.connect(client, &bound, bound_len);
+    for (0..1000) |_| {
+        if (accept_log.accepted != 0) break;
+        try io.tick(0);
+        thread.sleep(std.time.ns_per_ms);
+    }
+    try testing.expectEqual(@as(u32, 1), accept_log.accepted);
+    try testing.expectEqual(@as(u32, 0), accept_log.failed);
+
+    io.closeSocket(listener);
+    for (0..1000) |_| {
+        if (accept_log.canceled != 0) break;
+        try io.tick(0);
+        thread.sleep(std.time.ns_per_ms);
+    }
+    try testing.expectEqual(@as(u32, 1), accept_log.canceled);
+    try testing.expectEqual(@as(u32, 0), accept_log.failed);
+}
+
+test "RealIO DEFER_TASKRUN cancel and closeSocket end in-flight recv" {
+    var io = try skipIfDeferTaskrunUnavailable();
+    defer io.deinit();
+
+    var fds: [2]i32 = undefined;
+    if (linux.errno(linux.socketpair(posix.AF.UNIX, posix.SOCK.STREAM, 0, &fds)) != .SUCCESS) return error.SkipZigTest;
+    defer posix.close(fds[0]);
+    defer posix.close(fds[1]);
+
+    var buf: [8]u8 = undefined;
+    var recv_c = Completion{};
+    var recv_ctx = TestCtx{};
+    try io.recv(.{ .fd = fds[0], .buf = &buf }, &recv_c, &recv_ctx, testCallback);
+    try io.tick(0);
+
+    var cancel_c = Completion{};
+    var cancel_ctx = TestCtx{};
+    try io.cancel(.{ .target = &recv_c }, &cancel_c, &cancel_ctx, testCallback);
+    for (0..1000) |_| {
+        if (recv_ctx.calls != 0 and cancel_ctx.calls != 0) break;
+        try io.tick(0);
+        thread.sleep(std.time.ns_per_ms);
+    }
+    try testing.expectEqual(@as(u32, 1), recv_ctx.calls);
+    try testing.expectEqual(@as(u32, 1), cancel_ctx.calls);
+    switch (recv_ctx.last_result.?) {
+        .recv => |r| try testing.expectError(error.OperationCanceled, r),
+        else => try testing.expect(false),
+    }
+    switch (cancel_ctx.last_result.?) {
+        .cancel => |r| r catch |err| try testing.expectEqual(error.AlreadyCompleted, err),
+        else => try testing.expect(false),
+    }
+
+    var fds2: [2]i32 = undefined;
+    if (linux.errno(linux.socketpair(posix.AF.UNIX, posix.SOCK.STREAM, 0, &fds2)) != .SUCCESS) return error.SkipZigTest;
+    defer posix.close(fds2[1]);
+
+    var buf2: [8]u8 = undefined;
+    var recv_c2 = Completion{};
+    var recv_ctx2 = TestCtx{};
+    try io.recv(.{ .fd = fds2[0], .buf = &buf2 }, &recv_c2, &recv_ctx2, testCallback);
+    try io.tick(0);
+    io.closeSocket(fds2[0]);
+    for (0..1000) |_| {
+        if (recv_ctx2.calls != 0) break;
+        try io.tick(0);
+        thread.sleep(std.time.ns_per_ms);
+    }
+    try testing.expectEqual(@as(u32, 1), recv_ctx2.calls);
+    switch (recv_ctx2.last_result.?) {
+        .recv => |r| try testing.expectError(error.OperationCanceled, r),
+        else => try testing.expect(false),
+    }
+}
+
+test "RealIO DEFER_TASKRUN linked write deadline fires" {
+    var io = try skipIfDeferTaskrunUnavailable();
+    defer io.deinit();
+
+    const fds = try posix.pipe2(.{ .CLOEXEC = true, .NONBLOCK = true });
+    defer posix.close(fds[0]);
+    defer posix.close(fds[1]);
+    const page: [4096]u8 = @splat(0);
+    while (true) {
+        const rc = linux.write(fds[1], &page, page.len);
+        switch (linux.errno(rc)) {
+            .SUCCESS => continue,
+            .AGAIN => break,
+            else => return error.Unexpected,
+        }
+    }
+    _ = try posix.fcntl(fds[1], posix.F.SETFL, 0);
+
+    var c = Completion{};
+    var ctx = TestCtx{};
+    try io.write(.{ .fd = fds[1], .buf = "diagnostic", .offset = ifc.WriteOp.stream, .stream_timeout_ms = 10 }, &c, &ctx, testCallback);
+    var guard = Completion{};
+    var timer = TestCtx{};
+    try io.timeout(.{ .ns = std.time.ns_per_s }, &guard, &timer, testCallback);
+    while (ctx.calls == 0 and timer.calls == 0) try io.tick(1);
+    if (ctx.calls == 0) {
+        // Release a write missing its deadline before leaving the test.
+        var drain: [4096]u8 = undefined;
+        _ = linux.read(fds[0], &drain, drain.len);
+        while (ctx.calls == 0) try io.tick(1);
+    }
+    try testing.expectEqual(@as(u32, 1), ctx.calls);
+    try testing.expectError(error.Timeout, ctx.last_result.?.write);
+}
+
+test "RealIO DEFER_TASKRUN blocking pool wakeup drains eventfd task work" {
+    var io = try skipIfDeferTaskrunUnavailable();
+    defer io.deinit();
+
+    var tmp = fs.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile("defer_pool", .{ .truncate = true, .read = true });
+    defer file.close();
+
+    var c = Completion{};
+    var ctx = TestCtx{};
+    try io.fchmod(.{ .fd = file.handle, .mode = 0o600 }, &c, &ctx, testCallback);
+    for (0..1000) |_| {
+        if (ctx.calls != 0 and !io.wakeup_armed) break;
+        try io.tick(0);
+        thread.sleep(std.time.ns_per_ms);
+    }
+    try testing.expectEqual(@as(u32, 1), ctx.calls);
+    try testing.expect(!io.wakeup_armed);
+    switch (ctx.last_result.?) {
+        .fchmod => |r| try r,
+        else => try testing.expect(false),
+    }
 }
