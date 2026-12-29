@@ -859,13 +859,14 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
 
         fn v2FileStateIndexForPiece(self: *const Self, piece_index: u32) ?usize {
             const states = self.v2_files orelse return null;
-            for (states, 0..) |state, idx| {
-                if (!state.active) continue;
-                if (piece_index >= state.first_piece and piece_index < state.first_piece + state.piece_count) {
-                    return idx;
-                }
-            }
-            return null;
+            // States are allocated parallel to `layout.files`, so the layout
+            // finds the file in O(log files) and its piece range matches.
+            const idx = self.session.layout.v2FileOf(piece_index) catch return null;
+            if (idx >= states.len) return null;
+            const state = states[idx];
+            if (!state.active) return null;
+            if (piece_index < state.first_piece or piece_index >= state.first_piece + state.piece_count) return null;
+            return idx;
         }
 
         fn canTrustKnownCompletePiece(self: *const Self, known: *const Bitfield, piece_index: u32) bool {
@@ -1089,4 +1090,88 @@ test "AsyncRecheck skips all known-complete pieces" {
 
     try std.testing.expectEqual(session.pieceCount(), complete.count);
     try std.testing.expectEqual(@as(u64, 16), bytes);
+}
+
+fn appendV2FileTestEntry(
+    buf: *std.ArrayList(u8),
+    allocator: std.mem.Allocator,
+    name: []const u8,
+    length: u64,
+    pieces_root: ?[32]u8,
+) !void {
+    try buf.print(allocator, "{d}:{s}d0:d6:lengthi{d}e", .{ name.len, name, length });
+    if (pieces_root) |root| {
+        try buf.appendSlice(allocator, "11:pieces root32:");
+        try buf.appendSlice(allocator, &root);
+    }
+    try buf.appendSlice(allocator, "ee");
+}
+
+test "v2FileStateIndexForPiece matches linear scan across a multi-file v2 layout" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+    const merkle = @import("../torrent/merkle.zig");
+    const piece_length: u32 = 16 * 1024;
+
+    const layer_hash: [32]u8 = @splat(0x5a);
+    const layer_hashes = [_][32]u8{ layer_hash, layer_hash };
+    const layered_root = merkle.hashPair(layer_hashes[0], layer_hashes[1]);
+    const single_root: [32]u8 = @splat(0x11);
+    const active_root: [32]u8 = @splat(0x22);
+    const second_active_root: [32]u8 = @splat(0x33);
+
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(allocator);
+    try buf.appendSlice(allocator, "d4:infod9:file treed");
+    try appendV2FileTestEntry(&buf, allocator, "a", 0, null);
+    try appendV2FileTestEntry(&buf, allocator, "b", piece_length, single_root);
+    try appendV2FileTestEntry(&buf, allocator, "c", piece_length * 2, layered_root);
+    try appendV2FileTestEntry(&buf, allocator, "d", piece_length * 2, active_root);
+    try appendV2FileTestEntry(&buf, allocator, "e", piece_length * 3, second_active_root);
+    try appendV2FileTestEntry(&buf, allocator, "f", 0, null);
+    try buf.appendSlice(allocator, "e12:meta versioni2e4:name1:t12:piece lengthi");
+    try buf.print(allocator, "{d}", .{piece_length});
+    try buf.appendSlice(allocator, "ee12:piece layersd32:");
+    try buf.appendSlice(allocator, &layered_root);
+    try buf.appendSlice(allocator, "64:");
+    try buf.appendSlice(allocator, std.mem.sliceAsBytes(&layer_hashes));
+    try buf.appendSlice(allocator, "ee");
+
+    const session = try session_mod.Session.load(allocator, buf.items, "/tmp/recheck_test");
+    defer session.deinit(allocator);
+    try testing.expectEqual(@import("../torrent/metainfo.zig").TorrentVersion.v2, session.layout.version);
+    try testing.expectEqual(@as(u32, 8), session.pieceCount());
+
+    const Recheck = AsyncRecheckOf(RealIO);
+    const states = (try Recheck.initV2FileRechecks(allocator, &session)).?;
+    defer Recheck.deinitV2FileRechecks(allocator, states);
+    var recheck: Recheck = undefined;
+    recheck.session = &session;
+    recheck.v2_files = states;
+
+    // Piece 0 is the single-piece file, pieces 1..2 the layered file
+    // (inactive), pieces 3..4 file d and 5..7 file e are active.
+    try testing.expectEqual(@as(?usize, null), recheck.v2FileStateIndexForPiece(0));
+    try testing.expectEqual(@as(?usize, null), recheck.v2FileStateIndexForPiece(1));
+    try testing.expectEqual(@as(?usize, null), recheck.v2FileStateIndexForPiece(2));
+    try testing.expectEqual(@as(?usize, 3), recheck.v2FileStateIndexForPiece(3));
+    try testing.expectEqual(@as(?usize, 3), recheck.v2FileStateIndexForPiece(4));
+    try testing.expectEqual(@as(?usize, 4), recheck.v2FileStateIndexForPiece(5));
+    try testing.expectEqual(@as(?usize, 4), recheck.v2FileStateIndexForPiece(6));
+    try testing.expectEqual(@as(?usize, 4), recheck.v2FileStateIndexForPiece(7));
+    try testing.expectEqual(@as(?usize, null), recheck.v2FileStateIndexForPiece(8));
+
+    var piece: u32 = 0;
+    while (piece <= 12) : (piece += 1) {
+        var linear: ?usize = null;
+        for (states, 0..) |state, idx| {
+            if (!state.active) continue;
+            if (piece >= state.first_piece and piece < state.first_piece + state.piece_count) {
+                linear = idx;
+                break;
+            }
+        }
+        try testing.expectEqual(linear, recheck.v2FileStateIndexForPiece(piece));
+    }
+    try testing.expectEqual(@as(?usize, null), recheck.v2FileStateIndexForPiece(std.math.maxInt(u32)));
 }
