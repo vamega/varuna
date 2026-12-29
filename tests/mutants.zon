@@ -5817,4 +5817,22 @@
         .old = "            seed_handler.flushQueuedResponses(self);\n\n            // Block on the io_interface ring",
         .new = "            // Block on the io_interface ring",
     },
+    .{
+        .name = "disk-device-propagates-file-not-found",
+        .file = "src/io/disk_failure.zig",
+        .old = "    return switch (err) {\n        error.NoSpaceLeft,",
+        .new = "    return switch (err) {\n        error.FileNotFound,\n        error.NoSpaceLeft,",
+    },
+    .{
+        .name = "disk-device-crosses-unrelated-device",
+        .file = "src/io/disk_io.zig",
+        .old = "            if (d == device) return std.math.cast(u32, index) orelse return null;",
+        .new = "            if (d == device or d != device) return std.math.cast(u32, index) orelse return null;",
+    },
+    .{
+        .name = "disk-device-copies-foreign-file-index",
+        .file = "src/io/disk_io.zig",
+        .old = "            sibling.file_index = matching;",
+        .new = "            sibling.file_index = failure.file_index orelse matching;",
+    },
 }

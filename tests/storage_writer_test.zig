@@ -21,6 +21,8 @@
 const std = @import("std");
 const varuna = @import("varuna");
 const fs = @import("fs_compat");
+const posix = @import("posix_compat");
+const confinement = varuna.storage.path_confinement;
 const Session = varuna.torrent.session.Session;
 const writer_mod = varuna.storage.writer;
 const sim_io_mod = varuna.io.sim_io;
@@ -65,6 +67,35 @@ const torrent_3file =
     "12:piece lengthi9e" ++
     "6:pieces20:01234567890123456789" ++
     "ee";
+
+test "PieceStoreOf(SimIO): confined files use SimIO device identity without host stat" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var io = try SimIO.init(allocator, .{});
+    defer io.deinit();
+    try confinement.run(.{}, &io, .{ .mkdirat = .{ .dir_fd = posix.AT.FDCWD, .path = "/data", .mode = 0o755 } });
+    const roots = try confinement.Roots.init(allocator, &io, &.{"/data"});
+    defer roots.deinit(allocator, &io);
+    var session = try Session.load(allocator, torrent_3byte_single, "/data");
+    defer session.deinit(allocator);
+    session.roots = roots;
+    const path = session.manifest.files[0].full_path;
+
+    for ([_]?u64{ 42, 0, null }) |expected| {
+        var created = false;
+        const fd = try confinement.createFile(roots, &io, path, &created);
+        try io.setFileDevice(fd, expected);
+        confinement.close(&io, fd);
+
+        var store = try PieceStoreOfSim.init(allocator, &session, &io);
+        defer store.deinit();
+        try std.testing.expectEqual(@as(?u64, expected), store.file_devices[0]);
+
+        var pooled = try PieceStoreOfSim.initPooled(allocator, &session, &io, null, false, 1);
+        defer pooled.deinit();
+        try std.testing.expectEqual(@as(?u64, expected), pooled.file_devices[0]);
+    }
+}
 
 test "PieceStoreOf(SimIO): init + sync happy path" {
     const allocator = std.testing.allocator;

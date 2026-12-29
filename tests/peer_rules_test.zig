@@ -152,7 +152,7 @@ const Swarm = struct {
         self.el.ban_list = &self.ban_list;
         self.el.smart_ban = &self.smart_ban;
         try self.el.io.setFileBytes(data_fd, data);
-        self.tid = try self.el.addTorrentWithKey(&self.session, &self.tracker, &self.fds, @splat('v'), null, opts.private);
+        self.tid = try self.el.addTorrentWithKey(&self.session, &self.tracker, &self.fds, &.{}, @splat('v'), null, opts.private);
         self.el.setTorrentCompletePieces(self.tid, &self.tracker.complete);
         return self;
     }
@@ -1317,7 +1317,7 @@ fn replaceTorrent(s: *Swarm) !void {
     defer none.deinit(a);
     s.tracker.deinit(a);
     s.tracker = try PieceTracker.init(a, s.session.pieceCount(), s.piece_size, s.data.len, &none, 0);
-    s.tid = try s.el.addTorrentWithKey(&s.session, &s.tracker, &s.fds, @splat('v'), null, false);
+    s.tid = try s.el.addTorrentWithKey(&s.session, &s.tracker, &s.fds, &.{}, @splat('v'), null, false);
 }
 
 test "blocks downloaded for a removed torrent are not used for the next one" {

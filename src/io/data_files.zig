@@ -103,6 +103,17 @@ pub fn Pool(comptime IO: type) type {
             return &self.slots.items[@intCast(-2 - key)];
         }
 
+        /// The device identity stored for a pooled descriptor. Null for a
+        /// borrowed descriptor (`key >= -1`) or a key outside this pool.
+        pub fn deviceOf(self: *const Self, key: Key) ?u64 {
+            if (key >= -1) return null;
+            const raw: i64 = -2 - @as(i64, key);
+            if (raw < 0) return null;
+            const index: usize = @intCast(raw);
+            if (index >= self.slots.items.len) return null;
+            return self.slots.items[index].identity.device;
+        }
+
         pub fn add(self: *Self, path: []const u8, identity: Identity) !Key {
             std.debug.assert(self.limit != 0);
             const owned = try self.allocator.dupeSentinel(u8, path, 0);
@@ -485,7 +496,10 @@ const Trial = struct {
         var close: Trial = .{};
         try io.close(.{ .fd = fd }, &close.completion, &close, done);
         try (try close.wait(io)).close;
-        return .{ .inode = info.ino, .device = 0 };
+        return .{
+            .inode = info.ino,
+            .device = @as(u64, info.dev_major) << 32 | info.dev_minor,
+        };
     }
 
     fn finish(pool: *Pool(SimIO), keys: []const Key) !void {
@@ -615,6 +629,52 @@ test "data file pool rejects a replacement inode before submitting a write" {
     try pool.submit(&io, .{ .write = .{ .fd = a, .offset = 0, .buf = "x" } }, &write.completion, &write, Trial.done);
     try testing.expectError(error.StaleFileHandle, (try write.wait(&io)).write);
     try Trial.finish(&pool, &.{a});
+}
+
+test "data file pool stores device identity, including zero, and rejects borrowed keys" {
+    var io = try SimIO.init(testing.allocator, .{});
+    defer io.deinit();
+    var pool = Pool(SimIO).init(testing.allocator, &io, 1);
+    const a = try pool.add("/a", .{ .device = 0, .inode = 1 });
+    const b = try pool.add("/b", .{ .device = 42, .inode = 2 });
+    try testing.expectEqual(@as(?u64, 0), pool.deviceOf(a));
+    try testing.expectEqual(@as(?u64, 42), pool.deviceOf(b));
+    try testing.expectEqual(@as(?u64, null), pool.deviceOf(0));
+    try testing.expectEqual(@as(?u64, null), pool.deviceOf(-1));
+    try testing.expectEqual(@as(?u64, null), pool.deviceOf(-100));
+    try Trial.finish(&pool, &.{ a, b });
+}
+
+test "SimIO statx reports the configured device for path and raw descriptors" {
+    var io = try SimIO.init(testing.allocator, .{});
+    defer io.deinit();
+    var create: Trial = .{};
+    try io.openat(.{ .dir_fd = posix.AT.FDCWD, .path = "/a", .flags = .{ .ACCMODE = .RDWR, .CREAT = true } }, &create.completion, &create, Trial.done);
+    const fd = try (try create.wait(&io)).openat;
+    try io.setFileDevice(fd, @as(u64, 7) << 32 | 3);
+    var info: linux.Statx = undefined;
+    var stat: Trial = .{};
+    try io.statx(.{ .dir_fd = fd, .path = "", .flags = linux.AT.EMPTY_PATH, .buf = &info }, &stat.completion, &stat, Trial.done);
+    try (try stat.wait(&io)).statx;
+    try testing.expectEqual(@as(u32, 7), info.dev_major);
+    try testing.expectEqual(@as(u32, 3), info.dev_minor);
+    try testing.expectEqual(@as(u64, 7) << 32 | 3, @as(u64, info.dev_major) << 32 | info.dev_minor);
+    var close: Trial = .{};
+    try io.close(.{ .fd = fd }, &close.completion, &close, Trial.done);
+    try (try close.wait(&io)).close;
+
+    // Device 0 is valid, and raw descriptors seeded by tests report it too.
+    try io.setFileBytes(999, "abc");
+    try io.setFileDevice(999, 0);
+    var raw: linux.Statx = undefined;
+    var raw_stat: Trial = .{};
+    try io.statx(.{ .dir_fd = 999, .path = "", .flags = linux.AT.EMPTY_PATH, .buf = &raw }, &raw_stat.completion, &raw_stat, Trial.done);
+    try (try raw_stat.wait(&io)).statx;
+    try testing.expectEqual(@as(u32, 0), raw.dev_major);
+    try testing.expectEqual(@as(u32, 0), raw.dev_minor);
+    try testing.expect(raw.mask.TYPE);
+    try testing.expectEqual(@as(u16, linux.S.IFREG), raw.mode & linux.S.IFMT);
+    try testing.expectEqual(@as(u64, 3), raw.size);
 }
 
 test "data file callback can reuse its request and a failed pin gives it back" {

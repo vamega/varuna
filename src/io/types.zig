@@ -298,6 +298,9 @@ pub const TorrentContext = struct {
     session: ?*const session_mod.Session = null,
     piece_tracker: ?*PieceTracker = null,
     shared_fds: []const posix.fd_t,
+    /// Device identity per file, borrowed from the owning session. Null where
+    /// unknown; zero is a valid device.
+    shared_file_devices: []const ?u64 = &.{},
     /// Empty if every file has its space.
     file_space: []@import("file_space.zig").FileSpace = &.{},
     info_hash: [20]u8,

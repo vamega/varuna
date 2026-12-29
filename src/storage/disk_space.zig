@@ -70,6 +70,15 @@ pub fn missing(fd: std.posix.fd_t, length: u64) ?Missing {
 
 const FileInfo = struct { device: u64, size: u64, blocks: u64 };
 
+/// Device identity of an open file, encoded like `data_files.Identity.device`.
+/// Null where the device is not known, or for the simulated kernel whose
+/// descriptors are not real host files.
+pub fn deviceOf(fd: std.posix.fd_t) ?u64 {
+    if (comptime @import("posix_compat").sim != null) return null;
+    const file = fileInfo(fd) orelse return null;
+    return file.device;
+}
+
 fn fileInfo(fd: std.posix.fd_t) ?FileInfo {
     if (builtin.os.tag == .linux) {
         var info: linux.Statx = undefined;

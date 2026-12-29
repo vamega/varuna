@@ -578,7 +578,7 @@ test "what a peer says means the same in any pieces, over TCP and uTP" {
             el.clock = varuna.runtime.Clock.simAtSecs(1_000_000);
             try el.io.setFileBytes(data_fd, &data);
             const fds = [_]posix.fd_t{data_fd};
-            const id = try el.addTorrentWithKey(&session, &tracker, &fds, @splat('v'), null, false);
+            const id = try el.addTorrentWithKey(&session, &tracker, &fds, &.{}, @splat('v'), null, false);
             el.setTorrentCompletePieces(id, &tracker.complete);
 
             var line: Line = switch (transport) {

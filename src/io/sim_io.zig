@@ -493,6 +493,9 @@ pub const SimFile = struct {
     pending_len: ?usize = null,
     pending_dirty: std.DynamicBitSetUnmanaged = .{},
     lost: std.DynamicBitSetUnmanaged = .{},
+    /// Virtual device identity reported by `statx`, encoded as
+    /// `(major << 32) | minor`. Null leaves the default device 0.
+    device: ?u64 = null,
 
     pub fn deinit(self: *SimFile, allocator: std.mem.Allocator) void {
         self.lost.deinit(allocator);
@@ -1107,6 +1110,62 @@ pub const SimIO = struct {
         _ = self.closed_fds.remove(fd);
         const sf = try self.getOrPutFileStateForFd(fd);
         try self.resetFileBytes(sf, bytes);
+    }
+
+    /// Set the virtual device identity that `statx` reports for `fd`'s file.
+    /// Null leaves the default device 0.
+    pub fn setFileDevice(self: *SimIO, fd: posix.fd_t, device: ?u64) !void {
+        const sf = try self.getOrPutFileStateForFd(fd);
+        sf.device = device;
+    }
+
+    /// The configured virtual device identity of `fd`'s file, or null when
+    /// none is configured or the descriptor is not known to the simulator.
+    /// Never touches the host kernel.
+    pub fn fileDevice(self: *const SimIO, fd: posix.fd_t) ?u64 {
+        if (self.closed_fds.contains(fd)) return null;
+        if (self.fd_paths.get(fd)) |path| {
+            const sf = self.path_file_state.get(path) orelse return null;
+            return sf.device;
+        }
+        const sf = self.file_state.get(fd) orelse return null;
+        return sf.device;
+    }
+
+    /// The simulated `statx` view of a descriptor that SimIO itself opened
+    /// or tracks, or null when the descriptor belongs to the host kernel.
+    pub fn fileStatx(self: *const SimIO, fd: posix.fd_t) ?linux.Statx {
+        if (self.closed_fds.contains(fd)) return null;
+        var info = std.mem.zeroes(linux.Statx);
+        info.mask = linux.STATX.BASIC_STATS;
+        info.blksize = 4096;
+        info.nlink = 1;
+        info.blocks = self.config.file_blocks;
+        if (self.fd_paths.get(fd)) |path| {
+            const kind = self.fs_nodes.get(path) orelse return null;
+            const metadata = self.fs_metadata.get(path) orelse SimMetadata.default(kind);
+            info.uid = metadata.uid;
+            info.gid = metadata.gid;
+            info.mode = switch (kind) {
+                .file => linux.S.IFREG | metadata.mode,
+                .dir => linux.S.IFDIR | metadata.mode,
+                .symlink => linux.S.IFLNK | metadata.mode,
+            };
+            info.ino = std.hash.Wyhash.hash(0, path);
+            const file_state = self.path_file_state.get(path);
+            info.size = if (kind == .file)
+                @intCast(if (file_state) |sf| sf.visibleLen() else 0)
+            else
+                0;
+            if (file_state) |sf| setStatxDevice(&info, sf.device);
+            return info;
+        }
+        const sf = self.file_state.get(fd) orelse return null;
+        info.mode = linux.S.IFREG | 0o644;
+        info.ino = @as(u64, @intCast(@max(0, @as(i64, fd)))) +% 1;
+        info.size = @intCast(sf.pending_len orelse sf.durable.items.len);
+        setStatxDevice(&info, sf.device);
+        return info;
     }
 
     /// Install a file the simulated kernel exposes by absolute path, such
@@ -2833,7 +2892,24 @@ pub const SimIO = struct {
 
         // The cache verifies the opened file by descriptor. For this
         // operation an empty path refers to the fd itself.
-        const path = if (op.path.len == 0 and op.flags & linux.AT.EMPTY_PATH != 0)
+        const by_fd = op.path.len == 0 and op.flags & linux.AT.EMPTY_PATH != 0;
+        if (by_fd and !self.fd_paths.contains(op.dir_fd)) {
+            // A raw descriptor seeded with `setFileBytes`, not opened
+            // through the simulated path namespace.
+            if (self.closed_fds.contains(op.dir_fd)) return error.BadFileDescriptor;
+            const sf = self.file_state.getPtr(op.dir_fd) orelse return error.BadFileDescriptor;
+            op.buf.* = std.mem.zeroes(linux.Statx);
+            op.buf.mask = op.mask;
+            op.buf.blksize = 4096;
+            op.buf.nlink = 1;
+            op.buf.mode = linux.S.IFREG | 0o644;
+            op.buf.ino = @as(u64, @intCast(@max(0, @as(i64, op.dir_fd)))) +% 1;
+            op.buf.size = @intCast(sf.pending_len orelse sf.durable.items.len);
+            op.buf.blocks = self.config.file_blocks;
+            setStatxDevice(&op.buf.*, sf.device);
+            return;
+        }
+        const path = if (by_fd)
             try self.allocator.dupe(u8, self.fd_paths.get(op.dir_fd) orelse return error.BadFileDescriptor)
         else
             try self.resolveAt(op.dir_fd, op.path);
@@ -2856,12 +2932,20 @@ pub const SimIO = struct {
             .symlink => linux.S.IFLNK | metadata.mode,
         };
         op.buf.ino = std.hash.Wyhash.hash(0, path);
+        const file_state = self.path_file_state.getPtr(path);
         op.buf.size = if (kind == .file)
-            @intCast(if (self.path_file_state.getPtr(path)) |sf| sf.visibleLen() else 0)
+            @intCast(if (file_state) |sf| sf.visibleLen() else 0)
         else
             0;
         op.buf.blocks = self.config.file_blocks;
+        if (file_state) |sf| setStatxDevice(&op.buf.*, sf.device);
         return;
+    }
+
+    fn setStatxDevice(info: *linux.Statx, device: ?u64) void {
+        const value = device orelse return;
+        info.dev_major = @truncate(value >> 32);
+        info.dev_minor = @truncate(value);
     }
 
     fn doFchown(self: *SimIO, op: ifc.FchownOp) anyerror!void {

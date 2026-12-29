@@ -275,6 +275,7 @@ When adding daemon I/O, use the ring or event loop and run `zig build test-sysca
 See [docs/io_uring_static_violation_analysis.md](docs/io_uring_static_violation_analysis.md) for the static analysis of current and historical violations.
 
 ## Key Docs
+- [Disk device grouping (Phase 6A)](progress-reports/2026-12-29-disk-device-grouping.md) - explicit device-wide fault policy, startup `st_dev` snapshots per file, sibling file-index remapping, recheck propagation, and `SimIO` virtual devices
 - [Performance audit Waves 1, 1B, and 2](progress-reports/2026-12-29-performance-audit-waves-1-2.md) - 16 consensus optimizations (WT1–WT16): lazy uTP `ReorderState`, intrusive TCP send FIFO, 16-entry LRU `SeedPieceCache` (+ `SeedCache.lean`), SIMD JSON escape, grouped `PieceSets`, DHT top-K, uTP reverse index/window, word-parallel bitfields, 2× RC4, `DEFER_TASKRUN` `io_uring`, unchanged `saveDoubt` skip, bounded `TorrentStoreWriter` batching, inline `PeerSyncState` keys, and O(1) `PeerCandidateList`
 - [Core AutoTMM](progress-reports/2026-12-28-core-autotmm.md) - deterministic category paths, schema v9, bounded moves, restart recovery and frozen placement warnings
 - [qBittorrent 5.3.2 Tier 1 API parity](progress-reports/2026-12-28-qbittorrent-532-tier1-api.md) - `torrents/add` 200/202/409 JSON & `seedMode`, 5.3.2 category option fields & `.`/`..` hardening, connected seed/leech & `peers_total` fixes, `204`/multi-hash trackers & tags, `app/processInfo`, confined `app/getFreeSpaceAtPath`
