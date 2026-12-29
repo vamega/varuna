@@ -389,7 +389,7 @@ private theorem remove_countHash (s : PeerStore) (idx : Nat) (h : Hash)
   rw [swapRemove_countP (s.entries.map f) idx _ hltMap]
   have hfHash : ∀ e, (f e).infoHash = e.infoHash := by
     intro e; simp only [f]; split <;> rfl
-  rw [countP_map_preserving s.entries f (fun e => e.infoHash == h) (fun e => by dsimp only; rw [hfHash])]
+  rw [countP_map_preserving s.entries f (fun e => e.infoHash == h) (fun e => by rw [hfHash])]
   simp [hfHash]
 
 private theorem remove_countSource (s : PeerStore) (idx : Nat) (src : Source)
@@ -403,7 +403,7 @@ private theorem remove_countSource (s : PeerStore) (idx : Nat) (src : Source)
   rw [swapRemove_countP (s.entries.map f) idx _ hltMap]
   have hfSrc : ∀ e, (f e).source = e.source := by
     intro e; simp only [f]; split <;> rfl
-  rw [countP_map_preserving s.entries f (fun e => e.source == src) (fun e => by dsimp only; rw [hfSrc])]
+  rw [countP_map_preserving s.entries f (fun e => e.source == src) (fun e => by rw [hfSrc])]
   simp [hfSrc]
 
 private theorem remove_length (s : PeerStore) (idx : Nat) (hlt : idx < s.entries.length) :
@@ -470,7 +470,7 @@ private theorem append_countHash (s : PeerStore) (entry : Entry) (h : Hash) :
   let f : Entry → Entry := fun e => if e.source == entry.source then { e with held := cnt } else e
   have hfHash : ∀ e, (f e).infoHash = e.infoHash := by
     intro e; simp only [f]; split <;> rfl
-  rw [countP_map_preserving withNew f (fun e => e.infoHash == h) (fun e => by dsimp only; rw [hfHash])]
+  rw [countP_map_preserving withNew f (fun e => e.infoHash == h) (fun e => by rw [hfHash])]
   simp only [withNew, List.countP_append, List.countP_cons, List.countP_nil]
   split <;> omega
 
@@ -484,7 +484,7 @@ private theorem append_countSource (s : PeerStore) (entry : Entry) (src : Source
     intro e; simp only [f]; split <;> rfl
   change (withNew.map f).countP (fun e => e.source == src) =
     s.entries.countP (fun e => e.source == src) + (if entry.source == src then 1 else 0)
-  rw [countP_map_preserving withNew f (fun e => e.source == src) (fun e => by dsimp only; rw [hfSrc])]
+  rw [countP_map_preserving withNew f (fun e => e.source == src) (fun e => by rw [hfSrc])]
   simp only [withNew, List.countP_append, List.countP_cons, List.countP_nil]
   split <;> omega
 
