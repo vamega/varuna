@@ -315,6 +315,8 @@ pub const Config = struct {
 
     pub const Storage = struct {
         resume_db: ?[]const u8 = null,
+        /// Administrator only. LoadedConfig's TOML arena owns the list and names.
+        allowed_roots: []const []const u8 = &.{},
         data_dir: ?[]const u8 = null,
         /// Linux data handles. Zero chooses up to 512 based on RLIMIT_NOFILE.
         file_pool_size: u32 = 0,
@@ -324,6 +326,13 @@ pub const Config = struct {
 
         pub fn tomlIntoStruct(ctx: anytype, table: *toml.Table) !Storage {
             var result = Storage{};
+            inline for (.{ .{ "download_dir", "data_dir" }, .{ "temp_dir", "temp_path" } }) |pair| {
+                if (table.fetchRemove(pair[0])) |entry| {
+                    if (table.contains(pair[1])) return error.DuplicateStoragePath;
+                    ctx.alloc.free(entry.key);
+                    try table.put(try ctx.alloc.dupe(u8, pair[1]), entry.value);
+                }
+            }
             if (table.contains("data_dir")) result._configured_preferences.insert(.save_path);
             if (table.contains("temp_path")) result._configured_preferences.insert(.temp_path);
             if (table.contains("temp_path_enabled")) result._configured_preferences.insert(.temp_path_enabled);
@@ -669,7 +678,10 @@ pub const Config = struct {
                 }
             },
             .pointer => |ptr_info| {
-                if (ptr_info.size == .slice and ptr_info.child == u8) {
+                if (FieldType == []const []const u8) {
+                    if (value != .array) return error.InvalidValueType;
+                    @field(dest.*, name) = try stringList(alloc, value);
+                } else if (ptr_info.size == .slice and ptr_info.child == u8) {
                     switch (value) {
                         .string => |s| @field(dest.*, name) = s,
                         else => return error.InvalidValueType,
@@ -806,6 +818,7 @@ pub fn validateConfig(config: Config) !void {
         if (config.network.dns == .varlink and config.network.bind_address != null) return error.VarlinkCannotBindAddress;
     }
     _ = config.network.resolveTransportDisposition();
+    try @import("storage/path_confinement.zig").validateConfig(config.storage.allowed_roots, config.storage.data_dir orelse preferences.default_save_path, config.storage.temp_path);
     if (config.storage.temp_path.len != 0 and !preferences.validPath(config.storage.temp_path)) return error.InvalidTempPath;
     if (config.storage.temp_path_enabled and config.storage.temp_path.len == 0) return error.InvalidTempPath;
     if (config.network.utp_packet_pool_initial_bytes > config.network.utp_packet_pool_max_bytes) {
@@ -928,6 +941,39 @@ fn loadText(text: []const u8) !LoadedConfig {
     try tmp.dir.writeFile(.{ .sub_path = "varuna.toml", .data = text });
     var path_buf: [fs.max_path_bytes]u8 = undefined;
     return load(std.testing.allocator, try tmp.dir.realpath("varuna.toml", &path_buf));
+}
+
+test "allowed roots validate configured and restored storage preferences" {
+    var loaded = try loadText(
+        \\[storage]
+        \\allowed_roots = ["/movies", "/ssd"]
+        \\download_dir = "/movies"
+        \\temp_dir = "/ssd/tmp"
+    );
+    defer loaded.deinit();
+    try std.testing.expectEqualStrings("/ssd", loaded.value.storage.allowed_roots[1]);
+    try std.testing.expectEqualStrings("/movies", loaded.value.storage.data_dir.?);
+    try std.testing.expectEqualStrings("/ssd/tmp", loaded.value.storage.temp_path);
+    var cfg = loaded.value;
+    try std.testing.expectError(error.PathOutsideAllowedRoots, cfg.applySavedPreferences(.{ .temp_path = "/outside" }));
+    cfg = loaded.value;
+    try std.testing.expectError(error.PathOutsideAllowedRoots, cfg.applySavedPreferences(.{ .save_path = "/outside" }));
+    try std.testing.expectError(error.PathOutsideAllowedRoots, loadText(
+        \\[storage]
+        \\allowed_roots = ["/movies"]
+        \\data_dir = "/movies_evil"
+    ));
+    try std.testing.expectError(error.PathOutsideAllowedRoots, loadText(
+        \\[storage]
+        \\allowed_roots = ["/movies"]
+    ));
+    var empty = try loadText(
+        \\[storage]
+        \\allowed_roots = []
+        \\data_dir = "/anywhere"
+    );
+    defer empty.deinit();
+    try empty.value.applySavedPreferences(.{ .save_path = "/elsewhere" });
 }
 
 test "saved preferences override only their fields and preserve TOML provenance" {

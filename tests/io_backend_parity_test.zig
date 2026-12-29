@@ -1281,3 +1281,141 @@ test "RealIO and SimIO both perform fd-relative directory ops" {
     defer io.deinit();
     try runDirectoryOpsRoundTrip(RealIO, &io, tmp.dir.handle, drainReal);
 }
+
+const confinement = varuna.storage.path_confinement;
+const MoveJob = varuna.storage.move_job.MoveJob;
+const DeleteJob = varuna.storage.delete_job.DeleteJob;
+
+fn finishStorageJob(job: anytype, io: anytype) !void {
+    try job.startOnEventLoop(null, null);
+    for (0..512) |_| {
+        job.tickOnEventLoop(io);
+        if (!job.isEventLoopRunning()) return;
+        if (job.hasPendingEventLoopIo()) try io.tick(1);
+    }
+    return error.JobDidNotFinish;
+}
+
+fn runConfinedMove(io: anytype, roots: confinement.Roots, src: []const u8, dst: []const u8, path: []const u8, success: bool) !void {
+    const job = try MoveJob.createForFiles(testing.allocator, 1, src, dst, &.{.{ .relative_path = path, .length = 7 }});
+    defer job.destroy();
+    job.path_op.roots = roots;
+    try finishStorageJob(job, io);
+    try testing.expectEqual(if (success) varuna.storage.move_job.State.succeeded else .failed, job.progress().state);
+}
+
+fn runConfinedDisk(io: anytype) !void {
+    const a = testing.allocator;
+    var tmp = fs.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.makePath("movies");
+    try tmp.dir.makePath("ssd/sub/deep");
+    try tmp.dir.makePath("outside/deep");
+    try tmp.dir.writeFile(.{ .sub_path = "outside/deep/file.bin", .data = "outside" });
+    try tmp.dir.writeFile(.{ .sub_path = "ssd/sub/deep/file.bin", .data = "payload" });
+    try tmp.dir.writeFile(.{ .sub_path = "ssd/sub/deep/new.bin", .data = "payload" });
+    try tmp.dir.symLink("../outside", "movies/sub", .{ .is_directory = true });
+    const movies = try tmp.dir.realpathAlloc(a, "movies");
+    defer a.free(movies);
+    const ssd = try tmp.dir.realpathAlloc(a, "ssd");
+    defer a.free(ssd);
+    const missing = try fs.path.join(a, &.{ movies, "missing" });
+    defer a.free(missing);
+    try testing.expectError(error.FileNotFound, confinement.Roots.init(a, io, &.{ movies, missing }));
+    const roots = try confinement.Roots.init(a, io, &.{ movies, ssd });
+    defer roots.deinit(a, io);
+    try roots.checkDirectory(io, missing);
+    const sub = try fs.path.join(a, &.{ movies, "sub", "deep" });
+    defer a.free(sub);
+    if (roots.checkDirectory(io, sub)) |_| return error.SymlinkEscaped else |_| {}
+    const path = "sub/deep/file.bin";
+    const input = "d4:infod6:lengthi7e4:name8:file.bin12:piece lengthi16384e6:pieces20:abcdefghijklmnopqrstee";
+    var session = try varuna.torrent.session.Session.load(a, input, sub);
+    defer session.deinit(a);
+    session.roots = roots;
+    const Store = varuna.storage.writer.PieceStoreOf(@TypeOf(io.*));
+    if (Store.init(a, &session, io)) |value| {
+        var store = value;
+        store.deinit();
+        return error.SymlinkEscaped;
+    } else |_| {}
+    const nested = try fs.path.join(a, &.{ ssd, "target" });
+    defer a.free(nested);
+    try runConfinedMove(io, roots, movies, nested, path, false);
+    // Use a missing destination: no-replace alone would reject a collision.
+    try runConfinedMove(io, roots, ssd, movies, "sub/deep/new.bin", false);
+    try testing.expectError(error.FileNotFound, tmp.dir.access("outside/deep/new.bin", .{}));
+    const deletion = try DeleteJob.createForFiles(a, 2, movies, &.{.{ .relative_path = path }});
+    defer deletion.destroy();
+    deletion.path_op.roots = roots;
+    try finishStorageJob(deletion, io);
+    try testing.expect(deletion.progress().errors_seen != 0);
+    const untouched = try tmp.dir.readFileAlloc(a, "outside/deep/file.bin", 16);
+    defer a.free(untouched);
+    try testing.expectEqualStrings("outside", untouched);
+    try tmp.dir.deleteFile("movies/sub");
+    try runConfinedMove(io, roots, ssd, movies, path, true);
+    const moved = try tmp.dir.readFileAlloc(a, "movies/sub/deep/file.bin", 16);
+    defer a.free(moved);
+    try testing.expectEqualStrings("payload", moved);
+    var store = try Store.init(a, &session, io);
+    store.deinit();
+    const cleanup = try DeleteJob.createForFiles(a, 3, movies, &.{.{ .relative_path = path }});
+    defer cleanup.destroy();
+    cleanup.path_op.roots = roots;
+    try finishStorageJob(cleanup, io);
+    try testing.expectEqual(0, cleanup.progress().errors_seen);
+    try testing.expectError(error.FileNotFound, tmp.dir.access("movies/sub", .{}));
+
+    // Replacing the configured name must not redirect the already pinned fd.
+    try posix.renameat(tmp.dir.fd, "movies", tmp.dir.fd, "original");
+    try tmp.dir.symLink("outside", "movies", .{ .is_directory = true });
+    var pinned = try Store.init(a, &session, io);
+    pinned.deinit();
+    try tmp.dir.access("original/sub/deep/file.bin", .{});
+    try testing.expectError(error.FileNotFound, tmp.dir.access("outside/sub", .{}));
+}
+
+test "allowed roots block intermediate symlinks during piece creation, move and deletion" {
+    inline for (ready_backends) |IO| {
+        var io = try IO.init(testing.allocator, .{});
+        defer io.deinit();
+        try runConfinedDisk(&io);
+    }
+    if (is_linux) {
+        var io = RealIO.init(.{ .entries = 16 }) catch return;
+        defer io.deinit();
+        try runConfinedDisk(&io);
+        io.feature_support.supports_openat2 = false;
+        try testing.expectError(error.OperationNotSupported, confinement.Roots.init(testing.allocator, &io, &.{"/"}));
+    }
+}
+
+test "allowed roots support cross-mount copy and publish in SimIO" {
+    var io = try SimIO.init(testing.allocator, .{ .faults = .{ .renameat_exdev_probability = 1.0 } });
+    defer io.deinit();
+    for ([_][:0]const u8{ "/ssd", "/movies" }) |path|
+        try confinement.run(.{}, &io, .{ .mkdirat = .{ .dir_fd = posix.AT.FDCWD, .path = path, .mode = 0o755 } });
+    const roots = try confinement.Roots.init(testing.allocator, &io, &.{ "/movies", "/ssd" });
+    defer roots.deinit(testing.allocator, &io);
+    var created = false;
+    const fd = try confinement.createFile(roots, &io, "/ssd/sub/file", &created);
+    try io.setFileBytes(fd, "payload");
+    confinement.close(&io, fd);
+    try runConfinedMove(&io, roots, "/ssd", "/movies", "sub/file", true);
+    try testing.expectEqual(7, (try confinement.stat(roots, &io, "/movies/sub/file")).size);
+    try testing.expectError(error.FileNotFound, confinement.stat(roots, &io, "/ssd/sub/file"));
+    try testing.expectError(error.PathOutsideAllowedRoots, confinement.open(&io, .{ .confined = true, .dir_fd = roots.entries[0].fd, .path = "../ssd", .flags = .{} }));
+    if (is_linux) {
+        const input = "d4:infod6:lengthi7e4:name4:file12:piece lengthi16384e6:pieces20:abcdefghijklmnopqrstee";
+        var session = try varuna.torrent.session.Session.load(testing.allocator, input, "/movies/sub");
+        defer session.deinit(testing.allocator);
+        session.roots = roots;
+        const Store = varuna.storage.writer.PieceStoreOf(SimIO);
+        var pooled = try Store.initPooled(testing.allocator, &session, &io, null, false, 1);
+        defer pooled.deinit();
+        try testing.expectEqual(1, pooled.identities.len);
+    }
+    try io.setPathSymlink("/movies/sub");
+    try testing.expectError(error.SymLinkLoop, confinement.open(&io, .{ .confined = true, .dir_fd = roots.entries[0].fd, .path = "sub/file", .flags = .{} }));
+}

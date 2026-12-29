@@ -3,6 +3,24 @@
 // in order. When the code moves on, the tool calls the entry stale: update it.
 .{
     .{
+        .name = "storage-allowed-roots-sibling-prefix",
+        .file = "src/storage/path_confinement.zig",
+        .old = "if (path[root.len] != '/') return null;",
+        .new = "",
+    },
+    .{
+        .name = "storage-allowed-roots-follow-intermediate",
+        .file = "src/io/io_interface.zig",
+        .old = "c.RESOLVE_BENEATH | c.RESOLVE_NO_MAGICLINKS | c.RESOLVE_NO_SYMLINKS",
+        .new = "c.RESOLVE_NO_MAGICLINKS",
+    },
+    .{
+        .name = "storage-allowed-roots-skip-config",
+        .file = "src/storage/path_confinement.zig",
+        .old = "if (paths.len == 0) return;",
+        .new = "if (paths.len >= 0) return;",
+    },
+    .{
         .name = "logging-forgets-pending-write-on-tick-error",
         .file = "src/io/log_output.zig",
         .old = "if (s.pending) return true;",
@@ -1254,7 +1272,7 @@
     .{
         .name = "storage-failed-start-keeps-files",
         .file = "src/storage/writer.zig",
-        .old = "if (ours) fs.cwd().deleteFile(entry.full_path) catch {};",
+        .old = "if (ours) rollbackFile(session.roots, io, entry.full_path);",
         .new = "if (ours and entry.full_path.len == 0) unreachable;",
     },
     .{
@@ -1452,7 +1470,7 @@
     .{
         .name = "existing-files-not-checked",
         .file = "src/daemon/torrent_session.zig",
-        .old = "if (stat.size > 0) started.found_files = true;",
+        .old = "if (size > 0) started.found_files = true;",
         .new = "",
     },
     .{
@@ -1524,8 +1542,8 @@
     .{
         .name = "deletion-gives-up-without-disk",
         .file = "src/daemon/torrent_restorer.zig",
-        .old = "if (!some_exist and try isEmpty(deletion.save_path)) return error.DiskMissing;",
-        .new = "",
+        .old = "if (!some_exist and (if (backend) |*io| try confinement.isEmpty(roots, io, deletion.save_path) else try isEmpty(deletion.save_path))) return error.DiskMissing;",
+        .new = "if (!some_exist and false) return error.DiskMissing;",
     },
     .{
         .name = "incomplete-list-accepted",

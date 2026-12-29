@@ -175,6 +175,7 @@ pub const DaemonConfig = struct {
     ports: DaemonPorts,
     /// Where torrents without a save path go.
     data_dir: []const u8,
+    allowed_roots: ?[]const []const u8 = null,
     backend: []const u8 = default_backend,
     transport: []const u8 = "tcp_and_utp",
     encryption: []const u8 = "preferred",
@@ -214,6 +215,7 @@ pub fn writeDaemonConfig(shell: *Shell, daemon_dir: []const u8, config: DaemonCo
         \\level = "{s}"
         \\[storage]
         \\data_dir = "{s}"
+        \\{s}
         \\resume_db = "{s}/resume.db"
         \\
         \\[network]
@@ -234,6 +236,7 @@ pub fn writeDaemonConfig(shell: *Shell, daemon_dir: []const u8, config: DaemonCo
         try listLine(shell, "api_device", config.api_device),
         config.log_level,
         config.data_dir,
+        try listLine(shell, "allowed_roots", config.allowed_roots),
         daemon_dir,
         config.ports.peer,
         config.ports.peer,
@@ -253,7 +256,7 @@ pub fn writeDaemonConfig(shell: *Shell, daemon_dir: []const u8, config: DaemonCo
 /// One value is written without brackets, as people did when only that worked.
 fn listLine(shell: *Shell, name: []const u8, values: ?[]const []const u8) ![]const u8 {
     const all = values orelse return "";
-    if (all.len == 1) return shell.fmt("{s} = \"{s}\"\n", .{ name, all[0] });
+    if (all.len == 1 and !std.mem.eql(u8, name, "allowed_roots")) return shell.fmt("{s} = \"{s}\"\n", .{ name, all[0] });
     var line: std.Io.Writer.Allocating = .init(shell.arena.allocator());
     try line.writer.print("{s} = [", .{name});
     for (all) |value| try line.writer.print("\"{s}\", ", .{value});

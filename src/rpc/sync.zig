@@ -430,7 +430,7 @@ pub fn SyncWalk(comptime Manager: type) type {
                 .alltime_ul = transfer.ul_data,
                 .global_ratio = .{ .uploaded = transfer.ul_data, .downloaded = transfer.dl_data },
                 .queueing = self.manager.queue_manager.config.enabled,
-                .free_space_on_disk = self.state.free_space.get(self.manager.default_save_path),
+                .free_space_on_disk = self.state.free_space.get(self.manager),
                 .total_peer_connections = transfer.total_peer_connections,
             });
             const is_whole = self.was_alone and !self.repeat and self.state.current_rid == self.rid;
@@ -497,10 +497,10 @@ const FreeSpace = struct {
     /// Shown where the free space is not known.
     const unknown: u64 = 100 * 1024 * 1024 * 1024;
 
-    fn get(self: *FreeSpace, path: []const u8) u64 {
+    fn get(self: *FreeSpace, manager: anytype) u64 {
         const now = Clock.realClock().now();
         if (now >= self.expires) {
-            self.value = disk_space.available(path) orelse unknown;
+            self.value = disk_space.availableWithin(manager.roots, manager.default_save_path) orelse unknown;
             self.expires = now + 10;
         }
         return self.value;
@@ -822,6 +822,7 @@ const FakeManager = struct {
     tag_store: @import("../daemon/categories.zig").TagStore,
     queue_manager: struct { config: struct { enabled: bool = false } = .{} } = .{},
     default_save_path: []const u8 = "/",
+    roots: @import("../storage/path_confinement.zig").Roots = .{},
 
     pub fn listTorrents(self: *FakeManager, allocator: std.mem.Allocator) ![][40]u8 {
         const hashes = try allocator.alloc([40]u8, self.stats.len);

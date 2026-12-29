@@ -384,7 +384,7 @@ fn keepReason(candidate: *const Candidate, restoring: bool) ?[]const u8 {
     return null;
 }
 
-pub const MoveError = error{ TorrentNotFound, InvalidSavePath, OutOfMemory };
+pub const MoveError = error{ TorrentNotFound, InvalidSavePath, PathOutsideAllowedRoots, OutOfMemory };
 
 /// Plan moving one torrent without creating directories or touching files.
 /// Destination collisions with non-Varuna files on disk are not probed here;
@@ -399,6 +399,8 @@ pub fn moveOne(allocator: Allocator, manager: anytype, hash: []const u8, locatio
 
     const session = manager.sessions.get(hash) orelse return error.TorrentNotFound;
     if (!fs.path.isAbsolute(location)) return error.InvalidSavePath;
+    try manager.roots.validate(location);
+    try manager.roots.validate(session.save_path);
     const destination = try fs.path.resolve(allocator, &.{location});
     const source = session.save_path;
     const same = std.mem.eql(u8, source, destination);

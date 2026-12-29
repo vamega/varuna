@@ -15,6 +15,7 @@ const store_mod = @import("../storage/torrent_store.zig");
 const TorrentStore = store_mod.TorrentStore;
 const InfoHash = store_mod.InfoHash;
 const DeleteJob = @import("../storage/delete_job.zig").DeleteJob;
+const confinement = @import("../storage/path_confinement.zig");
 const manifest_mod = @import("../storage/manifest.zig");
 const Session = @import("../torrent/session.zig").Session;
 const Metainfo = @import("../torrent/metainfo.zig").Metainfo;
@@ -41,6 +42,7 @@ pub fn TorrentRestorerOf(comptime IO: type) type {
             hashes: []const InfoHash,
             /// Copied.
             deletions: []const store_mod.PendingDeletion,
+            roots: confinement.Roots = .{},
             random: Random,
             masquerade_as: ?[]const u8,
         };
@@ -272,7 +274,14 @@ pub fn TorrentRestorerOf(comptime IO: type) type {
 
         /// Returns null if there is no file to delete.
         fn makeDeleteJob(self: *Self, deletion: store_mod.PendingDeletion) !?*DeleteJob {
-            try fs.cwd().access(deletion.save_path, .{});
+            const roots = self.options.roots;
+            try roots.validate(deletion.save_path);
+            var backend: ?IO = if (roots.entries.len == 0) null else try @import("../io/backend.zig").initOneshotFor(IO, self.allocator);
+            defer if (backend) |*io| io.deinit();
+            if (backend) |*io| {
+                const dir = try confinement.stat(roots, io, deletion.save_path);
+                if (dir.mode & std.os.linux.S.IFMT != std.os.linux.S.IFDIR) return error.NotDir;
+            } else try fs.cwd().access(deletion.save_path, .{});
             const loaded = try Session.loadForSeeding(self.allocator, deletion.metainfo, deletion.save_path);
             defer loaded.deinit(self.allocator);
             var selection: std.StringHashMapUnmanaged(void) = .empty;
@@ -293,7 +302,11 @@ pub fn TorrentRestorerOf(comptime IO: type) type {
                 if (self.doomed.get(path) orelse true) continue;
                 files[count] = .{ .relative_path = entry.relative_path };
                 count += 1;
-                if (fs.cwd().access(path, .{})) |_| {
+                if (backend) |*io| {
+                    if (confinement.stat(roots, io, path)) |_| {
+                        some_exist = true;
+                    } else |err| if (err != error.FileNotFound) return err;
+                } else if (fs.cwd().access(path, .{})) |_| {
                     some_exist = true;
                 } else |_| {}
             }
@@ -301,8 +314,9 @@ pub fn TorrentRestorerOf(comptime IO: type) type {
             // An empty directory may be the place of a disk that is missing.
             // Otherwise the last run died just after it deleted the files, and
             // their directories may be left.
-            if (!some_exist and try isEmpty(deletion.save_path)) return error.DiskMissing;
+            if (!some_exist and (if (backend) |*io| try confinement.isEmpty(roots, io, deletion.save_path) else try isEmpty(deletion.save_path))) return error.DiskMissing;
             const job = try DeleteJob.createForFiles(self.allocator, 0, deletion.save_path, files[0..count]);
+            job.path_op.roots = roots;
             errdefer job.destroy();
             job.all_regular_files = count == loaded.manifest.files.len;
             if (loaded.metainfo.hasPadding()) {
@@ -326,6 +340,10 @@ pub fn TorrentRestorerOf(comptime IO: type) type {
             var arena_state = std.heap.ArenaAllocator.init(self.allocator);
             defer arena_state.deinit();
             const saved = try self.store.load(arena_state.allocator(), info_hash);
+            try self.options.roots.validate(saved.save_path);
+            for ([_][]const u8{ saved.download_path, saved.final_path, saved.move_target }) |path| {
+                if (path.len != 0) try self.options.roots.validate(path);
+            }
 
             const session = try self.allocator.create(TorrentSession);
             errdefer self.allocator.destroy(session);

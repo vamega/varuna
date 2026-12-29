@@ -4,4 +4,5 @@
 #include <sys/statvfs.h>
 #else
 #include <asm/statfs.h>
+#include <linux/openat2.h>
 #endif

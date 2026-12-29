@@ -3,6 +3,7 @@ const posix = @import("posix_compat");
 const fs = @import("fs_compat");
 const linux = std.os.linux;
 const torrent = @import("../torrent/root.zig");
+const confinement = @import("path_confinement.zig");
 const FilePriority = torrent.file_priority.FilePriority;
 const backend = @import("../io/backend.zig");
 const RealIO = backend.RealIO;
@@ -107,17 +108,17 @@ pub fn PieceStoreOf(comptime IO: type) type {
             // Closing and deleting a file gives back all the space it took.
             errdefer for (files[0..opened], created[0..opened], entries[0..opened]) |file, ours, entry| {
                 if (!in_flight) file.close();
-                if (ours) fs.cwd().deleteFile(entry.full_path) catch {};
+                if (ours) rollbackFile(session.roots, io, entry.full_path);
             };
             for (files, created, entries) |*file, *ours, entry| {
                 ours.* = false;
-                file.* = try openOrCreate(entry.full_path, ours);
+                file.* = try openOrCreate(session.roots, io, entry.full_path, ours);
                 opened += 1;
             }
 
             // The kernel takes all that is free before it reports that a
             // file does not fit, so check first.
-            try requireSpace(files, entries, file_priorities);
+            try requireSpace(files, entries, file_priorities, session.roots.entries.len != 0);
             try sizeFiles(allocator, io, files, entries, file_priorities, &in_flight);
 
             return .{
@@ -152,7 +153,7 @@ pub fn PieceStoreOf(comptime IO: type) type {
 
             errdefer for (entries, created) |entry, ours| {
                 if (!ours) continue;
-                fs.cwd().deleteFile(entry.full_path) catch {};
+                rollbackFile(session.roots, io, entry.full_path);
             };
             var start: usize = 0;
             while (start < entries.len) {
@@ -165,11 +166,16 @@ pub fn PieceStoreOf(comptime IO: type) type {
                 var in_flight = false;
                 defer if (!in_flight) for (batch[0..opened]) |file| file.close();
                 for (batch, batch_entries, batch_identities, created[start..][0..len]) |*file, entry, *identity, *ours| {
-                    file.* = try openOrCreate(entry.full_path, ours);
+                    file.* = try openOrCreate(session.roots, io, entry.full_path, ours);
                     opened += 1;
-                    identity.* = try fileIdentity(file.handle);
+                    if (session.roots.entries.len != 0) {
+                        if (!@hasDecl(IO, "statx")) return error.OperationNotSupported;
+                        var info: linux.Statx = undefined;
+                        try confinement.run(.{}, io, .{ .statx = .{ .dir_fd = file.handle, .path = "", .flags = linux.AT.EMPTY_PATH, .buf = &info } });
+                        identity.* = try identityFromStat(info);
+                    } else identity.* = try fileIdentity(file.handle);
                 }
-                try requireSpace(batch, batch_entries, priorities);
+                try requireSpace(batch, batch_entries, priorities, session.roots.entries.len != 0);
                 try sizeFiles(allocator, io, batch, batch_entries, priorities, &in_flight);
                 if (drop_page_cache) {
                     try syncFiles(allocator, io, batch, null, &in_flight);
@@ -500,6 +506,10 @@ fn fileIdentity(fd: posix.fd_t) !Identity {
     var info: linux.Statx = undefined;
     const errno = linux.errno(linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .TYPE = true, .INO = true }, &info));
     if (errno != .SUCCESS) return io_interface.linuxErrnoToError(errno);
+    return identityFromStat(info);
+}
+
+fn identityFromStat(info: linux.Statx) !Identity {
     if (!info.mask.TYPE or !info.mask.INO) return error.OperationNotSupported;
     if (info.mode & linux.S.IFMT != linux.S.IFREG) return error.SourceNotRegularFile;
     return .{ .device = @as(u64, info.dev_major) << 32 | info.dev_minor, .inode = info.ino };
@@ -507,7 +517,11 @@ fn fileIdentity(fd: posix.fd_t) !Identity {
 
 /// `created` tells whether the file was not there before, so that a failure may
 /// delete it again.
-fn openOrCreate(path: []const u8, created: *bool) !fs.File {
+fn openOrCreate(roots: confinement.Roots, io: anytype, path: []const u8, created: *bool) !fs.File {
+    if (roots.entries.len != 0) {
+        if (!@hasDecl(@TypeOf(io.*), "openat")) return error.OperationNotSupported;
+        return .{ .handle = try confinement.createFile(roots, io, path, created) };
+    }
     if (fs.path.dirname(path)) |dirname| try fs.cwd().makePath(dirname);
     if (fs.cwd().createFile(path, .{ .read = true, .exclusive = true })) |file| {
         created.* = true;
@@ -518,6 +532,11 @@ fn openOrCreate(path: []const u8, created: *bool) !fs.File {
     }
 }
 
+fn rollbackFile(roots: confinement.Roots, io: anytype, path: []const u8) void {
+    if (roots.entries.len == 0) return fs.cwd().deleteFile(path) catch {};
+    if (@hasDecl(@TypeOf(io.*), "openat")) confinement.unlink(roots, io, path) catch {};
+}
+
 fn isSkipped(priorities: ?[]const FilePriority, index: usize) bool {
     const fp = priorities orelse return false;
     return fp[index] == .do_not_download;
@@ -525,7 +544,7 @@ fn isSkipped(priorities: ?[]const FilePriority, index: usize) bool {
 
 /// Fails when the wanted files need more than is free. Where the free space is
 /// not known, only the allocation itself can tell.
-fn requireSpace(files: []const fs.File, entries: []const Manifest.File, priorities: ?[]const FilePriority) error{NoSpaceLeft}!void {
+fn requireSpace(files: []const fs.File, entries: []const Manifest.File, priorities: ?[]const FilePriority, confined: bool) error{NoSpaceLeft}!void {
     var device: ?u64 = null;
     var needed: u64 = 0;
     for (files, entries, 0..) |file, entry, index| {
@@ -536,7 +555,7 @@ fn requireSpace(files: []const fs.File, entries: []const Manifest.File, prioriti
         device = missing.device;
         needed +|= missing.bytes;
         if (needed == 0) continue;
-        const free = disk_space.available(entry.full_path) orelse continue;
+        const free = (if (confined) disk_space.availableFd(file.handle) else disk_space.available(entry.full_path)) orelse continue;
         if (needed > free) return error.NoSpaceLeft;
     }
 }

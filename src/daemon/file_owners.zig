@@ -5,6 +5,7 @@ const fs = @import("fs_compat");
 const File = @import("../storage/manifest.zig").Manifest.File;
 const ifc = @import("../io/io_interface.zig");
 const linux = std.os.linux;
+const confinement = @import("../storage/path_confinement.zig");
 
 /// Who claims a file. A torrent is named by the address of its session, which
 /// is never one of the small values of the others.
@@ -32,6 +33,7 @@ pub const AliasScan = struct {
         index: usize = 0,
         active: bool = false,
         completion: ifc.Completion = .{},
+        path_op: confinement.PathOp = .{},
         stat: linux.Statx = undefined,
 
         fn complete(context: ?*anyopaque, _: *ifc.Completion, result: ifc.Result) ifc.CallbackAction {
@@ -90,6 +92,7 @@ pub const AliasScan = struct {
     }
 
     pub fn tick(self: *AliasScan, io: anytype) void {
+        for (&self.requests) |*req| if (req.active) req.path_op.tick(io);
         if (self.next_index == 0) self.identities.ensureTotalCapacity(self.arena.allocator(), @intCast(self.directories.count())) catch |err| {
             self.failure = err;
             return;
@@ -101,18 +104,21 @@ pub const AliasScan = struct {
             req.scan = self;
             req.index = self.next_index;
             req.active = true;
-            io.statx(.{
-                .dir_fd = if (@import("builtin").os.tag == .linux) linux.AT.FDCWD else -100,
-                // Keys are stored by add as slices with a trailing NUL.
-                .path = @as([*:0]const u8, @ptrCast(path.ptr))[0..path.len :0],
-                .buf = &req.stat,
+            self.pending += 1;
+            req.path_op.submit(io, .{
+                .statx = .{
+                    .dir_fd = if (@import("builtin").os.tag == .linux) linux.AT.FDCWD else -100,
+                    // Keys are stored by add as slices with a trailing NUL.
+                    .path = @as([*:0]const u8, @ptrCast(path.ptr))[0..path.len :0],
+                    .buf = &req.stat,
+                },
             }, &req.completion, req, Request.complete) catch |err| {
                 req.active = false;
+                self.pending -= 1;
                 if (err != error.SubmissionQueueFull) self.failure = err;
                 return;
             };
             self.next_index += 1;
-            self.pending += 1;
         }
     }
 
@@ -130,7 +136,10 @@ pub const AliasScan = struct {
     /// Stop submitting requests and drain callbacks before discarding a scan.
     pub fn cancelAndDrain(self: *AliasScan, io: anytype) void {
         self.failure = error.OperationCanceled;
-        while (self.pending > 0) io.tick(1) catch @panic("cannot drain directory ownership scan");
+        while (self.pending > 0) {
+            self.tick(io);
+            if (self.pending > 0) io.tick(1) catch @panic("cannot drain directory ownership scan");
+        }
     }
 
     pub fn canonicalPath(self: *const AliasScan, allocator: std.mem.Allocator, path: []const u8) ![]const u8 {
@@ -168,6 +177,10 @@ pub const Candidates = struct {
     }
 
     pub fn scan(self: *const Candidates, allocator: std.mem.Allocator, claims: *const Claims) !?*AliasScan {
+        return self.scanWithin(allocator, claims, .{});
+    }
+
+    pub fn scanWithin(self: *const Candidates, allocator: std.mem.Allocator, claims: *const Claims, roots: confinement.Roots) !?*AliasScan {
         var scan_result: ?*AliasScan = null;
         errdefer if (scan_result) |result| result.destroy(allocator);
         var paths = claims.files.iterator();
@@ -181,6 +194,7 @@ pub const Candidates = struct {
             }
             const result = scan_result orelse blk: {
                 scan_result = try AliasScan.create(allocator);
+                for (&scan_result.?.requests) |*req| req.path_op.roots = roots;
                 break :blk scan_result.?;
             };
             try result.add(path);

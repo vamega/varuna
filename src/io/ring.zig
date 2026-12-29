@@ -93,12 +93,12 @@ pub const FeatureSupport = struct {
     /// blocking-op-pool fallback otherwise.
     supports_setsockopt: bool = false,
 
-    /// Directory/file namespace ops used by future EL-driven MoveJob and
-    /// PieceStore.init rewrites. All four have synchronous fallbacks so
-    /// older/backported kernels remain supported.
+    /// Confined opens require OPENAT2; other namespace operations have
+    /// blocking pool fallbacks for older kernels.
     supports_socket: bool = false,
     supports_close: bool = false,
     supports_openat: bool = false,
+    supports_openat2: bool = false,
     supports_mkdirat: bool = false,
     supports_renameat: bool = false,
     supports_unlinkat: bool = false,
@@ -109,8 +109,8 @@ pub const FeatureSupport = struct {
     supports_pipe: bool = false,
 
     /// All-false sentinel used when the probe register itself isn't
-    /// supported (kernel <5.6) or fails for any other reason. Every op
-    /// gated on this struct must already have a synchronous fallback.
+    /// supported (kernel <5.6) or fails for any other reason. Confined
+    /// opens require OPENAT2 and must fail closed in that case.
     pub const none: FeatureSupport = .{};
 };
 
@@ -118,9 +118,7 @@ pub const FeatureSupport = struct {
 /// `IORING_REGISTER_PROBE`. Caller owns `ring`; this function only
 /// reads from it. On kernels that don't support the probe register
 /// itself (kernel <5.6, returns `EINVAL`) we fall back to all-false —
-/// every op gated on `FeatureSupport` must have a synchronous fallback,
-/// so a failed probe is observably equivalent to "nothing extra is
-/// supported".
+/// optional operations use their fallbacks; mandatory features fail closed.
 pub fn probeFeatures(ring: *linux.IoUring) FeatureSupport {
     const p = ring.get_probe() catch return FeatureSupport.none;
     const io_uring_op_pipe: linux.IORING_OP = @fromBackingInt(@intCast(62));
@@ -136,6 +134,7 @@ pub fn probeFeatures(ring: *linux.IoUring) FeatureSupport {
         .supports_socket = p.is_supported(.SOCKET),
         .supports_close = p.is_supported(.CLOSE),
         .supports_openat = p.is_supported(.OPENAT),
+        .supports_openat2 = p.is_supported(.OPENAT2),
         .supports_mkdirat = p.is_supported(.MKDIRAT),
         .supports_renameat = p.is_supported(.RENAMEAT),
         .supports_unlinkat = p.is_supported(.UNLINKAT),

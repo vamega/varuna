@@ -703,8 +703,11 @@ storage-abandoned-sync-leaks	tests.all	storage_writer_test.test.PieceStoreOf(Sim
 storage-abandoned-sync-leaks-fds	tests.all	storage_writer_test.test.PieceStoreOf(SimIO): sync leaves its operations alone when the backend fails
 storage-allocates-empty-files	src.root	storage.writer.test.a torrent with an empty file can be stored
 storage-allocates-skipped-files	src.root	storage.writer.test.a torrent that does not fit is refused before it takes space
+storage-allowed-roots-follow-intermediate	tests.all	io_backend_parity_test.test.allowed roots block intermediate symlinks during piece creation, move and deletion
+storage-allowed-roots-sibling-prefix	src.root	config.test.allowed roots validate configured and restored storage preferences
+storage-allowed-roots-skip-config	src.root	config.test.allowed roots validate configured and restored storage preferences
 storage-failed-start-deletes-old-files	src.root	storage.writer.test.a torrent that does not fit is refused before it takes space
-storage-failed-start-keeps-files	src.root	storage.writer.test.a torrent that does not fit is refused before it takes space
+storage-failed-start-keeps-files	tests.all	storage_writer_test.test.PieceStoreOf(SimIO): init leaves its operations alone when the backend fails
 storage-free-space-unchecked	src.root	storage.writer.test.a torrent that does not fit is refused before it takes space
 storage-frees-sizing-in-flight	tests.all	storage_writer_test.test.PieceStoreOf(SimIO): init leaves its operations alone when the backend fails
 storage-frees-sync-in-flight	tests.all	storage_writer_test.test.PieceStoreOf(SimIO): sync leaves its operations alone when the backend fails

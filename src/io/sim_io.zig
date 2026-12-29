@@ -744,6 +744,7 @@ test "a file agrees with a model that keeps each byte by itself" {
 const SimFsKind = enum {
     file,
     dir,
+    symlink,
 };
 
 const SimMetadata = struct {
@@ -758,6 +759,7 @@ const SimMetadata = struct {
             .mode = switch (kind) {
                 .file => 0o644,
                 .dir => 0o755,
+                .symlink => 0o777,
             },
         };
     }
@@ -1113,6 +1115,12 @@ pub const SimIO = struct {
         std.debug.assert(path.len > 0 and path[0] == '/');
         try self.putFsNode(path, .file);
         try self.resetFileBytes(try self.getOrPutPathFileState(path), bytes);
+    }
+
+    /// An opaque link is enough to model no-link traversal. Confined
+    /// resolution must reject it before looking up any subsequent name.
+    pub fn setPathSymlink(self: *SimIO, path: []const u8) !void {
+        try self.putFsNode(path, .symlink);
     }
 
     /// Make ops on `fd` fail with the errors named in `fault`. Replaces any
@@ -1838,6 +1846,8 @@ pub const SimIO = struct {
             self.fd_paths.get(dir_fd) orelse return error.BadFileDescriptor;
 
         if (std.mem.eql(u8, base, ".")) return try self.allocator.dupe(u8, path);
+        if (std.mem.eql(u8, path, ".")) return self.allocator.dupe(u8, base);
+        if (std.mem.eql(u8, base, "/")) return std.fmt.allocPrint(self.allocator, "/{s}", .{path});
         return try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ base, path });
     }
 
@@ -1891,6 +1901,7 @@ pub const SimIO = struct {
         return switch (kind) {
             .file => linux.DT.REG,
             .dir => linux.DT.DIR,
+            .symlink => linux.DT.LNK,
         };
     }
 
@@ -2374,6 +2385,7 @@ pub const SimIO = struct {
     }
 
     pub fn openat(self: *SimIO, op: ifc.OpenAtOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
+        if (op.confined) try op.checkRelative();
         try self.armCompletion(c, .{ .openat = op }, ud, cb);
         self.startEffect(c, 0);
     }
@@ -2667,7 +2679,22 @@ pub const SimIO = struct {
         };
         defer self.allocator.free(path);
 
+        if (op.confined) {
+            const base = self.fd_paths.get(op.dir_fd) orelse return error.BadFileDescriptor;
+            if (!self.hasDir(base)) return error.NotDir;
+            // Resolve from the pinned root outwards: a link must still be
+            // rejected when a later component has no simulated node.
+            for (path[base.len..], base.len..) |byte, index| {
+                if (byte != '/' or index == base.len) continue;
+                switch (self.fs_nodes.get(path[0..index]) orelse return error.FileNotFound) {
+                    .dir => {},
+                    .file => return error.NotDir,
+                    .symlink => return error.SymLinkLoop,
+                }
+            }
+        }
         const kind = self.fs_nodes.get(path);
+        if (kind == .symlink) return error.SymLinkLoop;
         if (kind == null) {
             if (!op.flags.CREAT) return error.FileNotFound;
             if (!self.hasDir(parentPath(path))) return error.FileNotFound;
@@ -2741,11 +2768,7 @@ pub const SimIO = struct {
         if (r.float(f32) < self.config.faults.renameat_error_probability) {
             return error.InputOutput;
         }
-        // A directory is on one file system.
-        const same_dir = op.old_dir_fd == op.new_dir_fd and std.mem.eql(u8, parentPath(op.old_path), parentPath(op.new_path));
-        if (self.rng.random().float(f32) < self.config.faults.renameat_exdev_probability and !same_dir) {
-            return error.RenameAcrossMountPoints;
-        }
+        const cross_device = self.rng.random().float(f32) < self.config.faults.renameat_exdev_probability;
         if (op.flags != 0 and op.flags != ifc.RenameAtOp.no_replace) return error.OperationNotSupported;
 
         const old_path = self.resolveAt(op.old_dir_fd, op.old_path) catch |err| {
@@ -2756,6 +2779,7 @@ pub const SimIO = struct {
             return err;
         };
         defer self.allocator.free(new_path);
+        if (cross_device and !std.mem.eql(u8, parentPath(old_path), parentPath(new_path))) return error.RenameAcrossMountPoints;
 
         const kind = self.fs_nodes.get(old_path) orelse {
             return error.FileNotFound;
@@ -2829,6 +2853,7 @@ pub const SimIO = struct {
         op.buf.mode = switch (kind) {
             .file => linux.S.IFREG | metadata.mode,
             .dir => linux.S.IFDIR | metadata.mode,
+            .symlink => linux.S.IFLNK | metadata.mode,
         };
         op.buf.ino = std.hash.Wyhash.hash(0, path);
         op.buf.size = if (kind == .file)

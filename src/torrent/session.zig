@@ -14,6 +14,8 @@ pub const Session = struct {
     metainfo: metainfo.Metainfo,
     layout: layout.Layout,
     manifest: manifest.Manifest,
+    /// Borrowed from the daemon for PieceStore preparation.
+    roots: @import("../storage/path_confinement.zig").Roots = .{},
     block_size: u32 = blocks.default_block_size,
 
     /// Active view, absent for a seed or a pure v2 torrent.

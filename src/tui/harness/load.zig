@@ -197,6 +197,7 @@ const Manager = struct {
     tag_store: categories.TagStore,
     queue_manager: struct { config: struct { enabled: bool = false } = .{} } = .{},
     default_save_path: []const u8 = "/",
+    roots: varuna.storage.path_confinement.Roots = .{},
 
     const categories = varuna.daemon.categories;
     const NoMutex = struct {

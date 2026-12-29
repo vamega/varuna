@@ -117,6 +117,7 @@ pub fn moveResponse(allocator: std.mem.Allocator, manager: anytype, hash: []cons
     const plan = preview.moveOne(arena, manager, hash, location) catch |err| return switch (err) {
         error.TorrentNotFound => .{ .status = 404, .body = "{\"error\":\"torrent not found\"}" },
         error.InvalidSavePath => .{ .status = 400, .body = "{\"error\":\"InvalidSavePath\"}" },
+        error.PathOutsideAllowedRoots => .{ .status = 403, .body = "{\"error\":\"PathOutsideAllowedRoots\"}" },
         error.OutOfMemory => oom(),
     };
 

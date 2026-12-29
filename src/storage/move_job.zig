@@ -244,6 +244,7 @@ pub const MoveJob = struct {
 
     // ── Event-loop move state ─────────────────────────────
     io_completion: ifc.Completion = .{},
+    path_op: @import("path_confinement.zig").PathOp = .{},
     io_pending: bool = false,
     io_result: ?ifc.Result = null,
     event_stage: EventStage = .idle,
@@ -379,6 +380,8 @@ pub const MoveJob = struct {
         completion_cb: ?CompletionCallback,
     ) !void {
         if (self.files.len == 0) return error.ManifestRequiredForEventLoopMove;
+        try self.path_op.roots.validate(self.src_root);
+        try self.path_op.roots.validate(self.dst_root);
         const dir_metadata = try buildDirMetadataEntries(self.allocator, self.files);
         errdefer freeDirMetadataSlice(self.allocator, dir_metadata);
 
@@ -429,6 +432,7 @@ pub const MoveJob = struct {
     }
 
     fn tickOnEventLoopInternal(self: *MoveJob, io: anytype) !void {
+        self.path_op.tick(io);
         if (self.io_result) |result| {
             self.io_result = null;
             try self.handleEventLoopResult(result);
@@ -539,6 +543,13 @@ pub const MoveJob = struct {
         const dst_parent = fs.path.dirname(self.dst_path_z.?) orelse self.dst_root;
         self.mkdir_paths = try buildDirectoryPrefixes(self.allocator, dst_parent);
         self.mkdir_index = 0;
+        // Never make or sync ancestors above the pinned destination.
+        if (self.path_op.roots.entries.len != 0) {
+            const match = try self.path_op.roots.match(dst_parent);
+            const root_len = dst_parent.len - match.relative_path.len;
+            while (self.mkdir_index + 1 < self.mkdir_paths.len and self.mkdir_paths[self.mkdir_index].len + 1 < root_len)
+                self.mkdir_index += 1;
+        }
         self.copy_offset = 0;
         self.src_file_stat = std.mem.zeroes(linux.Statx);
         self.event_stage = .mkdir_next;
@@ -951,11 +962,11 @@ pub const MoveJob = struct {
     fn submitMkdir(self: *MoveJob, io: anytype) !void {
         const path = self.mkdir_paths[self.mkdir_index];
         self.io_pending = true;
-        io.mkdirat(.{
+        self.path_op.submit(io, .{ .mkdirat = .{
             .dir_fd = at_fdcwd,
             .path = path,
             .mode = 0o755,
-        }, &self.io_completion, self, eventLoopCallback) catch |err| {
+        } }, &self.io_completion, self, eventLoopCallback) catch |err| {
             self.io_pending = false;
             return err;
         };
@@ -963,13 +974,13 @@ pub const MoveJob = struct {
 
     fn submitRename(self: *MoveJob, io: anytype, from: [:0]const u8) !void {
         self.io_pending = true;
-        io.renameat(.{
+        self.path_op.submit(io, .{ .renameat = .{
             .old_dir_fd = at_fdcwd,
             .old_path = from,
             .new_dir_fd = at_fdcwd,
             .new_path = self.dst_path_z.?,
             .flags = ifc.RenameAtOp.no_replace,
-        }, &self.io_completion, self, eventLoopCallback) catch |err| {
+        } }, &self.io_completion, self, eventLoopCallback) catch |err| {
             self.io_pending = false;
             return err;
         };
@@ -977,7 +988,7 @@ pub const MoveJob = struct {
 
     fn submitOpenSource(self: *MoveJob, io: anytype) !void {
         self.io_pending = true;
-        io.openat(.{
+        self.path_op.openat(io, .{
             .dir_fd = at_fdcwd,
             .path = self.src_path_z.?,
             .flags = .{ .ACCMODE = .RDONLY, .NOFOLLOW = true },
@@ -990,13 +1001,13 @@ pub const MoveJob = struct {
 
     fn submitStatFile(self: *MoveJob, io: anytype, path: [:0]const u8) !void {
         self.io_pending = true;
-        io.statx(.{
+        self.path_op.submit(io, .{ .statx = .{
             .dir_fd = at_fdcwd,
             .path = path,
             .flags = linux.AT.SYMLINK_NOFOLLOW,
             .mask = .{ .TYPE = true, .MODE = true, .UID = true, .GID = true, .BLOCKS = true, .SIZE = true },
             .buf = &self.src_file_stat,
-        }, &self.io_completion, self, eventLoopCallback) catch |err| {
+        } }, &self.io_completion, self, eventLoopCallback) catch |err| {
             self.io_pending = false;
             return err;
         };
@@ -1029,7 +1040,7 @@ pub const MoveJob = struct {
         }
         const mode: posix.mode_t = @intCast(self.src_file_stat.mode & metadata_mode_mask);
         self.io_pending = true;
-        io.openat(.{
+        self.path_op.openat(io, .{
             .dir_fd = at_fdcwd,
             .path = self.copy_path_z.?,
             .flags = .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true },
@@ -1167,11 +1178,11 @@ pub const MoveJob = struct {
         // From here on the published destination may be the only copy.
         self.split.store(true, .release);
         self.io_pending = true;
-        io.unlinkat(.{
+        self.path_op.submit(io, .{ .unlinkat = .{
             .dir_fd = at_fdcwd,
             .path = self.src_path_z.?,
             .flags = 0,
-        }, &self.io_completion, self, eventLoopCallback) catch |err| {
+        } }, &self.io_completion, self, eventLoopCallback) catch |err| {
             self.io_pending = false;
             return err;
         };
@@ -1183,7 +1194,7 @@ pub const MoveJob = struct {
             .src_parent => self.src_parent_z.?,
         };
         self.io_pending = true;
-        io.openat(.{
+        self.path_op.openat(io, .{
             .dir_fd = at_fdcwd,
             .path = path,
             .flags = .{ .ACCMODE = .RDONLY, .DIRECTORY = true },
@@ -1228,13 +1239,13 @@ pub const MoveJob = struct {
             entry.dst_path_z = try joinPathZ(self.allocator, self.dst_root, entry.relative_path);
         }
         self.io_pending = true;
-        io.statx(.{
+        self.path_op.submit(io, .{ .statx = .{
             .dir_fd = at_fdcwd,
             .path = entry.src_path_z.?,
             .flags = linux.AT.SYMLINK_NOFOLLOW,
             .mask = .{ .TYPE = true, .MODE = true, .UID = true, .GID = true },
             .buf = &entry.stat,
-        }, &self.io_completion, self, eventLoopCallback) catch |err| {
+        } }, &self.io_completion, self, eventLoopCallback) catch |err| {
             self.io_pending = false;
             return err;
         };
@@ -1243,7 +1254,7 @@ pub const MoveJob = struct {
     fn submitOpenDirectoryMetadata(self: *MoveJob, io: anytype) !void {
         const entry = self.currentDirMetadata();
         self.io_pending = true;
-        io.openat(.{
+        self.path_op.openat(io, .{
             .dir_fd = at_fdcwd,
             .path = entry.dst_path_z.?,
             .flags = .{ .ACCMODE = .RDONLY, .DIRECTORY = true },
@@ -1348,11 +1359,11 @@ pub const MoveJob = struct {
                     const unfinished = if (self.owns_staging_path) self.copy_path_z else null;
                     if (unfinished) |path| {
                         self.io_pending = true;
-                        io.unlinkat(.{
+                        self.path_op.submit(io, .{ .unlinkat = .{
                             .dir_fd = at_fdcwd,
                             .path = path,
                             .flags = 0,
-                        }, &self.io_completion, self, eventLoopCallback) catch |err| {
+                        } }, &self.io_completion, self, eventLoopCallback) catch |err| {
                             self.io_pending = false;
                             return err;
                         };

@@ -2,6 +2,12 @@
 //! value, including when an API update is saved across daemon runs.
 
 const std = @import("std");
+pub const default_save_path = "/tmp/varuna-downloads";
+
+pub fn validateStorage(roots: @import("../storage/path_confinement.zig").Roots, save: ?[]const u8, temp: ?[]const u8) !void {
+    if (save) |path| try roots.validate(path);
+    if (temp) |path| if (path.len != 0) try roots.validate(path);
+}
 
 /// Settings and torrent storage pass these paths to the local filesystem.
 pub fn validPath(path: []const u8) bool {

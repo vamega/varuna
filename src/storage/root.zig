@@ -4,6 +4,7 @@ pub const delete_job = @import("delete_job.zig");
 pub const disk_space = @import("disk_space.zig");
 pub const manifest = @import("manifest.zig");
 pub const move_job = @import("move_job.zig");
+pub const path_confinement = @import("path_confinement.zig");
 pub const piece_sets = @import("piece_sets.zig");
 pub const resume_state = @import("state_db.zig");
 pub const schema = @import("schema.zig");
@@ -23,6 +24,7 @@ test {
     _ = delete_job;
     _ = manifest;
     _ = move_job;
+    _ = path_confinement;
     _ = piece_sets;
     _ = resume_state;
     _ = torrent_store;

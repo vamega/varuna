@@ -83,7 +83,7 @@ pub fn step(el: anytype) void {
             continue;
         }
         const entry = tc.session.?.manifest.files[next.file_index];
-        if (disk_space.available(entry.full_path)) |free| if (file.missing > free) {
+        if (disk_space.availableWithin(tc.session.?.roots, entry.full_path)) |free| if (file.missing > free) {
             failed(el, next, error.NoSpaceLeft);
             continue;
         };

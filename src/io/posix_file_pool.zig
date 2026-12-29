@@ -781,7 +781,32 @@ fn executeTruncate(op: ifc.TruncateOp) anyerror!void {
 }
 
 fn executeOpenAt(op: ifc.OpenAtOp) anyerror!posix.fd_t {
-    return posix.openat(op.dir_fd, op.path, op.flags, op.mode);
+    if (!op.confined) return posix.openat(op.dir_fd, op.path, op.flags, op.mode);
+    try op.checkRelative();
+    if (@import("builtin").os.tag == .linux) {
+        const linux = std.os.linux;
+        var stored = op;
+        stored.prepareHow();
+        const rc = linux.syscall4(.openat2, @intCast(op.dir_fd), @intFromPtr(op.path.ptr), @intFromPtr(&stored.how), @sizeOf(@TypeOf(stored.how)));
+        const errno = linux.errno(rc);
+        if (errno != .SUCCESS) return ifc.linuxErrnoToError(errno);
+        return @intCast(rc);
+    }
+    // Darwin: keep the verified parent pinned across each single-name lookup.
+    var parent = op.dir_fd;
+    defer if (parent != op.dir_fd) posix.close(parent);
+    var parts = std.mem.tokenizeScalar(u8, op.path, '/');
+    var name = parts.next() orelse return error.PathOutsideAllowedRoots;
+    while (parts.next()) |next| {
+        const child = try posix.openat(parent, name, .{ .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0);
+        if (parent != op.dir_fd) posix.close(parent);
+        parent = child;
+        name = next;
+    }
+    var flags = op.flags;
+    flags.NOFOLLOW = true;
+    flags.CLOEXEC = true;
+    return posix.openat(parent, name, flags, op.mode);
 }
 
 fn executeMkdirAt(op: ifc.MkdirAtOp) anyerror!void {

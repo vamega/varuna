@@ -640,6 +640,17 @@ pub const RealIO = struct {
     /// `openat(2)` to the backend-owned `BlockingOpPool`. The async path
     /// requires a sentinel-terminated path owned by the caller until CQE.
     pub fn openat(self: *RealIO, op_in: ifc.OpenAtOp, c: *Completion, ud: ?*anyopaque, cb: Callback) !void {
+        if (op_in.confined) {
+            if (!self.feature_support.supports_openat2) return error.OperationNotSupported;
+            try op_in.checkRelative();
+            try self.armCompletion(c, .{ .openat = op_in }, ud, cb);
+            const stored = &c.op.openat;
+            stored.prepareHow();
+            const sqe = try self.ring.get_sqe();
+            sqe.prep_rw(.OPENAT2, stored.dir_fd, @intFromPtr(stored.path.ptr), @sizeOf(@TypeOf(stored.how)), @intFromPtr(&stored.how));
+            sqe.user_data = @intFromPtr(c);
+            return;
+        }
         if (self.feature_support.supports_openat) {
             try self.armCompletion(c, .{ .openat = op_in }, ud, cb);
             const stored = &c.op.openat;

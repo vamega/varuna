@@ -395,6 +395,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         state: State = .stopped,
         torrent_bytes: []const u8,
         save_path: []const u8,
+        roots: storage.path_confinement.Roots = .{},
         /// Owned. A setting captured at add time, even after relocation.
         download_path: []const u8 = "",
         /// Owned. Nonempty while save_path points to the incomplete directory.
@@ -2773,17 +2774,29 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             self.start_job.reset();
         }
 
+        fn fileSize(self: *const Self, io: *IO, path: []const u8) !u64 {
+            if (self.roots.entries.len == 0) return (try fs.cwd().statFile(path)).size;
+            const stat = try storage.path_confinement.stat(self.roots, io, path);
+            if (stat.mode & std.os.linux.S.IFMT != std.os.linux.S.IFREG) return error.SourceNotRegularFile;
+            return stat.size;
+        }
+
         /// Versions before 2026-12-23 left out the folder of a torrent whose
         /// `files` list has one entry. Returns whether its file is still there and
         /// not where it belongs. A torrent that is new here starts without pieces
         /// anyway. One of the last run must stop: its pieces are not in a new file.
-        fn isFileOutsideFolder(self: *const Self, session: *const session_mod.Session) !bool {
+        fn isFileOutsideFolder(self: *const Self, session: *const session_mod.Session, io: *IO) !bool {
             const old_path = try storage.manifest.pathWithoutFolder(self.allocator, session.manifest, session.metainfo) orelse return false;
             defer self.allocator.free(old_path);
             const file = session.manifest.files[0];
-            if (fs.cwd().access(file.full_path, .{})) |_| return false else |_| {}
-            const old = fs.cwd().statFile(old_path) catch return false;
-            if (old.kind != .file or old.size != file.length) return false;
+            if (self.roots.entries.len == 0) {
+                if (fs.cwd().access(file.full_path, .{})) |_| return false else |_| {}
+                const old = fs.cwd().statFile(old_path) catch return false;
+                if (old.kind != .file or old.size != file.length) return false;
+            } else {
+                if (self.fileSize(io, file.full_path)) |_| return false else |_| {}
+                if ((self.fileSize(io, old_path) catch return false) != file.length) return false;
+            }
             log.warn("unused file at old location. Stop the torrent, move the file and recheck", .{
                 .info_hash = self.info_hash_hex,
                 .expected_path = file.full_path,
@@ -2803,13 +2816,15 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             errdefer started.deinit(self.allocator);
             const session = &started.session;
 
-            const is_outside_folder = try self.isFileOutsideFolder(session);
+            session.roots = self.roots;
+            const init_io = try worker.getIo();
+            const is_outside_folder = try self.isFileOutsideFolder(session, init_io);
             if (is_outside_folder and self.files_created and !self.recreate_files) {
                 failure.* = .{ .operation = .open, .err = error.FileOutsideFolder, .file_index = 0 };
                 return error.FileOutsideFolder;
             }
             if (!self.resume_loaded) self.loadResumeState(&started);
-            if (!self.recreate_files) try self.checkFiles(&started, failure);
+            if (!self.recreate_files) try self.checkFiles(&started, failure, init_io);
             if (!self.files_created and !self.recreate_files and !started.existing_path and
                 self.final_path.len == 0 and self.download_path.len > 0 and
                 !std.mem.eql(u8, self.save_path, self.download_path))
@@ -2817,7 +2832,6 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             // Creating the files would make them look complete.
             if (self.unchecked != null and !self.files_created and !(started.has_all_files and started.hasAllHashes())) return error.FilesIncomplete;
 
-            const init_io = try worker.getIo();
             const priorities = if (self.start_priorities) |fp| if (fp.len == session.manifest.files.len) fp else null else null;
             if (self.shared_event_loop != null and self.shared_event_loop.?.data_files.limit != 0) {
                 const batch = self.shared_event_loop.?.data_files.start_batch;
@@ -2887,16 +2901,16 @@ pub fn TorrentSessionOf(comptime IO: type) type {
         /// Opening the files would create the missing ones, and the torrent
         /// would start again from nothing. If they were there before, their disk
         /// is probably missing, so stop instead.
-        fn checkFiles(self: *const Self, started: *Started, failure: *?disk_failure.Failure) !void {
+        fn checkFiles(self: *const Self, started: *Started, failure: *?disk_failure.Failure, io: *IO) !void {
             const session = &started.session;
             const pieces = if (self.resume_pieces) |*pieces| pieces else null;
             var some_exist = false;
             started.has_all_files = true;
             for (session.manifest.files, session.layout.files, 0..) |file, extent, file_index| {
-                const found: ?anyerror = if (fs.cwd().statFile(file.full_path)) |stat| blk: {
+                const found: ?anyerror = if (self.fileSize(io, file.full_path)) |size| blk: {
                     started.existing_path = true;
-                    if (stat.size > 0) started.found_files = true;
-                    break :blk if (stat.size < file.length) error.UnexpectedEndOfFile else null;
+                    if (size > 0) started.found_files = true;
+                    break :blk if (size < file.length) error.UnexpectedEndOfFile else null;
                 } else |err| blk: {
                     started.existing_path = started.existing_path or err != error.FileNotFound;
                     break :blk err;

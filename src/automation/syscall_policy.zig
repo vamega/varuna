@@ -238,10 +238,19 @@ fn work(shell: *Shell, dir: []const u8, trace_dir: []const u8) !void {
     defer seeder.stop();
     var over_tcp: Node = try .create(shell, dir, "tcp", fixture, .{ .transport = "tcp_only" });
     defer over_tcp.stop();
+    // Exercise descriptor-relative creation and pool reopens under strace
+    // alongside the unconfined seeder. Also cover a two-root move and deletion.
+    const moved = try shell.path(&.{ dir, "moved" });
+    try shell.makePath(moved);
+    over_tcp.config.allowed_roots = &.{ over_tcp.data_dir, moved };
     var over_utp: Node = try .create(shell, dir, "utp", fixture, .{ .transport = "utp_only", .encryption = "disabled" });
     defer over_utp.stop();
+    over_utp.config.allowed_roots = &.{over_utp.data_dir};
     for ([_]*Node{ &seeder, &over_tcp, &over_utp }) |node| {
-        node.prefix = try straceArgv(shell, trace_dir, node.name);
+        // glibc 2.44 reads /proc/sys/vm/overcommit_memory when it trims a
+        // secondary arena. Use one arena only in the traced test processes.
+        const trace = try straceArgv(shell, trace_dir, node.name);
+        node.prefix = try std.mem.concat(shell.arena.allocator(), []const u8, &.{ trace, &.{ "-E", "MALLOC_ARENA_MAX=1" } });
         try node.start();
     }
     try seeder.addAndCheck(fixture, 1);
@@ -262,8 +271,6 @@ fn work(shell: *Shell, dir: []const u8, trace_dir: []const u8) !void {
     const hash = fixture.info_hash;
     try over_tcp.post("/api/v2/torrents/stop", try shell.fmt("hashes={s}", .{hash}));
     try over_tcp.post("/api/v2/torrents/start", try shell.fmt("hashes={s}", .{hash}));
-    const moved = try shell.path(&.{ dir, "moved" });
-    try shell.makePath(moved);
     try over_tcp.post("/api/v2/torrents/setLocation", try shell.fmt("hashes={s}&location={s}", .{ hash, try harness.urlEncode(shell, moved) }));
     @import("thread_compat").sleep(2 * std.time.ns_per_s);
     try over_utp.post("/api/v2/torrents/delete", try shell.fmt("hashes={s}&deleteFiles=true", .{hash}));

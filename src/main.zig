@@ -180,6 +180,21 @@ fn runDaemonWithBackend(
         return err;
     };
 
+    // Keep startup/shutdown and administrator path checks independent of
+    // shared callbacks (in particular, never tick a dismantled event loop).
+    var validation_io: ?IO = if (cfg.storage.allowed_roots.len == 0) null else try varuna.io.backend.initOneshotFor(IO, allocator);
+    defer if (validation_io) |*io| io.deinit();
+    var roots: varuna.storage.path_confinement.Roots = .{};
+    defer if (validation_io) |*io| roots.deinit(allocator, io);
+    if (validation_io) |*io| {
+        roots = try .init(allocator, io, cfg.storage.allowed_roots);
+        // A saved preference must not hide a redirected TOML default.
+        for ([_]varuna.config.Config.Storage{ file_cfg.storage, cfg.storage }) |storage| {
+            try roots.checkDirectory(io, storage.data_dir orelse varuna.daemon.preferences.default_save_path);
+            if (storage.temp_path.len != 0) try roots.checkDirectory(io, storage.temp_path);
+        }
+    }
+
     // Shared event loop for all torrents (single-threaded I/O).
     // Heap-allocated because EventLoop is very large (peers array, torrent
     // contexts, etc.) and would overflow the stack alongside the GPA state.
@@ -324,6 +339,9 @@ fn runDaemonWithBackend(
 
     // Session manager
     var session_manager = initSessionManager(IO, allocator, shared_el, cfg, resume_db_path);
+    session_manager.roots = roots;
+    if (validation_io) |*io| session_manager.validation_io = io;
+    shared_el.data_files.roots = roots;
     defer session_manager.deinit();
     session_manager.preference_origins.toml = file_cfg.configuredPreferences();
     session_manager.noteRestoredPreferences(saved);

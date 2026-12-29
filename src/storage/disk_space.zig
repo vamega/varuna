@@ -4,6 +4,13 @@ const builtin = @import("builtin");
 const linux = std.os.linux;
 const system_c = @import("system_c");
 
+/// Never follow a path that may have been redirected since startup.
+pub fn availableWithin(roots: @import("path_confinement.zig").Roots, path: []const u8) ?u64 {
+    if (roots.entries.len == 0) return available(path);
+    const m = roots.match(path) catch return null;
+    return availableFd(m.root_fd);
+}
+
 /// Free bytes at a path. The directory may not exist yet, so its nearest existing parent counts.
 pub fn available(path: []const u8) ?u64 {
     if (comptime @import("posix_compat").sim) |s| return s.freeSpace();
@@ -26,6 +33,16 @@ pub fn available(path: []const u8) ?u64 {
 
 // The system fills in this struct, and would write past one that is too small.
 const FileSystem = if (builtin.os.tag == .linux) system_c.struct_statfs else system_c.struct_statvfs;
+
+pub fn availableFd(fd: std.posix.fd_t) ?u64 {
+    if (comptime @import("posix_compat").sim) |s| return s.freeSpace();
+    var info: FileSystem = undefined;
+    if (builtin.os.tag == .linux) {
+        if (linux.errno(linux.syscall2(.fstatfs, @intCast(fd), @intFromPtr(&info))) != .SUCCESS) return null;
+    } else if (system_c.fstatvfs(fd, &info) != 0) return null;
+    const unit = if (info.f_frsize != 0) info.f_frsize else info.f_bsize;
+    return @as(u64, @intCast(info.f_bavail)) *| @as(u64, @intCast(unit));
+}
 
 fn read(path: [*:0]const u8, info: *FileSystem) std.posix.E {
     if (builtin.os.tag == .linux) return linux.errno(linux.syscall2(.statfs, @intFromPtr(path), @intFromPtr(info)));

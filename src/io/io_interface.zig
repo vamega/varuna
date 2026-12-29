@@ -264,6 +264,32 @@ pub const OpenAtOp = struct {
     path: [:0]const u8,
     flags: posix.O,
     mode: posix.mode_t = 0,
+    /// Only relative paths below dir_fd; no links, magic links or `..`.
+    /// An unsupported backend must reject the operation.
+    confined: bool = false,
+    // The ring borrows both the path and open_how through the CQE.
+    how: if (@import("builtin").os.tag == .linux) @import("system_c").struct_open_how else void = undefined,
+
+    pub fn checkRelative(self: OpenAtOp) !void {
+        if (self.dir_fd < 0 or self.path.len == 0 or self.path[0] == '/' or
+            std.mem.indexOfScalar(u8, self.path, 0) != null) return error.PathOutsideAllowedRoots;
+        var parts = std.mem.tokenizeScalar(u8, self.path, '/');
+        while (parts.next()) |part| {
+            if (std.mem.eql(u8, part, "..")) return error.PathOutsideAllowedRoots;
+        }
+    }
+
+    pub fn prepareHow(self: *OpenAtOp) void {
+        const c = @import("system_c");
+        var flags = self.flags;
+        flags.CLOEXEC = true;
+        flags.NOFOLLOW = true;
+        self.how = .{
+            .flags = @as(u32, @bitCast(flags)),
+            .mode = if (flags.CREAT) self.mode else 0,
+            .resolve = c.RESOLVE_BENEATH | c.RESOLVE_NO_MAGICLINKS | c.RESOLVE_NO_SYMLINKS,
+        };
+    }
 };
 
 /// `mkdirat(2)` — fd-relative directory creation. Same path lifetime
@@ -658,6 +684,7 @@ pub fn linuxErrnoToError(e: linux.E) anyerror {
         .NOENT => error.FileNotFound,
         .EXIST => error.PathAlreadyExists,
         .NOTDIR => error.NotDir,
+        .LOOP => error.SymLinkLoop,
         .ALREADY => error.AlreadyCompleted,
         .ADDRINUSE => error.AddressInUse,
         .ADDRNOTAVAIL => error.AddressNotAvailable,

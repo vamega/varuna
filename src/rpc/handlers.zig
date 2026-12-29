@@ -705,6 +705,7 @@ pub fn ApiHandlerOf(comptime IO: type) type {
                 sm.default_save_path,
             ) catch |err| return errorResponse(allocator, if (err == error.OutOfMemory) 500 else 400, err);
             defer allocator.free(download_path);
+            preferences.validateStorage(sm.roots, save_path, download_path) catch |err| return errorResponse(allocator, 403, err);
             if ((download_path.len > 0 or std.fs.path.isAbsolute(save_path)) and !preferences.validPath(save_path))
                 return errorResponse(allocator, 400, error.InvalidSavePath);
 
@@ -846,6 +847,7 @@ pub fn ApiHandlerOf(comptime IO: type) type {
                     std.fmt.allocPrint(arena.allocator(), "invalid {s}", .{problem}) catch "invalid preferences",
                 );
             const rebind = update.listen_port != null or update.current_network_interface != null;
+            sm.validateStoragePreferences(update) catch |err| return errorResponse(allocator, 403, err);
             // Prepare storage paths before attempting the network change.
             const temp_path = update.temp_path orelse sm.temp_path;
             const temp_enabled = update.temp_path_enabled orelse sm.temp_path_enabled;
@@ -1237,6 +1239,7 @@ pub fn ApiHandlerOf(comptime IO: type) type {
         fn handleTorrentsSetLocation(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
             const location = std.mem.trim(u8, params.get("location") orelse return missing("location"), " \t\r\n");
             if (location.len == 0) return .{ .status = 400, .body = "{\"error\":\"empty location\"}" };
+            self.session_manager.roots.validate(location) catch |err| return errorResponse(allocator, 403, err);
             return self.applyToTorrents(allocator, params, SessionManager.setLocation, .{location});
         }
 
@@ -1309,6 +1312,7 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             const id = self.session_manager.startMoveJob(hash, location) catch |err| {
                 // Map domain errors to specific status codes.
                 return switch (err) {
+                    error.PathOutsideAllowedRoots => errorResponse(allocator, 403, err),
                     error.TorrentNotFound => .{ .status = 404, .body = "{\"error\":\"torrent not found\"}" },
                     error.TorrentBusy => .{ .status = 409, .body = "{\"error\":\"torrent already has a pending move\"}" },
                     error.TorrentUnloadable => errorResponse(allocator, 409, err),

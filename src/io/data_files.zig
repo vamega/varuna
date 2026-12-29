@@ -75,6 +75,7 @@ pub fn Pool(comptime IO: type) type {
         };
 
         allocator: Allocator = undefined,
+        roots: @import("../storage/path_confinement.zig").Roots = .{},
         io: *IO = undefined,
         limit: usize = 0,
         start_workers: usize = start_threads_max,
@@ -210,11 +211,11 @@ pub fn Pool(comptime IO: type) type {
             h.* = .{ .pool = self, .key = key };
             // Never create or truncate on a cache miss. Verify *the opened
             // descriptor* before allowing even one write through it.
-            try self.io.openat(.{
+            try self.io.openat(try self.roots.openOp(.{
                 .dir_fd = if (@import("builtin").os.tag == .linux) linux.AT.FDCWD else std.c.AT.FDCWD,
                 .path = e.path,
                 .flags = .{ .ACCMODE = .RDWR, .CLOEXEC = true, .NONBLOCK = true },
-            }, &h.c, h, onChange);
+            }), &h.c, h, onChange);
             e.resident = h;
             self.count += 1;
             self.peak = @max(self.peak, self.count);
@@ -581,6 +582,27 @@ test "data file pool remembers a failed eviction barrier after closing the file"
     var sync: Trial = .{};
     try testing.expectError(error.InputOutput, pool.submit(&io, .{ .fsync = .{ .fd = a } }, &sync.completion, &sync, Trial.done));
     try Trial.finish(&pool, &.{ a, b });
+}
+
+test "allowed roots protect a cold data file reopen after a directory is replaced" {
+    const confinement = @import("../storage/path_confinement.zig");
+    var io = try SimIO.init(testing.allocator, .{});
+    defer io.deinit();
+    const roots = try confinement.Roots.init(testing.allocator, &io, &.{"/"});
+    defer roots.deinit(testing.allocator, &io);
+    var pool = Pool(SimIO).init(testing.allocator, &io, 1);
+    defer pool.deinit();
+    pool.roots = roots;
+    var created = false;
+    const fd = try confinement.createFile(roots, &io, "/data/sub/file", &created);
+    confinement.close(&io, fd);
+    const key = try pool.add("/data/sub/file", try Trial.make(&io, "/data/sub/file"));
+    try io.setPathSymlink("/data/sub");
+    var write: Trial = .{};
+    try pool.submit(&io, .{ .write = .{ .fd = key, .offset = 0, .buf = "x" } }, &write.completion, &write, Trial.done);
+    try testing.expectError(error.SymLinkLoop, (try write.wait(&io)).write);
+    pool.retire(&.{key});
+    try testing.expectEqual(0, pool.count);
 }
 
 test "data file pool rejects a replacement inode before submitting a write" {

@@ -143,6 +143,7 @@ pub const DeleteJob = struct {
 
     runner: Runner = .none,
     io_completion: ifc.Completion = .{},
+    path_op: @import("path_confinement.zig").PathOp = .{},
     io_pending: bool = false,
     io_result: ?ifc.Result = null,
     event_stage: EventStage = .idle,
@@ -243,6 +244,7 @@ pub const DeleteJob = struct {
         completion_ctx: ?*anyopaque,
         completion_cb: ?CompletionCallback,
     ) !void {
+        try self.path_op.roots.validate(self.root);
         const prev = self.state_atomic.cmpxchgStrong(
             @backingInt(State.created),
             @backingInt(State.running),
@@ -279,6 +281,7 @@ pub const DeleteJob = struct {
     }
 
     fn tickOnEventLoopInternal(self: *DeleteJob, io: anytype) !void {
+        self.path_op.tick(io);
         if (self.io_result) |result| {
             self.io_result = null;
             try self.handleEventLoopResult(result);
@@ -484,11 +487,11 @@ pub const DeleteJob = struct {
             self.current_path_z = try joinPathZ(self.allocator, self.root, self.files[self.current_file_index].relative_path);
         }
         self.io_pending = true;
-        io.unlinkat(.{
+        self.path_op.submit(io, .{ .unlinkat = .{
             .dir_fd = at_fdcwd,
             .path = self.current_path_z.?,
             .flags = 0,
-        }, &self.io_completion, self, eventLoopCallback) catch |err| {
+        } }, &self.io_completion, self, eventLoopCallback) catch |err| {
             self.io_pending = false;
             return err;
         };
@@ -525,20 +528,20 @@ pub const DeleteJob = struct {
         errdefer self.io_pending = false;
         const c = &self.io_completion;
         switch (self.event_stage) {
-            .stat_padding => try io.statx(.{
+            .stat_padding => try self.path_op.submit(io, .{ .statx = .{
                 .dir_fd = at_fdcwd,
                 .path = path,
                 .flags = linux.AT.SYMLINK_NOFOLLOW,
                 .buf = &self.padding_stat,
-            }, c, self, eventLoopCallback),
-            .open_padding => try io.openat(.{
+            } }, c, self, eventLoopCallback),
+            .open_padding => try self.path_op.openat(io, .{
                 .dir_fd = at_fdcwd,
                 .path = path,
                 .flags = .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true },
                 .mode = 0,
             }, c, self, eventLoopCallback),
             .read_padding => try io.read(.{ .fd = self.padding_fd, .buf = self.padding_buf.?, .offset = self.padding_read }, c, self, eventLoopCallback),
-            .unlink_padding => try io.unlinkat(.{ .dir_fd = at_fdcwd, .path = path, .flags = 0 }, c, self, eventLoopCallback),
+            .unlink_padding => try self.path_op.submit(io, .{ .unlinkat = .{ .dir_fd = at_fdcwd, .path = path, .flags = 0 } }, c, self, eventLoopCallback),
             else => unreachable,
         }
     }
@@ -558,7 +561,7 @@ pub const DeleteJob = struct {
     fn submitOpenDir(self: *DeleteJob, io: anytype) !void {
         const idx = self.currentFrameIndex() orelse return error.UnexpectedDeleteJobCompletion;
         self.io_pending = true;
-        io.openat(.{
+        self.path_op.openat(io, .{
             .dir_fd = at_fdcwd,
             .path = self.dir_frames.items[idx].path,
             .flags = .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true },
@@ -597,11 +600,11 @@ pub const DeleteJob = struct {
     fn submitRemoveDir(self: *DeleteJob, io: anytype) !void {
         const idx = self.currentFrameIndex() orelse return error.UnexpectedDeleteJobCompletion;
         self.io_pending = true;
-        io.unlinkat(.{
+        self.path_op.submit(io, .{ .unlinkat = .{
             .dir_fd = at_fdcwd,
             .path = self.dir_frames.items[idx].path,
             .flags = posix.AT.REMOVEDIR,
-        }, &self.io_completion, self, eventLoopCallback) catch |err| {
+        } }, &self.io_completion, self, eventLoopCallback) catch |err| {
             self.io_pending = false;
             return err;
         };

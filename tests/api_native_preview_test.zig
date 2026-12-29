@@ -519,6 +519,47 @@ test "move preview reports shared cross-seeded sources and blocked torrent state
     try std.testing.expectEqualStrings("unloadable", broken_parsed.value.reason);
 }
 
+test "allowed roots reject out-of-policy API paths before changing settings or starting jobs" {
+    const confinement = varuna.storage.path_confinement;
+    var io = try SimIO.init(std.testing.allocator, .{});
+    defer io.deinit();
+    try confinement.run(.{}, &io, .{ .mkdirat = .{ .dir_fd = std.posix.AT.FDCWD, .path = "/data", .mode = 0o755 } });
+    const roots = try confinement.Roots.init(std.testing.allocator, &io, &.{"/data"});
+    defer roots.deinit(std.testing.allocator, &io);
+    try io.setPathSymlink("/data/link");
+    var ctx = try TestCtx.init();
+    defer ctx.deinit();
+    ctx.sm.roots = roots;
+    ctx.sm.validation_io = &io;
+    const torrent = try ctx.insertTorrent("pack", &.{.{ .path = "file", .size = 7 }}, "/data", 'a');
+    const move = try std.fmt.allocPrint(ctx.allocator, "hashes={s}&location=/data_other", .{torrent});
+    defer ctx.allocator.free(move);
+    for ([_][]const u8{ "/api/v2/varuna/torrents/move/preview", "/api/v2/varuna/torrents/move", "/api/v2/torrents/setLocation" }) |path| {
+        const response = ctx.handle("POST", path, move);
+        defer freeBody(response);
+        try std.testing.expectEqual(403, response.status);
+    }
+    for ([_][]const u8{ "savepath=/outside", "savepath=/data&downloadPath=/outside" }) |body| {
+        const response = ctx.handle("POST", "/api/v2/torrents/add", body);
+        defer freeBody(response);
+        try std.testing.expectEqual(403, response.status);
+    }
+    for ([_][]const u8{ "json={\"save_path\":\"/data_other\"}", "json={\"temp_path\":\"/outside\"}", "json={\"save_path\":\"/data/link/missing/path\"}" }) |body| {
+        const response = ctx.handle("POST", "/api/v2/app/setPreferences", body);
+        defer freeBody(response);
+        try std.testing.expectEqual(403, response.status);
+    }
+    try std.testing.expectEqualStrings("/data", ctx.sm.default_save_path);
+    try std.testing.expectEqualStrings("", ctx.sm.temp_path);
+    try std.testing.expectEqual(0, ctx.sm.move_jobs.count());
+    try std.testing.expectError(error.PathOutsideAllowedRoots, ctx.sm.addTorrent("", "/outside", .{}));
+    try std.testing.expectError(error.PathOutsideAllowedRoots, ctx.sm.addMagnet("", "/data", .{ .download_path = "/outside" }));
+    const valid = ctx.handle("POST", "/api/v2/app/setPreferences", "json={\"save_path\":\"/data/new\"}");
+    defer freeBody(valid);
+    try std.testing.expectEqual(200, valid.status);
+    try std.testing.expectEqualStrings("/data/new", ctx.sm.default_save_path);
+}
+
 test "move preview rejects invalid requests, unknown torrents and reports ownership unknown" {
     var ctx = try TestCtx.init();
     defer ctx.deinit();

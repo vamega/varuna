@@ -202,7 +202,9 @@ pub fn SessionManagerOf(comptime IO: type) type {
         sessions: std.StringHashMap(*TorrentSession),
         next_sync_instance: u64 = 1,
         shared_event_loop: ?*EventLoop = null,
-        default_save_path: []const u8 = "/tmp/varuna-downloads",
+        roots: @import("../storage/path_confinement.zig").Roots = .{},
+        validation_io: ?*IO = null,
+        default_save_path: []const u8 = preferences.default_save_path,
         temp_path: []const u8 = "",
         temp_path_enabled: bool = false,
         owned_default_save_path: ?[]u8 = null,
@@ -380,6 +382,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             if (hashes.len + deletions.len == 0) return;
             if (hashes.len > 0) log.info("restoring torrents", .{ .torrents = hashes.len });
             self.restorer = try .create(self.allocator, .{
+                .roots = self.roots,
                 .db_path = db_path,
                 .hashes = hashes,
                 .deletions = deletions,
@@ -546,6 +549,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
 
         /// Called on the event loop after the update took effect.
         pub fn savePreferences(self: *Self, update: preferences.Update) !?writer_mod.Ticket {
+            try preferences.validateStorage(self.roots, update.save_path, update.temp_path);
             const changed = preferenceFields(update);
             if (changed.count() == 0) return null;
             self.preference_origins.note(changed, null);
@@ -662,6 +666,18 @@ pub fn SessionManagerOf(comptime IO: type) type {
             sessions = self.sessions.valueIterator();
             while (sessions.next()) |session| {
                 if (session.*.state == .metadata_fetching) session.*.scheduleReannounce() catch {};
+            }
+        }
+
+        /// Probe existing ancestors before changing live preferences.
+        pub fn validateStoragePreferences(self: *Self, update: preferences.Update) !void {
+            try preferences.validateStorage(self.roots, update.save_path, update.temp_path);
+            if (self.roots.entries.len == 0) return;
+            for ([_]?[]const u8{ update.save_path, update.temp_path }) |value| {
+                const path = value orelse continue;
+                if (path.len == 0) continue;
+                const io = self.validation_io orelse return error.OperationNotSupported;
+                self.roots.checkDirectory(io, path) catch return error.PathOutsideAllowedRoots;
             }
         }
 
@@ -852,6 +868,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             save_path: []const u8,
             options: AddOptions,
         ) !*TorrentSession {
+            try preferences.validateStorage(self.roots, save_path, options.download_path);
             const session = try self.allocator.create(TorrentSession);
             errdefer self.allocator.destroy(session);
 
@@ -871,6 +888,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             save_path: []const u8,
             options: AddOptions,
         ) !*TorrentSession {
+            try preferences.validateStorage(self.roots, save_path, options.download_path);
             const session = try self.allocator.create(TorrentSession);
             errdefer self.allocator.destroy(session);
 
@@ -896,6 +914,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
         /// first, and its torrent is added when it has arrived. Returns whether
         /// the entry was accepted; a torrent that exists already is not.
         pub fn addTorrentUrl(self: *Self, item: TorrentAddUrl, save_path: []const u8, options: AddOptions) !bool {
+            try preferences.validateStorage(self.roots, save_path, options.download_path);
             switch (item.kind) {
                 .magnet => _ = self.addMagnet(item.value, save_path, options) catch |err| switch (err) {
                     error.OutOfMemory => return err,
@@ -1082,6 +1101,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
         }
 
         fn configureManagedSession(self: *Self, session: *TorrentSession) !void {
+            session.roots = self.roots;
             session.port = self.port;
             session.max_peers = self.max_peers;
             session.hasher_threads = self.hasher_threads;
@@ -1381,7 +1401,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             if (candidates.files.items.len == 0) return null;
             var known = try self.collectFileClaimsLocked(&.{}, true);
             defer known.deinit();
-            return candidates.scan(self.allocator, &known);
+            return candidates.scanWithin(self.allocator, &known, self.roots);
         }
 
         fn queueAliasRemoval(self: *Self, hashes: []const [40]u8, options: RemovalOptions) !bool {
@@ -1502,6 +1522,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
         }
 
         fn prepareDeleteFilesJobLocked(self: *Self, session: *TorrentSession) !?DeleteJobId {
+            try self.roots.validate(session.save_path);
             _ = self.shared_event_loop orelse return error.SharedEventLoopNotConfigured;
             if (session.torrent_bytes.len == 0 and session.session == null) {
                 if (session.is_unloadable and !session.is_magnet) log.warn("torrent removed, kept files with unknown ownership", .{
@@ -1553,6 +1574,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             self.next_delete_job_id += 1;
 
             const job = try DeleteJob.createForFiles(self.allocator, id, session.save_path, manifest_files[0..file_count]);
+            job.path_op.roots = self.roots;
             errdefer job.destroy();
             job.all_regular_files = file_count == manifest_files_src.len;
             if (loaded.metainfo.hasPadding() and session.torrent_bytes.len > 0) {
@@ -1762,7 +1784,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             for (job.padding) |file| try candidates.add(job.root, file.relative_path);
             var known = try self.collectFileClaimsLocked(&.{}, true);
             defer known.deinit();
-            return candidates.scan(self.allocator, &known);
+            return candidates.scanWithin(self.allocator, &known, self.roots);
         }
 
         fn checkRestoredDeletionAliases(self: *Self, deletion: *Deletion) !bool {
@@ -2690,6 +2712,9 @@ pub fn SessionManagerOf(comptime IO: type) type {
         }
 
         fn startMoveJobLocked(self: *Self, session: *TorrentSession, new_path: []const u8) !MoveJobId {
+            try self.roots.validate(session.save_path);
+            try self.roots.validate(new_path);
+            if (session.move_split) try self.roots.validate(session.move_target);
             if (self.torrent_move_jobs.contains(session.info_hash_hex)) {
                 return error.TorrentBusy;
             }
@@ -2750,6 +2775,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             errdefer self.allocator.free(target);
             // After hand-off MoveJob owns its own copies of the paths.
             const job = try MoveJob.createForFiles(self.allocator, id, if (back) target else old_path, new_path, manifest_files);
+            job.path_op.roots = self.roots;
             errdefer job.destroy();
             job.back = back;
             job.split.store(session.move_split, .release);
@@ -2828,13 +2854,14 @@ pub fn SessionManagerOf(comptime IO: type) type {
                     if (root.len > 0) other.removeFiles(.of(session), root, loaded.manifest.files);
                 }
             }
-            return candidates.scan(self.allocator, &other);
+            return candidates.scanWithin(self.allocator, &other, self.roots);
         }
 
         /// Move a torrent to `new_path`, as qBittorrent's setLocation does:
         /// start the job and return. `tickMoveJobs` applies the new path when
         /// the job ends.
         pub fn setLocation(self: *Self, hash: []const u8, new_path: []const u8) !void {
+            try self.roots.validate(new_path);
             {
                 self.mutex.lock();
                 defer self.mutex.unlock();
