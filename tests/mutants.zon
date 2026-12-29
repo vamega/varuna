@@ -65,8 +65,8 @@
     .{
         .name = "removed-torrent-keeps-cached-buffer",
         .file = "src/io/event_loop.zig",
-        .old = "if (cached.torrent_id == torrent_id) seed_handler.dropCachedPiece(self);",
-        .new = "_ = cached;",
+        .old = "            self.invalidateSeedCacheForTorrent(torrent_id);\n            if (self.getTorrentContext(torrent_id) == null) return;",
+        .new = "            if (self.torrent_count == std.math.maxInt(u32)) self.invalidateSeedCacheForTorrent(torrent_id);\n            if (self.getTorrentContext(torrent_id) == null) return;",
     },
     .{
         .name = "queued-response-borrows-buffer",

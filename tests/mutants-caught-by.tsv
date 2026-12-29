@@ -618,7 +618,7 @@ remove-without-goodbye	tests.all	magnet_test.test.removing a torrent whose track
 removed-added-tracker-without-goodbye	tests.all	magnet_test.test.a tracker that is removed hears that the torrent leaves, and the others hear nothing
 removed-metainfo-tracker-without-goodbye	tests.all	magnet_test.test.a tracker from the metainfo that is removed hears that the torrent leaves
 removed-torrent-blocks-joined	src.root	io.event_loop.test.event loop supports high torrent counts with hashed lookup and slot reuse
-removed-torrent-keeps-cached-buffer	src.root	io.seed_handler.test.a removed torrent gives back its cached piece, and others can still upload
+removed-torrent-keeps-cached-buffer	src.root	io.seed_handler.test.removeTorrent drops all and only that torrent's cached pieces
 removed-tracker-leaves-its-round-open	tests.all	magnet_test.test.when the last tracker to answer is removed, the others are asked again soon
 rename-in-doubt-forgotten	src.root	storage.move_job.test.MoveJob: whatever fails, no file is lost, and the move can be repeated or undone
 repeated-copy-needs-every-source	src.root	storage.move_job.test.MoveJob: whatever fails, no file is lost, and the move can be repeated or undone

@@ -14,6 +14,7 @@ const file_space = @import("file_space.zig");
 const types = @import("types.zig");
 const TorrentId = types.TorrentId;
 const peer_policy = @import("peer_policy.zig");
+const DownloadingPieceKey = @import("downloading_piece.zig").DownloadingPieceKey;
 
 /// One span keeps its completion until the last short I/O or retry finishes.
 pub fn DiskOpOf(comptime EL: type) type {
@@ -179,6 +180,9 @@ pub fn failTorrent(el: anytype, torrent_id: TorrentId, failure: Failure) void {
     const tc = el.getTorrentContext(torrent_id) orelse return;
     if (tc.disk.failure != null) return;
     tc.disk.failure = failure;
+    if (@hasDecl(@TypeOf(el.*), "invalidateSeedCacheForTorrent")) {
+        el.invalidateSeedCacheForTorrent(torrent_id);
+    }
 }
 
 /// Write a verified piece to disk, then mark it complete or, if that fails,
@@ -284,14 +288,28 @@ fn finishWriteSpan(el: anytype, write_id: u32, ok: bool) void {
     else
         el.download_pool.releasePayload(el.allocator, done.buf);
 
-    const pt = tc.piece_tracker orelse return;
     if (done.write_failed) return peer_policy.releaseArrived(el, done.torrent_id, done.piece_index);
 
+    // Drop any cached copy of the piece (harmless O(16) check). A brand-new
+    // piece cannot have in-flight seed reads because `serveBlock` only reads
+    // complete pieces; bump the generation only if this write replaced a
+    // previously complete or cached piece.
+    const piece_key: DownloadingPieceKey = .{ .torrent_id = done.torrent_id, .piece_index = done.piece_index };
+    const has_seed_cache = @hasField(@TypeOf(el.*), "seed_cache");
+    const had_cached = if (has_seed_cache) el.seed_cache.has(piece_key) else false;
+    if (has_seed_cache) el.seed_cache.dropPiece(el, piece_key);
+    if (had_cached) tc.seed_cache_generation +%= 1;
+
+    const pt = tc.piece_tracker orelse return;
     const sess = tc.session orelse return;
     if (done.piece_index >= sess.pieceCount()) return;
     const piece_length = sess.layout.pieceSize(done.piece_index) catch 0;
     // A recheck may have found the piece in the meantime.
-    if (!pt.completePiece(done.piece_index, piece_length)) return;
+    if (!pt.completePiece(done.piece_index, piece_length)) {
+        // The piece was already complete and its on-disk bytes were replaced.
+        if (!had_cached) tc.seed_cache_generation +%= 1;
+        return;
+    }
 
     // The page cache holds the piece until the next `submitTorrentSync`;
     // only then may the resume DB say that we have it.

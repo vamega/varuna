@@ -23,6 +23,8 @@ pub fn note(el: anytype, tc: *types.TorrentContext, piece_index: u32) void {
 
 /// A recheck found `now`, where the torrent had `before`.
 pub fn noteRecheck(el: anytype, torrent_id: types.TorrentId, before: *const Bitfield, now: *const Bitfield) void {
+    // Recheck may have repaired or removed pieces on disk.
+    el.invalidateSeedCacheForTorrent(torrent_id);
     const tc = el.getTorrentContext(torrent_id) orelse return;
     for (0..now.piece_count) |i| {
         const piece: u32 = @intCast(i);
