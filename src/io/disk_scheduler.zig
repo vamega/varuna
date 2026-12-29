@@ -140,17 +140,39 @@ pub const ChargeSet = struct {
         return ok;
     }
 
-    /// Atomically admit every charge. If any domain denies, earlier charges
-    /// in the same piece are rolled back before returning false.
+    /// Atomically admit every charge. All domains are checked before any
+    /// admission state is committed; denial records only demand/denial
+    /// diagnostics on the denying domains and leaves every allowed domain's
+    /// admitted counters and grant timestamps untouched.
     pub fn tryAdmitAll(self: *const ChargeSet, scheduler: *Scheduler, lane: Lane, now_ms: i64) bool {
-        var admitted: usize = 0;
-        while (admitted < self.count) : (admitted += 1) {
-            const charge = self.get(admitted);
-            if (!scheduler.tryAdmit(charge.domain, lane, charge.spans, now_ms)) {
-                for (0..admitted) |i| scheduler.releaseCharged(self.get(i), lane);
-                return false;
-            }
+        var all_allowed = true;
+        var i: usize = 0;
+        while (i < self.count) : (i += 1) {
+            const charge = self.get(i);
+            _ = scheduler.chargeTarget(charge) orelse continue;
+            const count = @max(charge.spans, 1);
+            if (lane == .write) continue;
+            if (!scheduler.canAdmit(charge.domain, lane, count, now_ms)) all_allowed = false;
         }
+        if (!all_allowed) {
+            // Denied multi-domain pieces pollute only denying domains'
+            // foreground-demand/denial diagnostics; allowed domains remain
+            // completely untouched.
+            i = 0;
+            while (i < self.count) : (i += 1) {
+                const charge = self.get(i);
+                const d = scheduler.chargeTarget(charge) orelse continue;
+                const count = @max(charge.spans, 1);
+                if (lane == .write) continue;
+                if (!scheduler.canAdmit(charge.domain, lane, count, now_ms)) {
+                    if (lane == .fast_read) Scheduler.recordDemand(d, now_ms);
+                    Scheduler.noteDenied(d, lane, count);
+                }
+            }
+            return false;
+        }
+        i = 0;
+        while (i < self.count) : (i += 1) scheduler.commitChargeAdmit(self.get(i), lane, now_ms);
         return true;
     }
 
@@ -386,8 +408,8 @@ pub const StorageDomain = struct {
     physical: [lane_count]u32 = @splat(0),
     read_delay: DelayController = .{},
     last_active_ms: i64 = 0,
-    last_foreground_demand_ms: i64 = 0,
-    last_recheck_grant_ms: i64 = 0,
+    last_foreground_demand_ms: ?i64 = null,
+    last_recheck_grant_ms: ?i64 = null,
     admitted: [lane_count]u64 = @splat(0),
     deferred: [lane_count]u64 = @splat(0),
     peak_physical: u32 = 0,
@@ -408,6 +430,18 @@ pub const StorageDomain = struct {
             .min_cwnd = limits.min_cwnd,
             .max_cwnd = limits.max_cwnd,
         };
+    }
+
+    /// Change profile on a live domain without wiping accounting state.
+    pub fn applyProfile(self: *StorageDomain, profile: Profile) void {
+        const limits = profile.limits();
+        self.profile = profile;
+        self.min_cwnd = limits.min_cwnd;
+        self.max_cwnd = limits.max_cwnd;
+        self.cwnd = std.math.clamp(self.cwnd, self.min_cwnd, self.max_cwnd);
+        if (self.totalOutstanding() == 0 and self.totalPhysical() == 0) {
+            self.read_delay.reset();
+        }
     }
 
     pub fn totalOutstanding(self: *const StorageDomain) u32 {
@@ -432,14 +466,21 @@ pub const StorageDomain = struct {
 
     fn decideSampled(self: *StorageDomain, now_us: u64) bool {
         if (now_us < self.full_sample_until_us) return true;
+        if (self.read_delay.last_sample_us != 0 and
+            now_us >= self.read_delay.last_sample_us and
+            now_us - self.read_delay.last_sample_us >= DelayController.history_us)
+        {
+            return true;
+        }
         if (!self.read_delay.isFastStable(self.profile)) return true;
         self.sample_counter +%= 1;
         return (self.sample_counter & 31) == 0;
     }
 
     fn foregroundRecent(self: *const StorageDomain, now_ms: i64) bool {
-        if (self.last_foreground_demand_ms <= 0 and now_ms <= 50) return false;
-        return now_ms -| self.last_foreground_demand_ms <= 50;
+        const last = self.last_foreground_demand_ms orelse return false;
+        if (now_ms < last) return false;
+        return now_ms - last <= 50;
     }
 };
 
@@ -486,7 +527,7 @@ pub const Scheduler = struct {
         while (probes < self.index.len) : (probes += 1) {
             const id = self.index[slot];
             if (id == 0) return null;
-            if (id <= domain_slots and self.domains[id].backing == key) return id;
+            if (id <= reserved_domain_count and self.domains[id].backing == key) return id;
             slot = (slot + 1) & mask;
         }
         return null;
@@ -562,7 +603,7 @@ pub const Scheduler = struct {
     pub fn setProfile(self: *Scheduler, id: DomainId, profile: Profile) void {
         if (id == 0 or id > reserved_domain_count) return;
         if (self.domains[id].backing == null) return;
-        self.domains[id].initForProfile(profile);
+        self.domains[id].applyProfile(profile);
     }
 
     pub fn domain(self: *Scheduler, id: DomainId) *StorageDomain {
@@ -575,11 +616,17 @@ pub const Scheduler = struct {
         return &self.domains[id];
     }
 
+    fn recordDemand(d: *StorageDomain, now_ms: i64) void {
+        if (d.last_foreground_demand_ms == null or now_ms > d.last_foreground_demand_ms.?) {
+            d.last_foreground_demand_ms = now_ms;
+        }
+    }
+
     pub fn noteForegroundDemand(self: *Scheduler, id: DomainId, now_ms: i64) void {
         if (id == 0 or id > reserved_domain_count or !self.enabled) return;
         const d = &self.domains[id];
         if (d.backing == null) return;
-        if (now_ms > d.last_foreground_demand_ms) d.last_foreground_demand_ms = now_ms;
+        recordDemand(d, now_ms);
         if (now_ms > d.last_active_ms) d.last_active_ms = now_ms;
     }
 
@@ -595,7 +642,9 @@ pub const Scheduler = struct {
     fn recheckRecentAllow(d: *const StorageDomain, spans: u32, now_ms: i64) bool {
         if (d.foregroundRecent(now_ms)) {
             if (d.outstanding[@backingInt(Lane.recheck)] > 0) return false;
-            if (now_ms -| d.last_recheck_grant_ms < 250) return false;
+            if (d.last_recheck_grant_ms) |last| {
+                if (now_ms -| last < 250) return false;
+            }
             const total = d.totalOutstanding();
             const window = @as(u32, d.cwnd);
             // A single progress grant per 250 ms; oversized pieces may run
@@ -639,12 +688,32 @@ pub const Scheduler = struct {
         const d = &self.domains[id];
         if (d.backing == null) return true;
         if (lane == .fast_read) {
-            if (now_ms > d.last_foreground_demand_ms) d.last_foreground_demand_ms = now_ms;
+            recordDemand(d, now_ms);
             if (now_ms > d.last_active_ms) d.last_active_ms = now_ms;
         }
         if (allowRead(d, lane, count, now_ms)) return true;
         noteDenied(d, lane, count);
         return false;
+    }
+
+    fn chargeTarget(self: *Scheduler, charge: Charge) ?*StorageDomain {
+        if (charge.domain == 0 or charge.domain > reserved_domain_count or !self.enabled) return null;
+        const d = &self.domains[charge.domain];
+        if (d.backing == null or d.generation != charge.generation) return null;
+        return d;
+    }
+
+    /// Commit one charge after every charge in the set passed evaluation.
+    fn commitChargeAdmit(self: *Scheduler, charge: Charge, lane: Lane, now_ms: i64) void {
+        const d = self.chargeTarget(charge) orelse return;
+        const count = @max(charge.spans, 1);
+        if (lane == .fast_read) recordDemand(d, now_ms);
+        if (lane == .recheck and d.foregroundRecent(now_ms)) {
+            d.last_recheck_grant_ms = now_ms;
+        }
+        d.outstanding[@backingInt(lane)] +|= count;
+        d.admitted[@backingInt(lane)] +|= count;
+        if (now_ms > d.last_active_ms) d.last_active_ms = now_ms;
     }
 
     /// Try to admit `spans` logical operations on `lane`. On success the
@@ -660,7 +729,7 @@ pub const Scheduler = struct {
             return true;
         }
         if (lane == .fast_read) {
-            if (now_ms > d.last_foreground_demand_ms) d.last_foreground_demand_ms = now_ms;
+            recordDemand(d, now_ms);
             if (now_ms > d.last_active_ms) d.last_active_ms = now_ms;
         }
         if (!allowRead(d, lane, count, now_ms)) {
@@ -682,9 +751,7 @@ pub const Scheduler = struct {
         const d = &self.domains[id];
         if (d.backing == null) return;
         const count = @max(spans, 1);
-        if (lane == .fast_read) {
-            if (now_ms > d.last_foreground_demand_ms) d.last_foreground_demand_ms = now_ms;
-        }
+        if (lane == .fast_read) recordDemand(d, now_ms);
         d.outstanding[@backingInt(lane)] +|= count;
         d.admitted[@backingInt(lane)] +|= count;
         if (now_ms > d.last_active_ms) d.last_active_ms = now_ms;
@@ -695,7 +762,9 @@ pub const Scheduler = struct {
         const d = &self.domains[id];
         if (d.backing == null) return;
         const count = @max(spans, 1);
-        d.outstanding[@backingInt(lane)] -|= count;
+        const idx = @backingInt(lane);
+        std.debug.assert(d.outstanding[idx] >= count);
+        d.outstanding[idx] -= count;
     }
 
     pub fn releaseCharged(self: *Scheduler, charge: Charge, lane: Lane) void {
@@ -703,7 +772,9 @@ pub const Scheduler = struct {
         const d = &self.domains[charge.domain];
         if (d.backing == null or d.generation != charge.generation) return;
         const count = @max(charge.spans, 1);
-        d.outstanding[@backingInt(lane)] -|= count;
+        const idx = @backingInt(lane);
+        std.debug.assert(d.outstanding[idx] >= count);
+        d.outstanding[idx] -= count;
     }
 
     // ── Physical accounting ──────────────────────────────
@@ -733,7 +804,9 @@ pub const Scheduler = struct {
         if (sample.generation == 0) return;
         const d = &self.domains[sample.domain];
         if (d.backing == null or d.generation != sample.generation) return;
-        d.physical[@backingInt(sample.lane)] -|= 1;
+        const idx = @backingInt(sample.lane);
+        std.debug.assert(d.physical[idx] > 0);
+        d.physical[idx] -= 1;
     }
 
     pub fn onPhysicalComplete(self: *Scheduler, sample: Sample, now_us: u64, valid_success: bool) void {
@@ -741,7 +814,9 @@ pub const Scheduler = struct {
         if (sample.generation == 0) return;
         const d = &self.domains[sample.domain];
         if (d.backing == null or d.generation != sample.generation) return;
-        d.physical[@backingInt(sample.lane)] -|= 1;
+        const idx = @backingInt(sample.lane);
+        std.debug.assert(d.physical[idx] > 0);
+        d.physical[idx] -= 1;
         if (!valid_success or !sample.sampled or sample.lane == .write) return;
         if (now_us < sample.started_us) {
             d.read_delay.resetEpoch();

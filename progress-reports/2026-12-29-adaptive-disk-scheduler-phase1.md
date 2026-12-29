@@ -49,13 +49,28 @@ unchanged.
   with earliest-available-worker scheduling
   (`src/io/sim_io.zig:268`, `:1163`); files without a profile keep the legacy
   latency model.
-- **Tests, mutants, benchmark**: 17 deterministic `tests/disk_scheduler_test.zig`
+- **Tests, mutants, benchmark**: 24 deterministic `tests/disk_scheduler_test.zig`
   scenarios cover NVMe/HDD isolation, mergerfs branches, RAID/SimIO capacity,
-  burst recovery, recheck fairness, zero-delay, rollback/short-read/cancel/
-  hung-target quiescence, fragmented multi-domain pieces, and table recycling.
-  Six targeted mutants were added and all are caught (`tests/mutants.zon`).
-  `disk_sched_lookup_admit` in `src/bench/main.zig:461` measured **4 ns/op**
-  at `-Doptimize=fast` (0 allocations).
+  burst recovery, recheck fairness (including 1-piece budget alternation),
+  zero-delay, rollback/short-read/cancel/hung-target quiescence, fragmented
+  multi-domain pieces, fifth-domain write-OOM charge preservation, atomic
+  multi-domain grant rollback, early-cancel/16 s idle-gap sampling, and table
+  recycling. Six targeted mutants were added and all are caught
+  (`tests/mutants.zon`). `disk_sched_lookup_admit` in `src/bench/main.zig:461`
+  measured **4 ns/op** at `-Doptimize=fast` (0 allocations).
+
+## Review hardening
+
+Follow-up review fixes: unadmitted write-charge OOM uses `discard` instead of
+releasing unrelated live writes; recheck fill rotation persists across budget
+exhaustion, adjusts for removed entries, and no longer resubmits immediately
+when multiple rechecks are active; multi-domain admission is atomic (all checks
+before any commit, denial diagnostics only on denying domains); timestamps use
+optionals, `findIndex` is bounds-correct, idle-gap sampling samples the first
+renewed read, `setProfile` preserves live counters, and decrements are asserted;
+early-canceled targets decrement physical without read-latency samples; Merkle
+reader creation OOM avoids duplicate rejects; and denied seed reads requeue
+with upload tokens refunded instead of being dropped.
 
 ## What was learned
 

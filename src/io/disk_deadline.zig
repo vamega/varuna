@@ -235,7 +235,7 @@ pub fn WatchdogOf(comptime IO: type) type {
 
             if (node.scheduler) |scheduler| {
                 const now_us = if (self.clock) |clock| clock.monotonicUs() else node.sample.started_us;
-                const success = !node.expired and resultSucceeded(result);
+                const success = !node.expired and !node.cancel_submitted and resultSucceeded(result);
                 scheduler.onPhysicalComplete(node.sample, now_us, success);
             }
 

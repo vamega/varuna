@@ -3991,7 +3991,6 @@ pub fn EventLoopOf(comptime IO: type) type {
                     offset += 1;
                 }
             }
-            if (!self.recheck_budget.hasRoom()) self.recheck_fill_cursor = 0;
         }
 
         /// Whether a recheck of the torrent of `session` still runs.
@@ -4029,6 +4028,16 @@ pub fn EventLoopOf(comptime IO: type) type {
             }
         }
 
+        fn adjustRecheckCursorForRemoval(self: *Self, removed_idx: usize, old_len: usize) void {
+            if (old_len <= 1) {
+                self.recheck_fill_cursor = 0;
+                return;
+            }
+            if (self.recheck_fill_cursor > removed_idx) self.recheck_fill_cursor -= 1;
+            const new_len = old_len - 1;
+            if (self.recheck_fill_cursor >= new_len) self.recheck_fill_cursor = 0;
+        }
+
         /// Cancel the rechecks started with `caller_ctx`. Returns whether
         /// there were any.
         pub fn cancelRechecksOf(self: *Self, caller_ctx: *anyopaque) bool {
@@ -4036,7 +4045,9 @@ pub fn EventLoopOf(comptime IO: type) type {
             var i: usize = 0;
             while (i < self.rechecks.items.len) {
                 if (self.rechecks.items[i].caller_ctx == caller_ctx) {
+                    const old_len = self.rechecks.items.len;
                     const rc = self.rechecks.orderedRemove(i);
+                    self.adjustRecheckCursorForRemoval(i, old_len);
                     self.destroyRecheck(rc);
                     cancelled = true;
                 } else {
@@ -4052,7 +4063,9 @@ pub fn EventLoopOf(comptime IO: type) type {
             var i: usize = 0;
             while (i < self.rechecks.items.len) {
                 if (self.rechecks.items[i].torrent_id == torrent_id) {
+                    const old_len = self.rechecks.items.len;
                     const rc = self.rechecks.orderedRemove(i);
+                    self.adjustRecheckCursorForRemoval(i, old_len);
                     self.destroyRecheck(rc);
                 } else {
                     i += 1;

@@ -495,7 +495,7 @@ pub fn startPieceWrite(
     const now_ms = schedulerNowMs(el);
     var charges: disk_scheduler.ChargeSet = .{};
     addSpanCharges(el, tc, plan.spans, now_ms, &charges) catch {
-        releaseChargeSet(el, &charges, .write);
+        charges.discard(el.allocator);
         return abandonPiece(el, torrent_id, piece_index, buf);
     };
     if (comptime @hasField(@TypeOf(el.*), "disk_scheduler")) {

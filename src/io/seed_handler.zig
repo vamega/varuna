@@ -716,6 +716,11 @@ fn serveBlockWithCharge(self: anytype, slot: u16, request: BlockRequest, charge_
         };
         if (!charges.tryAdmitAll(&self.disk_scheduler, .fast_read, now_ms)) {
             charges.discard(self.allocator);
+            if (charge_upload) self.giveBack(peer.torrent_id, .upload, block_length);
+            if (peer.waiting_requests.items.len < max_waiting_requests) {
+                peer.waiting_requests.append(self.allocator, request) catch {};
+                self.requests_wait = true;
+            }
             return;
         }
     }

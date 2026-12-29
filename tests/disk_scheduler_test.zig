@@ -19,6 +19,7 @@ const Sha1 = varuna.crypto.Sha1;
 const Bitfield = varuna.bitfield.Bitfield;
 const Session = varuna.torrent.session.Session;
 const seed_handler = varuna.io.seed_handler;
+const disk_io = varuna.io.disk_io;
 const disk_deadline = varuna.io.disk_deadline;
 const ifc = varuna.io.io_interface;
 
@@ -390,13 +391,130 @@ test "disk scheduler: table exhaustion and idle recycling preserve generation" {
     try testing.expectEqual(@as(u32, 1), sched.domain(active_id).totalOutstanding());
     sched.releaseAdmitted(active_id, .write, 1);
 
-    // A fresh generation invalidates old samples.
+    // A fresh generation invalidates old samples, even when a live
+    // replacement-generation operation is physically outstanding.
     const new_domain = sched.domain(recycled);
     try testing.expect(new_domain.generation >= 2);
-    const stale = ds.Sample{ .domain = recycled, .generation = 1, .lane = .fast_read, .started_us = 1 };
-    const phys_before = new_domain.totalPhysical();
+    const live = sched.onPhysicalStart(recycled, .fast_read, 10);
+    try testing.expectEqual(@as(u32, 1), sched.domain(recycled).totalPhysical());
+    const stale = ds.Sample{
+        .domain = recycled,
+        .generation = new_domain.generation - 1,
+        .lane = .fast_read,
+        .started_us = 1,
+    };
     sched.onPhysicalComplete(stale, 2, true);
-    try testing.expectEqual(phys_before, sched.domain(recycled).totalPhysical());
+    try testing.expectEqual(@as(u32, 1), sched.domain(recycled).totalPhysical());
+    sched.onPhysicalComplete(live, 20, true);
+    try testing.expectEqual(@as(u32, 0), sched.domain(recycled).totalPhysical());
+}
+
+test "disk scheduler: atomic multi-domain grant rollback leaves allowed domain untouched" {
+    var sched: ds.Scheduler = .{};
+    const now: i64 = 1_000_000;
+    const id1 = sched.resolve(.{ .backing = 801, .mount = 801 }, now);
+    const id2 = sched.resolve(.{ .backing = 802, .mount = 802 }, now);
+    const d1 = sched.domain(id1);
+    const d2 = sched.domain(id2);
+    d1.cwnd = 8;
+    d2.cwnd = 8;
+    sched.noteForegroundDemand(id1, now);
+    sched.noteForegroundDemand(id2, now);
+    d1.last_recheck_grant_ms = now - 1_000;
+    d1.admitted[@backingInt(ds.Lane.recheck)] = 7;
+    // Domain 2 has a full write window, so its recheck grant is denied.
+    d2.outstanding[@backingInt(ds.Lane.write)] = 8;
+
+    var charges: ds.ChargeSet = .{};
+    try charges.add(testing.allocator, .{ .domain = id1, .generation = d1.generation, .spans = 1 });
+    try charges.add(testing.allocator, .{ .domain = id2, .generation = d2.generation, .spans = 1 });
+    try testing.expect(!charges.tryAdmitAll(&sched, .recheck, now));
+
+    try testing.expectEqual(@as(?i64, now - 1_000), d1.last_recheck_grant_ms);
+    try testing.expectEqual(@as(u64, 7), d1.admitted[@backingInt(ds.Lane.recheck)]);
+    try testing.expectEqual(@as(u32, 0), d1.outstanding[@backingInt(ds.Lane.recheck)]);
+    try testing.expectEqual(@as(u64, 0), d1.deferred[@backingInt(ds.Lane.recheck)]);
+    try testing.expectEqual(@as(u32, 0), d2.outstanding[@backingInt(ds.Lane.recheck)]);
+    try testing.expectEqual(@as(?i64, null), d2.last_recheck_grant_ms);
+    charges.discard(testing.allocator);
+}
+
+test "disk scheduler: setProfile preserves live accounting and clamps cwnd" {
+    var sched: ds.Scheduler = .{};
+    const now: i64 = 1_000;
+    const id = sched.resolve(.{ .backing = 803, .mount = 803 }, now);
+    const d = sched.domain(id);
+    d.cwnd = 64;
+    try testing.expect(sched.tryAdmit(id, .fast_read, 2, now));
+    sched.admitUnconditional(id, .write, 1, now);
+    const sample = sched.onPhysicalStart(id, .fast_read, 1_000_000);
+    sched.setProfile(id, .unknown); // limits: min 2, max 128 -> cwnd stays 64
+    try testing.expectEqual(ds.Profile.unknown, d.profile);
+    try testing.expectEqual(@as(u32, 2), d.outstanding[@backingInt(ds.Lane.fast_read)]);
+    try testing.expectEqual(@as(u32, 1), d.outstanding[@backingInt(ds.Lane.write)]);
+    try testing.expectEqual(@as(u32, 1), d.physical[@backingInt(ds.Lane.fast_read)]);
+    sched.setProfile(id, .unknown);
+    d.cwnd = 200;
+    sched.setProfile(id, .rotational); // max 16 clamps cwnd
+    try testing.expectEqual(@as(u16, 16), d.cwnd);
+    try testing.expectEqual(@as(u32, 2), d.outstanding[@backingInt(ds.Lane.fast_read)]);
+    sched.onPhysicalComplete(sample, 1_001_000, true);
+    sched.releaseAdmitted(id, .fast_read, 2);
+    sched.releaseAdmitted(id, .write, 1);
+    try testing.expectEqual(@as(u32, 0), d.totalOutstanding());
+    try testing.expectEqual(@as(u32, 0), d.totalPhysical());
+}
+
+// ── 2b. 5th-domain write OOM must not underflow live write charges ──
+
+test "disk scheduler: startPieceWrite OOM charging fifth domain leaves writes intact" {
+    const allocator = testing.allocator;
+    const file_count = 5;
+    const file_len: u64 = 64;
+    const piece_len: u32 = @intCast(file_len * file_count);
+    const fds = [_]posix.fd_t{ 110, 111, 112, 113, 114 };
+    const devs = [_]?StorageDevice{
+        .{ .backing = 901, .mount = 901 },
+        .{ .backing = 902, .mount = 902 },
+        .{ .backing = 903, .mount = 903 },
+        .{ .backing = 904, .mount = 904 },
+        .{ .backing = 905, .mount = 905 },
+    };
+    const torrent = try buildMultiFileTorrent(allocator, "w", file_count, file_len, piece_len, 1);
+    defer allocator.free(torrent);
+    const session = try Session.load(allocator, torrent, "/tmp");
+    defer session.deinit(allocator);
+
+    var el = try initLoop(allocator, .{ .hostility = .none });
+    defer el.deinit();
+    const tid = try el.addTorrentContext(.{
+        .session = &session,
+        .shared_fds = &fds,
+        .shared_file_devices = &devs,
+        .info_hash = session.metainfo.info_hash,
+        .peer_id = @splat(0),
+    });
+    const now_ms = el.clock.monotonicMs();
+    var ids: [file_count]ds.DomainId = undefined;
+    for (devs, 0..) |dev, i| {
+        ids[i] = el.disk_scheduler.resolve(dev, now_ms);
+        try testing.expect(ids[i] != 0);
+    }
+    for (ids[0..4]) |id| el.disk_scheduler.admitUnconditional(id, .write, 2, now_ms);
+
+    const saved_allocator = el.allocator;
+    var fail = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 1 });
+    el.allocator = fail.allocator();
+    defer el.allocator = saved_allocator;
+    const buf = try el.allocator.alloc(u8, piece_len);
+    @memset(buf, 0);
+    disk_io.startPieceWrite(&el, tid, 0, 0, buf);
+
+    for (ids[0..4]) |id| {
+        try testing.expectEqual(@as(u32, 2), el.disk_scheduler.domain(id).outstanding[@backingInt(ds.Lane.write)]);
+        try testing.expectEqual(@as(u64, 2), el.disk_scheduler.domain(id).admitted[@backingInt(ds.Lane.write)]);
+    }
+    try testing.expectEqual(@as(u32, 0), el.disk_scheduler.domain(ids[4]).outstanding[@backingInt(ds.Lane.write)]);
 }
 
 // ── 3. Independent NVMe + HDD isolation in EventLoopOf(SimIO) ─
@@ -786,6 +904,225 @@ test "disk scheduler: short reads and cancelled rechecks drain to zero" {
     try testing.expectEqual(@as(u32, 0), el.disk_scheduler.domain(id).totalOutstanding());
     try testing.expectEqual(@as(u32, 0), el.disk_scheduler.domain(id).totalPhysical());
     el.cancelAllRechecks();
+}
+
+test "disk scheduler: 1-piece recheck budget rotates progress fairly" {
+    const allocator = testing.allocator;
+    const piece_count: u32 = 4;
+    const piece_len: u32 = 64;
+    const fd: posix.fd_t = 120;
+    const built = try buildRecheckSession(allocator, piece_count, piece_len);
+    defer built.session.deinit(allocator);
+    defer allocator.free(built.data);
+
+    var el = try initLoop(allocator, .{ .hostility = .none });
+    defer el.deinit();
+    try el.io.setFileBytes(fd, built.data);
+    el.recheck_budget.max_reads = 1;
+    const devs = [_]?StorageDevice{.{ .backing = 821, .mount = 821 }};
+    const fds = [_]posix.fd_t{fd};
+
+    const Done = struct {
+        done: bool = false,
+        fn cb(rc: *EL.AsyncRecheck) void {
+            const self: *@This() = @ptrCast(@alignCast(rc.caller_ctx.?));
+            self.done = true;
+        }
+    };
+    var done0: Done = .{};
+    var done1: Done = .{};
+    try el.startRecheckOf(&built.session, &fds, &devs, 0, null, null, Done.cb, &done0);
+    try el.startRecheckOf(&built.session, &fds, &devs, 1, null, null, Done.cb, &done1);
+
+    var saw_both_intermediate = false;
+    for (0..800) |_| {
+        const step = 100 * ns_per_us;
+        el.clock.advanceNs(step);
+        try el.io.advance(step);
+        try el.tick();
+        if (el.rechecks.items.len >= 2) {
+            const rc0 = el.rechecks.items[0];
+            const rc1 = el.rechecks.items[1];
+            const p0 = rc0.complete_pieces.count;
+            const p1 = rc1.complete_pieces.count;
+            if (p0 > 0 and p1 > 0 and p0 < piece_count and p1 < piece_count) {
+                saw_both_intermediate = true;
+            }
+        }
+        if (done0.done and done1.done) break;
+    }
+    try testing.expect(saw_both_intermediate);
+    try testing.expect(done0.done);
+    try testing.expect(done1.done);
+    try testing.expectEqual(piece_count, el.rechecks.items[0].complete_pieces.count);
+    try testing.expectEqual(piece_count, el.rechecks.items[1].complete_pieces.count);
+}
+
+test "disk scheduler: NVMe foreground read finishes under 1 ms while HDD recheck runs" {
+    const allocator = testing.allocator;
+    const piece_len: u32 = 256;
+    const hdd_fd: posix.fd_t = 121;
+    const nvme_fd: posix.fd_t = 122;
+    const hdd_built = try buildRecheckSession(allocator, 32, piece_len);
+    defer hdd_built.session.deinit(allocator);
+    defer allocator.free(hdd_built.data);
+    const nvme_built = try buildRecheckSession(allocator, 1, piece_len);
+    defer nvme_built.session.deinit(allocator);
+    defer allocator.free(nvme_built.data);
+
+    var el = try initLoop(allocator, .{ .hostility = .none, .pending_capacity = 4096 });
+    defer el.deinit();
+    defer cleanupLoop(&el);
+
+    try el.io.setDiskQueue(1, 64);
+    try el.io.setDiskQueue(2, 1);
+    try el.io.setFileDiskProfile(hdd_fd, .{ .queue_id = 2, .read_ns = 25 * ns_per_ms });
+    try el.io.setFileDiskProfile(nvme_fd, .{ .queue_id = 1, .read_ns = 200 * ns_per_us });
+    try el.io.setFileBytes(hdd_fd, hdd_built.data);
+    try el.io.setFileBytes(nvme_fd, nvme_built.data);
+
+    const hdd_devs = [_]?StorageDevice{.{ .backing = 811, .mount = 811 }};
+    const nvme_devs = [_]?StorageDevice{.{ .backing = 812, .mount = 812 }};
+    const hdd_fds = [_]posix.fd_t{hdd_fd};
+    const nvme_fds = [_]posix.fd_t{nvme_fd};
+
+    const Done = struct {
+        fn cb(_: *EL.AsyncRecheck) void {}
+    };
+    try el.startRecheckOf(&hdd_built.session, &hdd_fds, &hdd_devs, 0, null, null, Done.cb, null);
+
+    var complete_n = try Bitfield.init(allocator, 1);
+    defer complete_n.deinit(allocator);
+    try complete_n.set(0);
+    const tid_n = try el.addTorrentContext(.{
+        .session = &nvme_built.session,
+        .shared_fds = &nvme_fds,
+        .shared_file_devices = &nvme_devs,
+        .complete_pieces = &complete_n,
+        .info_hash = nvme_built.session.metainfo.info_hash,
+        .peer_id = @splat(2),
+    });
+    el.peers[0] = .{
+        .state = .active_recv_header,
+        .torrent_id = tid_n,
+        .peer_interested = true,
+        .am_choking = false,
+        .send_stalled = true,
+    };
+    el.markActivePeer(0);
+
+    const hdd_id = el.disk_scheduler.resolve(hdd_devs[0], el.clock.monotonicMs());
+    const nvme_id = el.disk_scheduler.resolve(nvme_devs[0], el.clock.monotonicMs());
+    try testing.expect(hdd_id != 0 and nvme_id != 0 and hdd_id != nvme_id);
+    try testing.expect(el.disk_scheduler.domain(hdd_id).totalPhysical() > 0);
+    try testing.expect(el.disk_scheduler.domain(hdd_id).totalOutstanding() > 0);
+
+    const nvme_start = el.io.now_ns;
+    serveRequest(&el, 0, 0, 0, piece_len);
+    try testing.expectEqual(@as(usize, 1), el.pending_reads.items.len);
+    var nvme_done_ns: ?u64 = null;
+    var elapsed: u64 = 0;
+    while (elapsed < ns_per_ms) : (elapsed += 100 * ns_per_us) {
+        el.clock.advanceNs(100 * ns_per_us);
+        try el.io.advance(100 * ns_per_us);
+        try el.tick();
+        if (el.seed_cache.hasAnyWindow(.{ .torrent_id = tid_n, .piece_index = 0 })) {
+            nvme_done_ns = el.io.now_ns - nvme_start;
+            break;
+        }
+    }
+    try testing.expect(nvme_done_ns != null);
+    try testing.expect(nvme_done_ns.? <= ns_per_ms);
+    try testing.expect(!el.rechecks.items[0].done);
+    try testing.expect(el.disk_scheduler.domain(hdd_id).totalPhysical() > 0);
+    try testing.expectEqual(@as(u32, 0), el.disk_scheduler.domain(nvme_id).totalOutstanding());
+    try testing.expectEqual(@as(u32, 0), el.disk_scheduler.domain(nvme_id).totalPhysical());
+
+    el.cancelAllRechecks();
+    try pump(&el, 200 * ns_per_ms, 5 * ns_per_ms);
+}
+
+test "disk scheduler: early-canceled target decrements physical without read sample" {
+    const FakeIO = struct {
+        held: ?struct {
+            completion: *ifc.Completion,
+            ud: ?*anyopaque,
+            cb: ifc.Callback,
+        } = null,
+
+        pub fn cancel(self: *@This(), _: ifc.CancelOp, c: *ifc.Completion, ud: ?*anyopaque, cb: ifc.Callback) !void {
+            self.held = .{ .completion = c, .ud = ud, .cb = cb };
+        }
+
+        fn completeCancel(self: *@This()) void {
+            const h = self.held.?;
+            self.held = null;
+            _ = h.cb(h.ud, h.completion, .{ .cancel = {} });
+        }
+    };
+    const Watchdog = disk_deadline.WatchdogOf(FakeIO);
+    const Observed = struct {
+        count: usize = 0,
+        read_ok: bool = false,
+        fn done(ud: ?*anyopaque, _: *ifc.Completion, result: ifc.Result) ifc.CallbackAction {
+            const self: *@This() = @ptrCast(@alignCast(ud.?));
+            self.count += 1;
+            self.read_ok = switch (result) {
+                .read => |r| (r catch 0) == 4,
+                else => false,
+            };
+            return .disarm;
+        }
+        fn timeout(_: ?*anyopaque) void {}
+    };
+
+    var scheduler: ds.Scheduler = .{};
+    var clock: Clock = .simAtNs(1_000_000_000);
+    var dog: Watchdog = .{ .timeout_ms = 1_000, .scheduler = &scheduler, .clock = &clock };
+    const id = scheduler.resolve(.{ .backing = 831, .mount = 831 }, clock.monotonicMs());
+    const sample = scheduler.onPhysicalStart(id, .fast_read, clock.monotonicUs());
+    try testing.expectEqual(@as(u32, 1), scheduler.domain(id).totalPhysical());
+
+    var target: ifc.Completion = .{};
+    target.op = .{ .read = .{ .fd = 1, .buf = &.{}, .offset = 0 } };
+    var watch: disk_deadline.Watch = .{};
+    var observed: Observed = .{};
+    dog.watch(&watch, &target, &observed, Observed.done, null, Observed.timeout, clock.monotonicMs(), sample);
+
+    var fake_io: FakeIO = .{};
+    dog.cancelWatch(&fake_io, &watch);
+    try testing.expect(watch.cancel_submitted);
+    clock.advanceNs(2 * ns_per_ms);
+    _ = Watchdog.onTargetDone(&watch, &target, .{ .read = @as(anyerror!usize, 4) });
+    try testing.expectEqual(@as(u32, 0), scheduler.domain(id).totalPhysical());
+    try testing.expectEqual(@as(u32, 0), scheduler.domain(id).read_delay.total_samples);
+    try testing.expectEqual(@as(u32, 0), scheduler.domain(id).read_delay.baselineUs());
+    fake_io.completeCancel();
+    try testing.expectEqual(@as(usize, 1), observed.count);
+    try testing.expect(observed.read_ok);
+}
+
+test "disk scheduler: 16 second idle gap samples the first renewed read" {
+    var sched: ds.Scheduler = .{};
+    const id = sched.resolve(.{ .backing = 841, .mount = 841 }, 1_000);
+    const d = sched.domain(id);
+    var now_us: u64 = 1_000_000;
+    for (0..64) |_| {
+        now_us += 1_000;
+        const sample = sched.onPhysicalStart(id, .fast_read, now_us);
+        sched.onPhysicalComplete(sample, now_us, true);
+        if (d.read_delay.isFastStable(d.profile)) break;
+    }
+    try testing.expect(d.read_delay.isFastStable(d.profile));
+    // Force the sparse sampling path; the idle gap must override it.
+    d.sample_counter = 0;
+    const last = d.read_delay.last_sample_us;
+    try testing.expect(last != 0);
+    const after = last + ds.DelayController.history_us;
+    const sample = sched.onPhysicalStart(id, .fast_read, after);
+    try testing.expect(sample.sampled);
+    sched.onPhysicalComplete(sample, after + 100, true);
+    try testing.expectEqual(@as(u32, 100), d.read_delay.baselineUs());
 }
 
 test "disk scheduler: hung target keeps physical charge until its CQE arrives" {

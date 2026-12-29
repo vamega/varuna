@@ -231,13 +231,13 @@ disabled-web-seed-comes-back	src.root	net.web_seed.test.disable web seed permane
 disconnect-availability-leak	tests.all	peer_rules_test.test.availability is the number of connected peers that have the piece
 disk-burst-drops-records	src.root	io.completion_pool.test.a repeated burst of disk operations needs no new allocations
 disk-charge-leak-rollback	tests.all	disk_scheduler_test.test.disk scheduler: watchdog rollback releases physical accounting
-disk-cwnd-no-decrease	tests.all	disk_scheduler_test.test.disk scheduler: single outlier does not collapse cwnd; burst backs off then recovers
+disk-cwnd-no-decrease	src.root	io.disk_scheduler.test.delay controller backs off on queueing delay and ramps when healthy
 disk-cwnd-no-increase	tests.all	disk_scheduler_test.test.disk scheduler: single outlier does not collapse cwnd; burst backs off then recovers
 disk-device-copies-foreign-file-index	tests.all	disk_failure_test.test.device faults do not propagate through another device of a multi-device torrent
 disk-device-crosses-unrelated-device	tests.all	disk_failure_test.test.device-wide errors stop every torrent on the same device and not another
 disk-device-propagates-file-not-found	src.root	io.disk_failure.test.only whole-device errors propagate across files of one device
-disk-domain-collapse	tests.all	disk_scheduler_test.test.disk scheduler: zero-delay completions never underflow and stay fast-stable
-disk-domain-use-mount	tests.all	disk_scheduler_test.test.disk scheduler: mergerfs branches with same mount stay isolated by backing
+disk-domain-collapse	src.root	io.disk_scheduler.test.scheduler maps unknown device to domain 0 and separates backing devices
+disk-domain-use-mount	src.root	io.disk_scheduler.test.scheduler maps unknown device to domain 0 and separates backing devices
 disk-enospc-kills-pure-seed	src.root	io.disk_failure.test.only space errors let read-only users survive
 disk-mergerfs-uses-mount-for-enospc	src.root	io.disk_failure.test.mergerfs faults route by mount only for a dead FUSE daemon
 disk-multidevice-cascades-first-timeout	tests.all	disk_failure_test.test.multi-device pool timeout stops one torrent until a distinct source confirms within 120 s

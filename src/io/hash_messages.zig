@@ -692,7 +692,20 @@ fn submitJob(self: anytype, tc: *TorrentContext, slot: u16, request: Request, jo
         .{ .domain = admitted_domain, .generation = admitted_generation },
     ) catch |err| {
         if (!rejectCacheJob(self, tc.id, job)) return err;
-        return err;
+        // `rejectCacheJob` already sent msg_hash_reject to waiting peers.
+        // Release our admission and return normally so giveAnswer does not
+        // emit a second duplicate reject.
+        if (admitted_domain != 0) {
+            if (comptime @hasField(@TypeOf(self.*), "disk_scheduler")) {
+                self.disk_scheduler.releaseCharged(.{
+                    .domain = admitted_domain,
+                    .generation = admitted_generation,
+                    .spans = 1,
+                }, .fast_read);
+            }
+            admitted_domain = 0;
+        }
+        return;
     };
     admitted_domain = 0;
     reader.start();

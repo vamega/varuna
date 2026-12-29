@@ -1294,6 +1294,15 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
                 if (buf) |bytes| self.allocator.free(bytes);
                 return;
             }
+            if (self.event_loop) |el| {
+                if (el.rechecks.items.len > 1) {
+                    // Let the loop's rotating fill order choose the next
+                    // recheck instead of monopolizing a tight budget.
+                    if (buf) |bytes| self.allocator.free(bytes);
+                    self.checkComplete();
+                    return;
+                }
+            }
             _ = self.submitNextPiece(buf);
             self.checkComplete();
         }
