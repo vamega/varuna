@@ -248,7 +248,7 @@ const Manager = struct {
             _ = std.fmt.bufPrint(&s.info_hash_hex, "{x:0>40}", .{i + 1}) catch unreachable;
         }
         var self: Manager = .{ .stats = stats, .category_store = .init(gpa), .tag_store = .init(gpa) };
-        try self.category_store.create("linux", "");
+        try self.category_store.create("linux", .{});
         for ([_][]const u8{ "iso", "archive" }) |tag| try self.tag_store.create(tag);
         return self;
     }

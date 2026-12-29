@@ -1576,7 +1576,7 @@ fn runSyncDelta(
     defer manager.deinit();
 
     const torrent_count = @max(config.torrents, 1);
-    try manager.category_store.create("bench", "/tmp/bench");
+    try manager.category_store.create("bench", .{ .save_path = "/tmp/bench" });
     try manager.tag_store.create("fast");
 
     var bench_rng = varuna.runtime.Random.realRandom();
@@ -1707,7 +1707,7 @@ fn runLiveCollection(
     const empty_fds = [_]posix.fd_t{};
     const active_torrent_budget = @max(torrent_count / active_stride, 1);
 
-    try manager.category_store.create("bench", "/tmp/bench");
+    try manager.category_store.create("bench", .{ .save_path = "/tmp/bench" });
     try manager.tag_store.create("fast");
 
     var active_peer_count: usize = 0;

@@ -605,6 +605,7 @@ const SortKey = enum {
     comment,
     created_by,
     share_limit_action,
+    share_limits_mode,
     // Numbers.
     size,
     total_size,
@@ -692,6 +693,7 @@ fn sortText(key: SortKey, stat: *const Stats) ?[]const u8 {
         .comment => stat.comment,
         .created_by => stat.created_by,
         .share_limit_action => stat.share_limit_action.webapiName(),
+        .share_limits_mode => "Default",
         else => null,
     };
 }
@@ -700,8 +702,9 @@ fn sortNumber(key: SortKey, stat: *const Stats) f64 {
     return switch (key) {
         .size => toF64(compat.wantedSize(stat.*)),
         .priority => toF64(stat.queue_position),
-        .num_seeds, .num_complete => toF64(stat.scrape_complete),
-        .num_leechs, .connections_count => toF64(stat.peers_connected),
+        .num_seeds => toF64(stat.seeds_connected),
+        .num_complete => toF64(stat.scrape_complete),
+        .num_leechs, .connections_count => toF64(if (key == .num_leechs) stat.leechers_connected else stat.peers_connected),
         .num_incomplete => toF64(stat.scrape_incomplete),
         .ratio => stat.ratio,
         .popularity => stat.popularity,

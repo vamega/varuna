@@ -182,6 +182,15 @@ pub fn SessionManagerOf(comptime IO: type) type {
             value: []const u8,
         };
 
+        /// What one URL entry of `torrents/add` did. qBittorrent reports an HTTP
+        /// URL whose .torrent file is still downloading as pending, and a magnet
+        /// link or duplicate as an immediate outcome.
+        pub const TorrentAddOutcome = struct {
+            outcome: enum { added, duplicate, pending },
+            /// The hash of a torrent that was added at once (magnet links).
+            info_hash_hex: ?[40]u8 = null,
+        };
+
         const TorrentUrlFetchContext = struct {
             manager: *Self,
             url: []u8,
@@ -619,7 +628,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             defer db.close();
 
             for (try db.loadCategories(arena)) |saved| {
-                self.category_store.create(saved.name, saved.save_path) catch |err| switch (err) {
+                self.category_store.create(saved.name, .{ .save_path = saved.save_path }) catch |err| switch (err) {
                     error.OutOfMemory => return err,
                     error.InvalidCategoryName, error.CategoryAlreadyExists => {},
                 };
@@ -913,19 +922,25 @@ pub fn SessionManagerOf(comptime IO: type) type {
         /// registered at once. The .torrent file of an HTTP(S) URL is fetched
         /// first, and its torrent is added when it has arrived. Returns whether
         /// the entry was accepted; a torrent that exists already is not.
-        pub fn addTorrentUrl(self: *Self, item: TorrentAddUrl, save_path: []const u8, options: AddOptions) !bool {
+        pub fn addTorrentUrl(self: *Self, item: TorrentAddUrl, save_path: []const u8, options: AddOptions) !TorrentAddOutcome {
             try preferences.validateStorage(self.roots, save_path, options.download_path);
             switch (item.kind) {
-                .magnet => _ = self.addMagnet(item.value, save_path, options) catch |err| switch (err) {
-                    error.OutOfMemory => return err,
-                    else => {
-                        log.info("magnet link not added", .{ .reason = err });
-                        return false;
-                    },
+                .magnet => {
+                    const session = self.addMagnet(item.value, save_path, options) catch |err| switch (err) {
+                        error.OutOfMemory => return err,
+                        error.TorrentAlreadyExists => return .{ .outcome = .duplicate },
+                        else => {
+                            log.info("magnet link not added", .{ .reason = err });
+                            return .{ .outcome = .duplicate };
+                        },
+                    };
+                    return .{ .outcome = .added, .info_hash_hex = session.info_hash_hex };
                 },
-                .remote_torrent => try self.queueTorrentUrlFetch(item.value, save_path, options),
+                .remote_torrent => {
+                    try self.queueTorrentUrlFetch(item.value, save_path, options);
+                    return .{ .outcome = .pending };
+                },
             }
-            return true;
         }
 
         /// The entries of the `urls` field, which has one in each line.
@@ -2572,7 +2587,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 defer self.mutex.unlock();
                 if (self.sessions.get(hash) == null) return error.TorrentNotFound;
                 if (self.category_store.get(name) == null) {
-                    try self.category_store.create(name, "");
+                    try self.category_store.create(name, .{});
                     self.saveShared(.{ .category_saved = .{ .name = name, .save_path = "" } });
                 }
             }
@@ -3939,6 +3954,9 @@ pub fn SessionManagerOf(comptime IO: type) type {
             eta: ?u64,
             ratio: f64,
             peers_connected: u16,
+            /// Connected seeds and leechers (qBittorrent `seeds`/`peers`).
+            seeds_connected: u16 = 0,
+            leechers_connected: u16 = 0,
             added_on: i64,
             bytes_downloaded: u64,
             bytes_uploaded: u64,
@@ -4028,6 +4046,8 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 .eta = stats.eta,
                 .ratio = stats.ratio,
                 .peers_connected = stats.peers_connected,
+                .seeds_connected = stats.seeds_connected,
+                .leechers_connected = stats.leechers_connected,
                 .added_on = stats.added_on,
                 .bytes_downloaded = stats.bytes_downloaded,
                 .bytes_uploaded = stats.bytes_uploaded,

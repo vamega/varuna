@@ -25,7 +25,10 @@ const tcp_listen_backlog = @import("../io/event_loop.zig").tcp_listen_backlog;
 const metainfo_mod = @import("../torrent/metainfo.zig");
 const BanList = @import("../net/ban_list.zig").BanList;
 const net = @import("net_compat");
-const isValidCategoryName = @import("../daemon/categories.zig").isValidName;
+const categories_mod = @import("../daemon/categories.zig");
+const isValidCategoryName = categories_mod.isValidName;
+const CategoryOptions = categories_mod.Options;
+const ShareLimitsMode = categories_mod.ShareLimitsMode;
 const ipfilter_parser = @import("../net/ipfilter_parser.zig");
 
 /// The qBittorrent release whose API this follows, as `zig build test-api-compat`
@@ -158,6 +161,14 @@ pub fn ApiHandlerOf(comptime IO: type) type {
 
             if (std.mem.eql(u8, route_path, "/api/v2/app/defaultSavePath")) {
                 return withCors(self.handleDefaultSavePath(allocator));
+            }
+
+            if (std.mem.eql(u8, route_path, "/api/v2/app/processInfo")) {
+                return withCors(self.handleProcessInfo(allocator));
+            }
+
+            if (std.mem.eql(u8, route_path, "/api/v2/app/getFreeSpaceAtPath")) {
+                return withCors(self.handleFreeSpaceAtPath(allocator, params));
             }
 
             if (std.mem.startsWith(u8, route_path, "/api/v2/app/shutdown") and std.mem.eql(u8, request.method, "POST")) {
@@ -563,7 +574,10 @@ pub fn ApiHandlerOf(comptime IO: type) type {
 
             if (std.mem.eql(u8, action_name, "setTags")) {
                 const tags = params.get("tags") orelse return missing("tags");
-                return self.applyToTorrents(allocator, params, SessionManager.setTorrentTags, .{tags});
+                const response = self.applyToTorrents(allocator, params, SessionManager.setTorrentTags, .{tags});
+                // qBittorrent 5.3.2 answers a successful change with 204.
+                if (response.status == 200) return .{ .status = 204, .content_type = "text/plain" };
+                return response;
             }
 
             if (std.mem.eql(u8, action_name, "setAutoManagement")) {
@@ -633,14 +647,14 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             return .{ .body = "{\"status\":\"ok\"}" };
         }
 
-        /// The torrents in a list separated by `|`, or every torrent for `all`,
-        /// spelled exactly so, as in qBittorrent.
-        /// Leaves out text that cannot be a hash.
+        /// The torrents in a list separated by `|`, or every torrent for `all`
+        /// (and qBittorrent's `*`), spelled exactly so. Leaves out text that
+        /// cannot be a hash.
         fn selectTorrents(self: *const Self, allocator: std.mem.Allocator, selection: []const u8) ![]const [40]u8 {
             var hashes: std.ArrayList([40]u8) = .empty;
             errdefer hashes.deinit(allocator);
 
-            if (std.mem.eql(u8, selection, "all")) {
+            if (std.mem.eql(u8, selection, "all") or std.mem.eql(u8, selection, "*")) {
                 return self.session_manager.listTorrents(allocator);
             }
 
@@ -719,7 +733,10 @@ pub fn ApiHandlerOf(comptime IO: type) type {
                 .stopped = parseBoolParam(params, "stopped") orelse parseBoolParam(params, "paused") orelse false,
                 .forced = parseBoolParam(params, "forced") orelse false,
                 .stop_condition = TorrentSession.StopCondition.parse(params.get("stopCondition") orelse ""),
-                .skip_checking = parseBoolParam(params, "skip_checking") orelse false,
+                // qBittorrent 5.3.2's `seedMode` (2.16.0+) has the same effect
+                // as `skip_checking`: assume the files are complete.
+                .skip_checking = (parseBoolParam(params, "skip_checking") orelse false) or
+                    (parseBoolParam(params, "seedMode") orelse false),
                 .sequential_download = parseBoolParam(params, "sequentialDownload") orelse false,
                 .first_last_piece_prio = parseBoolParam(params, "firstLastPiecePrio") orelse false,
                 .top_of_queue = parseBoolParam(params, "addToTopOfQueue") orelse false,
@@ -731,17 +748,28 @@ pub fn ApiHandlerOf(comptime IO: type) type {
                 .share_limit_action = ShareLimitAction.parse(params.get("shareLimitAction") orelse ""),
             };
 
-            const walk = torrent_add.AddWalk(SessionManager).create(sm.allocator, allocator, sm, params.get("urls") orelse "", params.files, save_path, options) catch |err|
-                return errorResponse(allocator, if (err == error.OutOfMemory) 500 else 400, err);
+            var add_result: torrent_add.AddResult = .{};
+            const walk = torrent_add.AddWalk(SessionManager).create(sm.allocator, allocator, sm, params.get("urls") orelse "", params.files, save_path, options, &add_result) catch |err|
+                return errorResponse(allocator, if (err == error.UnsupportedTorrentUrl) 409 else 500, err);
             var response = BodyStream.respond(sm.allocator, allocator, walk);
-            if (response.stream == null and std.mem.eql(u8, response.body, "Fails.")) {
-                if (response.owned_body) |body| allocator.free(body);
-                response.owned_body = null;
-                response.body = "Conflict";
-                response.status = 409;
-                response.content_type = "text/plain";
+            if (response.stream == null and response.owned_body != null and add_result.finished) {
+                // The whole add has finished, so the summary is complete.
+                if (add_result.pending > 0) {
+                    response.status = 202;
+                    response.content_type = "application/json";
+                } else if (add_result.success > 0) {
+                    response.status = 200;
+                    response.content_type = "application/json";
+                } else {
+                    // qBittorrent returns plain `Conflict`, not JSON, when a
+                    // request adds nothing (including all duplicates).
+                    allocator.free(response.owned_body.?);
+                    response.owned_body = null;
+                    response.body = "Conflict";
+                    response.status = 409;
+                    response.content_type = "text/plain";
+                }
             }
-            if (response.status == 200) response.content_type = "text/plain";
             return response;
         }
 
@@ -1096,9 +1124,9 @@ pub fn ApiHandlerOf(comptime IO: type) type {
                 .time_active = time_active,
                 .seeding_time = info.seeding_time,
                 .nb_connections = info.peers_connected,
-                .peers = info.scrape_incomplete,
-                .peers_total = info.scrape_complete,
-                .seeds = info.scrape_complete,
+                .peers = info.leechers_connected,
+                .peers_total = info.scrape_incomplete,
+                .seeds = info.seeds_connected,
                 .seeds_total = info.scrape_complete,
                 .addition_date = info.added_on,
                 .completion_date = completion_date,
@@ -1160,9 +1188,15 @@ pub fn ApiHandlerOf(comptime IO: type) type {
 
         // ── Tracker editing handlers ────────────────────────────
 
+        /// The selection of a tracker edit: qBittorrent names it `hash` and
+        /// accepts `h1|h2`; varuna also takes `hashes`, `all` and `*`.
+        fn trackerSelection(params: *const Params) ?[]const u8 {
+            return params.get("hash") orelse params.get("hashes");
+        }
+
         fn handleTorrentsAddTrackers(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
-            const hash = params.get("hash") orelse
-                return .{ .status = 400, .body = "{\"error\":\"missing hash\"}" };
+            const selection = trackerSelection(params) orelse
+                return .{ .status = 400, .body = "Missing required parameters: hash", .content_type = "text/plain" };
             const urls_str = params.get("urls") orelse
                 return .{ .status = 400, .body = "{\"error\":\"missing urls\"}" };
 
@@ -1178,20 +1212,27 @@ pub fn ApiHandlerOf(comptime IO: type) type {
                 }
             }
 
-            if (url_list.items.len == 0) {
-                return .{ .status = 400, .body = "{\"error\":\"no valid urls\"}" };
+            // qBittorrent answers 204 even when there is nothing to add.
+            if (url_list.items.len == 0) return .{ .status = 204, .content_type = "text/plain" };
+
+            const hashes = self.selectTorrents(allocator, selection) catch
+                return .{ .status = 500, .body = "{\"error\":\"internal\"}" };
+            defer allocator.free(hashes);
+
+            var failure: ?anyerror = null;
+            for (hashes) |*hash| {
+                self.session_manager.addTrackers(hash, url_list.items) catch |err| {
+                    if (err == error.TorrentNotFound) continue;
+                    if (failure == null) failure = err;
+                };
             }
-
-            self.session_manager.addTrackers(hash, url_list.items) catch |err| {
-                return errorResponse(allocator, 404, err);
-            };
-
-            return .{ .body = "{\"status\":\"ok\"}" };
+            if (failure) |err| return errorResponse(allocator, if (err == error.OutOfMemory) 500 else 409, err);
+            return .{ .status = 204, .content_type = "text/plain" };
         }
 
         fn handleTorrentsRemoveTrackers(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
-            const hash = params.get("hash") orelse
-                return .{ .status = 400, .body = "{\"error\":\"missing hash\"}" };
+            const selection = trackerSelection(params) orelse
+                return .{ .status = 400, .body = "Missing required parameters: hash", .content_type = "text/plain" };
             const urls_str = params.get("urls") orelse
                 return .{ .status = 400, .body = "{\"error\":\"missing urls\"}" };
 
@@ -1206,15 +1247,21 @@ pub fn ApiHandlerOf(comptime IO: type) type {
                 }
             }
 
-            if (url_list.items.len == 0) {
-                return .{ .status = 400, .body = "{\"error\":\"no valid urls\"}" };
+            if (url_list.items.len == 0) return .{ .status = 204, .content_type = "text/plain" };
+
+            const hashes = self.selectTorrents(allocator, selection) catch
+                return .{ .status = 500, .body = "{\"error\":\"internal\"}" };
+            defer allocator.free(hashes);
+
+            var failure: ?anyerror = null;
+            for (hashes) |*hash| {
+                self.session_manager.removeTrackers(hash, url_list.items) catch |err| {
+                    if (err == error.TorrentNotFound) continue;
+                    if (failure == null) failure = err;
+                };
             }
-
-            self.session_manager.removeTrackers(hash, url_list.items) catch |err| {
-                return errorResponse(allocator, 404, err);
-            };
-
-            return .{ .body = "{\"status\":\"ok\"}" };
+            if (failure) |err| return errorResponse(allocator, if (err == error.OutOfMemory) 500 else 409, err);
+            return .{ .status = 204, .content_type = "text/plain" };
         }
 
         fn handleTorrentsEditTracker(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
@@ -1230,7 +1277,7 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             self.session_manager.editTracker(hash, orig_url, new_url) catch |err| {
                 return errorResponse(allocator, torrentErrorStatus(err), err);
             };
-            return .{ .status = 204 };
+            return .{ .status = 204, .content_type = "text/plain" };
         }
 
         /// Starts to move the files and returns, as qBittorrent does. The state is
@@ -1484,23 +1531,41 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             return .{ .body = body, .owned_body = body };
         }
 
+        /// Parse the category options that qBittorrent 5.3.2 documents
+        /// (`download_path`, share-limit fields). `savePath` stays separate
+        /// because create defaults it to "" while edit must preserve it.
+        fn parseCategoryOptions(params: *const Params) CategoryOptions {
+            var options: CategoryOptions = .{};
+            options.download_path = params.get("download_path");
+            if (params.get("ratio_limit")) |text| options.ratio_limit = parseRatioLimit(text) catch null;
+            options.seeding_time_limit = parseOptionalI64(params, "seeding_time_limit");
+            options.inactive_seeding_time_limit = parseOptionalI64(params, "inactive_seeding_time_limit");
+            if (params.get("share_limit_action")) |text| options.share_limit_action = ShareLimitAction.parse(text);
+            if (params.get("share_limits_mode")) |text| options.share_limits_mode = ShareLimitsMode.parse(text);
+            return options;
+        }
+
         fn handleCreateCategory(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
             const name = params.get("category") orelse
                 return .{ .status = 400, .body = "{\"error\":\"missing category\"}" };
-            const save_path = params.get("savePath") orelse "";
             if (name.len == 0) return .{ .status = 400, .body = "{\"error\":\"empty category\"}" };
             if (!isValidCategoryName(name)) return .{ .status = 409, .body = "{\"error\":\"invalid category name\"}" };
+
+            var options = parseCategoryOptions(params);
+            const save_path = params.get("savePath") orelse "";
+            options.save_path = save_path;
 
             self.session_manager.mutex.lock();
             defer self.session_manager.mutex.unlock();
 
-            self.session_manager.category_store.create(name, save_path) catch |err| {
+            self.session_manager.category_store.create(name, options) catch |err| {
                 return errorResponse(allocator, 409, err);
             };
 
             self.session_manager.saveShared(.{ .category_saved = .{ .name = name, .save_path = save_path } });
 
-            return .{ .body = "{\"status\":\"ok\"}" };
+            // qBittorrent 5.3.2 answers with 200 and an empty text body.
+            return .{ .body = "", .content_type = "text/plain" };
         }
 
         fn handleRemoveCategories(self: *const Self, params: *const Params) server.Response {
@@ -1538,18 +1603,27 @@ pub fn ApiHandlerOf(comptime IO: type) type {
         fn handleEditCategory(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
             const name = params.get("category") orelse
                 return .{ .status = 400, .body = "{\"error\":\"missing category\"}" };
-            const save_path = params.get("savePath") orelse return missing("savePath");
+            if (name.len == 0) return .{ .status = 400, .body = "{\"error\":\"empty category\"}" };
+            if (!isValidCategoryName(name)) return .{ .status = 409, .body = "{\"error\":\"invalid category name\"}" };
+
+            // `savePath` is optional in qBittorrent 5.3.2; when it is left out
+            // the existing path is kept.
+            var options = parseCategoryOptions(params);
+            options.save_path = params.get("savePath");
 
             self.session_manager.mutex.lock();
             defer self.session_manager.mutex.unlock();
 
-            self.session_manager.category_store.edit(name, save_path) catch |err| {
+            self.session_manager.category_store.edit(name, options) catch |err| {
                 return errorResponse(allocator, if (err == error.CategoryNotFound) 404 else 409, err);
             };
 
-            self.session_manager.saveShared(.{ .category_saved = .{ .name = name, .save_path = save_path } });
+            if (options.save_path) |save_path| {
+                self.session_manager.saveShared(.{ .category_saved = .{ .name = name, .save_path = save_path } });
+            }
 
-            return .{ .body = "{\"status\":\"ok\"}" };
+            // qBittorrent 5.3.2 answers with 200 and an empty text body.
+            return .{ .body = "", .content_type = "text/plain" };
         }
 
         fn handleSetCategory(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
@@ -1827,6 +1901,33 @@ pub fn ApiHandlerOf(comptime IO: type) type {
             // A slow client may still be receiving this reply when the next
             // setPreferences request replaces the daemon's copy of the path.
             const body = allocator.dupe(u8, self.session_manager.default_save_path) catch |err|
+                return errorResponse(allocator, 500, err);
+            return .{ .body = body, .owned_body = body, .content_type = "text/plain" };
+        }
+
+        /// GET /api/v2/app/processInfo -- qBittorrent reports the daemon start
+        /// time as `{"launch_time": <unix seconds>}`.
+        fn handleProcessInfo(self: *const Self, allocator: std.mem.Allocator) server.Response {
+            const launch_time = if (self.started_at) |start|
+                start.unix_seconds
+            else
+                @import("../runtime/clock.zig").Clock.realClock().now();
+            return json_response.response(allocator, 200, .{ .launch_time = launch_time });
+        }
+
+        /// GET /api/v2/app/getFreeSpaceAtPath?path=... -- plain decimal bytes.
+        /// An empty or relative path, or one whose filesystem cannot be read,
+        /// is -1, as in qBittorrent 5.3.2.
+        fn handleFreeSpaceAtPath(self: *const Self, allocator: std.mem.Allocator, params: *const Params) server.Response {
+            _ = self;
+            const path = params.get("path") orelse
+                return .{ .status = 400, .body = "Missing required parameters: path", .content_type = "text/plain" };
+            const disk_space = @import("../storage/disk_space.zig");
+            const free: i64 = if (path.len > 0)
+                if (disk_space.available(path)) |bytes| std.math.cast(i64, bytes) orelse -1 else -1
+            else
+                -1;
+            const body = std.fmt.allocPrint(allocator, "{d}", .{free}) catch |err|
                 return errorResponse(allocator, 500, err);
             return .{ .body = body, .owned_body = body, .content_type = "text/plain" };
         }

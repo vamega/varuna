@@ -231,6 +231,11 @@ pub const Stats = struct {
     time_active: i64 = 0,
     total_wasted: u64 = 0,
     peers_connected: u16 = 0,
+    /// Connected peers that are seeds, and those that are not. qBittorrent's
+    /// `num_seeds`/`num_leechs`; `scrape_complete`/`scrape_incomplete` are the
+    /// swarm-wide tracker numbers.
+    seeds_connected: u16 = 0,
+    leechers_connected: u16 = 0,
     name: []const u8 = "",
     info_hash_hex: [40]u8 = @as([40]u8, @splat('0')),
     save_path: []const u8 = "",
@@ -2320,6 +2325,8 @@ pub fn TorrentSessionOf(comptime IO: type) type {
             state: State,
             total_wasted: u64,
             peers_connected: u16,
+            seeds_connected: u16,
+            leechers_connected: u16,
             connections_limit: u32,
         };
 
@@ -2330,12 +2337,18 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 .{ .wanted_size = self.total_size };
             const speed = self.speedStats();
             const sel = self.shared_event_loop;
+            const counts = if (sel) |el|
+                if (self.torrent_id_in_shared) |tid| el.connectedSeedCounts(tid) else event_loop_mod.SeedCounts{}
+            else
+                event_loop_mod.SeedCounts{};
             return .{
                 .pieces = pieces,
                 .counters = self.transferCounters(speed),
                 .state = self.statsState(pieces.pieces_have, pieces.partial_seed),
                 .total_wasted = self.baseline_wasted + speed.wasted_total,
                 .peers_connected = if (sel) |el| if (self.torrent_id_in_shared) |tid| el.peerCountForTorrent(tid) else 0 else 0,
+                .seeds_connected = counts.seeds,
+                .leechers_connected = counts.leechers,
                 .connections_limit = if (sel) |el| el.max_peers_per_torrent else self.max_peers,
             };
         }
@@ -2383,6 +2396,7 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 sample.counters.total_uploaded,
                 sample.total_wasted,
                 sample.peers_connected,
+                @as(u64, sample.seeds_connected) << 16 | sample.leechers_connected,
                 sample.connections_limit,
                 self.dl_limit,
                 self.ul_limit,
@@ -2501,6 +2515,8 @@ pub fn TorrentSessionOf(comptime IO: type) type {
                 .storage_path = if (self.final_path.len > 0) self.save_path else null,
                 .added_on = self.added_on,
                 .peers_connected = sample.peers_connected,
+                .seeds_connected = sample.seeds_connected,
+                .leechers_connected = sample.leechers_connected,
                 .error_msg = self.error_message,
                 .dl_limit = self.dl_limit,
                 .ul_limit = self.ul_limit,

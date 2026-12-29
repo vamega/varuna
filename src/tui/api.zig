@@ -417,6 +417,21 @@ test "decode: login" {
     try testing.expectEqualStrings("HTTP 403: Your IP is banned", banned.login_failed);
 }
 
+test "decode: an add action accepts legacy and 5.3.2 replies" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try testing.expect(try decode(a, .action, 200, "Ok.") == .done);
+    try testing.expect(try decode(a, .action, 200,
+        \\{"added_torrent_ids":["aa"],"failure_count":0,"pending_count":0,"success_count":1}
+    ) == .done);
+    try testing.expect(try decode(a, .action, 202,
+        \\{"added_torrent_ids":[],"failure_count":0,"pending_count":1,"success_count":0}
+    ) == .done);
+    try testing.expect(try decode(a, .action, 204, "") == .done);
+    try testing.expect(try decode(a, .action, 409, "Conflict") == .refused);
+}
+
 test "decode: a bad answer is an error, not a crash" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();

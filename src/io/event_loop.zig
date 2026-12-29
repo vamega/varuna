@@ -67,6 +67,7 @@ pub const SocketSetupStage = types.SocketSetupStage;
 pub const SocketSetupAfter = types.SocketSetupAfter;
 pub const Peer = types.Peer;
 pub const SpeedStats = types.SpeedStats;
+pub const SeedCounts = types.SeedCounts;
 pub const TorrentContext = types.TorrentContext;
 pub const PeerCandidateSource = peer_candidates_mod.PeerCandidateSource;
 
@@ -1350,6 +1351,28 @@ pub fn EventLoopOf(comptime IO: type) type {
         pub fn peerCountForTorrent(self: *const Self, torrent_id: TorrentId) u16 {
             const tc = self.getTorrentContextConst(torrent_id) orelse return 0;
             return @intCast(@min(tc.peer_slots.items.len, std.math.maxInt(u16)));
+        }
+
+        /// Connected seeds and leechers, as qBittorrent's `num_seeds`,
+        /// `num_leechs` and properties `seeds`/`peers` report them. A peer is a
+        /// seed when it has every piece (or says it is upload-only).
+        pub fn connectedSeedCounts(self: *const Self, torrent_id: TorrentId) SeedCounts {
+            const tc = self.getTorrentContextConst(torrent_id) orelse return .{};
+            var counts: SeedCounts = .{};
+            for (tc.peer_slots.items) |slot| {
+                const peer = &self.peers[slot];
+                if (peer.state == .free or peer.state == .connecting or peer.state == .disconnecting) continue;
+                const is_seed = if (peer.availability) |bf|
+                    bf.piece_count > 0 and bf.count >= bf.piece_count
+                else
+                    false;
+                if (is_seed or peer.upload_only) {
+                    counts.seeds +|= 1;
+                } else {
+                    counts.leechers +|= 1;
+                }
+            }
+            return counts;
         }
 
         /// Count peers that have moved past the half-open connection phase.
@@ -5130,4 +5153,32 @@ test "an event loop whose first torrent fails leaves nothing behind" {
         }
     };
     for ([_]u32{ 0, 1 }) |threads| try std.testing.checkAllAllocationFailures(allocator, Maker.make, .{ &session, threads });
+}
+
+test "connected seeds and leechers split the peers of one torrent" {
+    var el = try EventLoop.initBare(std.testing.allocator, 0);
+    defer el.deinit();
+
+    const empty_fds = [_]posix.fd_t{};
+    const tid = try el.addTorrentContext(.{
+        .shared_fds = empty_fds[0..],
+        .info_hash = @as([20]u8, @splat(0x55)),
+        .peer_id = @as([20]u8, @splat(0x66)),
+    });
+
+    const slots = [_]u16{ 0, 1, 2 };
+    for (slots) |slot| {
+        el.peers[slot].state = .active_recv_header;
+        el.peers[slot].torrent_id = tid;
+        el.attachPeerToTorrent(tid, slot);
+    }
+    // Slot 0 has every piece, so it is a seed. Slot 1 has some. Slot 2 has no
+    // availability yet and counts as a leecher.
+    el.peers[0].availability = try Bitfield.init(std.testing.allocator, 4);
+    el.peers[0].availability.?.count = 4;
+    el.peers[1].availability = try Bitfield.init(std.testing.allocator, 4);
+    el.peers[1].availability.?.count = 2;
+
+    try std.testing.expectEqual(types.SeedCounts{ .seeds = 1, .leechers = 2 }, el.connectedSeedCounts(tid));
+    try std.testing.expectEqual(types.SeedCounts{}, el.connectedSeedCounts(tid + 1));
 }

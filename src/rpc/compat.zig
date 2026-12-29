@@ -134,8 +134,8 @@ const TorrentJsonBody = struct {
         try writeField(writer, "progress", json_body.Fixed4{ .value = stat.progress });
         try writeField(writer, "dlspeed", stat.download_speed);
         try writeField(writer, "upspeed", stat.upload_speed);
-        try writeField(writer, "num_seeds", stat.scrape_complete);
-        try writeField(writer, "num_leechs", stat.peers_connected);
+        try writeField(writer, "num_seeds", stat.seeds_connected);
+        try writeField(writer, "num_leechs", stat.leechers_connected);
         try writeField(writer, "num_complete", stat.scrape_complete);
         try writeField(writer, "num_incomplete", stat.scrape_incomplete);
         try writeField(writer, "added_on", stat.added_on);
@@ -250,6 +250,36 @@ pub fn serializeTorrentJson(allocator: std.mem.Allocator, json: *std.ArrayList(u
 }
 
 // ── Tests ─────────────────────────────────────────────────
+
+test "serializeTorrentJson uses connected peers for seeds and leechers" {
+    const allocator = std.testing.allocator;
+    var json = std.ArrayList(u8).empty;
+    defer json.deinit(allocator);
+
+    const stat = TorrentStats{
+        .state = .seeding,
+        .progress = 1.0,
+        .total_size = 16,
+        .bytes_downloaded = 16,
+        .name = "swarm",
+        .info_hash_hex = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".*,
+        .save_path = "/tmp",
+        .has_metadata = true,
+        .seeds_connected = 2,
+        .leechers_connected = 3,
+        .scrape_complete = 40,
+        .scrape_incomplete = 50,
+    };
+
+    try serializeTorrentJson(allocator, &json, stat, true);
+    const body = json.items;
+    // Connected peers, not the swarm scrape.
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"num_seeds\":2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"num_leechs\":3") != null);
+    // The swarm numbers stay the tracker's.
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"num_complete\":40") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"num_incomplete\":50") != null);
+}
 
 test "a torrent has the state name of qBittorrent 5" {
     const cases = [_]struct { TorrentStats, []const u8 }{

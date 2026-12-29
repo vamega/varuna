@@ -123,6 +123,7 @@ MULTI = Torrent("multi", {"a.txt": b"a" * 20_000, "sub/b.bin": b"b" * 40_000})
 LONE = Torrent("folder", {"only.bin": b"o" * 20_000})
 SMALL = Torrent("small.bin", {None: b"s" * 1_000}, private=True)
 BY_URL = Torrent("by-url.bin", {None: b"u" * 1_000})
+SEED_MODE = Torrent("seed-mode.bin", {None: b"m" * 1_000})
 FORM_TEXT = Torrent("form.bin", {None: b"f" * 1_000}, comment=f"&savepath={ROOT}/chosen by the comment&")
 MAGNET_HASH = "ab" * 20
 MAGNET = f"magnet:?xt=urn:btih:{MAGNET_HASH}&dn=from+magnet&tr={TRACKER}/announce"
@@ -270,11 +271,6 @@ def names(**filters):
     return [t.name for t in client.torrents_info(**filters)]
 
 
-def added(reply):
-    """Newer servers reply to an add with counts, older ones with "Ok."."""
-    return reply == "Ok." or getattr(reply, "failure_count", None) == 0
-
-
 def exported_hash(torrent):
     """Hashes the info part of an exported file. The trackers may have changed."""
     data = client.torrents_export(torrent_hash=torrent.hash)
@@ -300,6 +296,9 @@ step("version", lambda: client.app.version)
 step("api version", lambda: raw("GET", "app/webapiVersion")["text"])
 step("build info", lambda: dict(client.app.build_info))
 step("default save path", lambda: client.app.default_save_path)
+step("process info", lambda: {k: v > 0 for k, v in client.app.process_info.items()})
+step("free space at the data path", lambda: client.app_get_free_space_at_path(path=ROOT + "/data") > 0)
+step("free space without a path", lambda: raw("GET", "app/getFreeSpaceAtPath"))
 step("preferences", lambda: dict(client.app.preferences))
 step("transfer info", lambda: dict(client.transfer.info))
 step("speed limits mode", lambda: client.transfer.speed_limits_mode)
@@ -317,13 +316,15 @@ step("toggle speed limits mode", lambda: [client.transfer_toggle_speed_limits_mo
 os.makedirs(ROOT + "/data", exist_ok=True)
 with open(f"{ROOT}/data/{SEED_NAME}", "wb") as file:
     file.write(SEED_DATA)
+with open(f"{ROOT}/data/seed-mode.bin", "wb") as file:
+    file.write(b"m" * 1_000)
 os.makedirs(ROOT + "/data/folder")
 with open(ROOT + "/data/folder/only.bin", "wb") as file:
     file.write(b"o" * 20_000)
 
 step(
     "add a stopped file with every option",
-    lambda: added(
+    lambda: (
         client.torrents_add(
             torrent_files={"any name": SEED.data},
             save_path=ROOT + "/data",
@@ -360,14 +361,14 @@ step(
 )
 step("both files are added", lambda: wait_for(lambda: len(names()) == 3, description="3 torrents") and sorted(names()))
 step("old name for stopped", lambda: settled_many([MULTI.hash, SMALL.hash]))
-step("add a file that contains form text", lambda: added(client.torrents_add(torrent_files={"torrents": FORM_TEXT.data}, is_stopped=True)))
+step("add a file that contains form text", lambda: client.torrents_add(torrent_files={"torrents": FORM_TEXT.data}, is_stopped=True))
 step(
     "form text in a file does nothing",
     lambda: wait_for(lambda: len(names()) == 4, description="4 torrents")
     and wait_state(FORM_TEXT.hash, "stoppedDL", "save_path"),
 )
 step("delete the file that contains form text", lambda: client.torrents_delete(torrent_hashes=FORM_TEXT.hash))
-step("add a folder with one file", lambda: added(client.torrents_add(torrent_files={"torrents": LONE.data}, save_path=ROOT + "/data", is_stopped=True)))
+step("add a folder with one file", lambda: client.torrents_add(torrent_files={"torrents": LONE.data}, save_path=ROOT + "/data", is_stopped=True))
 step(
     "a folder with one file",
     lambda: wait_for(lambda: len(names()) == 4, description="4 torrents")
@@ -382,14 +383,20 @@ step("add a duplicate", lambda: client.torrents_add(torrent_files={"torrents": S
 step("duplicate add raw status", lambda: raw("POST", "torrents/add", files={"torrents": ("duplicate.torrent", SEED.data)}))
 step("add garbage", lambda: client.torrents_add(torrent_files={"torrents": b"nonsense"}))
 step("add nothing", lambda: status("POST", "torrents/add", data={"savepath": ROOT + "/data"}))
-step("add by URL", lambda: added(client.torrents_add(urls=TRACKER + "/by-url.torrent", is_stopped=True, rename="given name", category="url")) or True)
+step("add by URL", lambda: client.torrents_add(urls=TRACKER + "/by-url.torrent", is_stopped=True, rename="given name", category="url"))
 step("added by URL", lambda: wait_state(BY_URL.hash, "stoppedDL", "name", "category"))
-step("add a magnet link", lambda: added(client.torrents_add(urls=MAGNET, is_stopped=True)))
+step("add a magnet link", lambda: client.torrents_add(urls=MAGNET, is_stopped=True))
 step("info of a magnet link", lambda: settled(MAGNET_HASH) and info(MAGNET_HASH))
 step("properties of a magnet link", lambda: dict(client.torrents_properties(torrent_hash=MAGNET_HASH)))
 step("files of a magnet link", lambda: client.torrents_files(torrent_hash=MAGNET_HASH))
 step("pieces of a magnet link", lambda: (client.torrents_piece_hashes(torrent_hash=MAGNET_HASH), client.torrents_piece_states(torrent_hash=MAGNET_HASH)))
 step("export a magnet link", lambda: client.torrents_export(torrent_hash=MAGNET_HASH))
+
+# qBittorrent 5.3.2 renamed skip_checking to seedMode. Sent alone, with the
+# files on disk, it must skip the check and show the torrent complete.
+step("add with seedMode", lambda: raw("POST", "torrents/add", files={"torrents": ("seed-mode.torrent", SEED_MODE.data)}, data={"savepath": ROOT + "/data", "seedMode": "true"}))
+step("seedMode skips the check", lambda: settled(SEED_MODE.hash, "state", "progress", "amount_left") and fields(SEED_MODE.hash, "state", "progress", "amount_left"))
+step("delete the seedMode torrent", lambda: client.torrents_delete(torrent_hashes=SEED_MODE.hash))
 
 # ── Stop, start, recheck ─────────────────────────────────
 
@@ -434,6 +441,7 @@ step("limit and offset", lambda: names(sort="name", limit=2, offset=1))
 step("offset from the end", lambda: names(sort="name", offset=-2))
 step("limit zero", lambda: len(names(limit=0)))
 step("sort by an unknown field", lambda: names(sort="nonsense"))
+step("sort by share limits mode", lambda: status("GET", "torrents/info", params={"sort": "share_limits_mode"}))
 step("count", lambda: int(client.torrents_count()))
 
 # ── Changing torrents ────────────────────────────────────
@@ -476,6 +484,8 @@ step("export", lambda: exported_hash(SEED) == SEED.hash)
 # ── Trackers ─────────────────────────────────────────────
 
 step("add trackers", lambda: client.torrents_add_trackers(torrent_hash=SEED.hash, urls=[TRACKER + "/b/announce", TRACKER + "/c/announce"]))
+step("add trackers to two torrents", lambda: raw("POST", "torrents/addTrackers", data={"hash": SEED.hash + "|" + MULTI.hash, "urls": TRACKER + "/multi/announce"})["status"])
+step("remove trackers from two torrents", lambda: raw("POST", "torrents/removeTrackers", data={"hash": SEED.hash + "|" + MULTI.hash, "urls": TRACKER + "/multi/announce"})["status"])
 
 
 def edit_tracker(data):
@@ -497,14 +507,17 @@ step("create category again", lambda: client.torrents_create_category(name=NAME)
 step("create category without a name", lambda: client.torrents_create_category(name=""))
 step("create category with a bad name", lambda: client.torrents_create_category(name="a//b"))
 step("edit category", lambda: client.torrents_edit_category(name=NAME, save_path=ROOT + "/c3"))
+step("edit category without a savePath", lambda: client.torrents_edit_category(name=NAME))
 step("edit a missing category", lambda: client.torrents_edit_category(name="missing", save_path=ROOT + "/c3"))
-step("categories", lambda: {k: {f: v[f] for f in ("name", "savePath")} for k, v in client.torrents_categories().items()})
+step("categories", lambda: {k: dict(v) for k, v in client.torrents_categories().items()})
 step("set category", lambda: client.torrents_set_category(category=NAME, torrent_hashes=[MULTI.hash, SMALL.hash]))
 step("set a missing category", lambda: client.torrents_set_category(category="missing", torrent_hashes=SEED.hash))
 step("category in info", lambda: fields(MULTI.hash, "category", "save_path"))
 step("unset category", lambda: client.torrents_set_category(category="", torrent_hashes=SMALL.hash))
 step("category is unset", lambda: fields(SMALL.hash, "category"))
 step("create tags", lambda: client.torrents_create_tags(tags=["z", 't "q"']))
+step("set tags on two torrents", lambda: raw("POST", "torrents/setTags", data={"hashes": MULTI.hash + "|" + BY_URL.hash, "tags": "z"})["status"])
+step("tags after setTags", lambda: [sorted(info(h)["tags"].split(", ")) for h in (MULTI.hash, BY_URL.hash)])
 step("add tags", lambda: client.torrents_add_tags(tags=["z", 't "q"'], torrent_hashes=[SEED.hash, SMALL.hash]))
 step("remove tags", lambda: client.torrents_remove_tags(tags="b", torrent_hashes=SEED.hash))
 step("remove all tags", lambda: client.torrents_remove_tags(torrent_hashes=SMALL.hash))

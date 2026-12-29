@@ -105,7 +105,11 @@ fn run(arena: std.mem.Allocator, init: std.process.Init.Minimal, stdout: *Writer
                 log.err("the daemon added nothing. Is the torrent there already?", .{});
                 return 1;
             }
-            if (std.mem.eql(u8, command.name, "metrics")) {
+            if (std.mem.eql(u8, command.name, "add")) {
+                if (try printAddReply(arena, stdout, response.body, options.format)) |ok| {
+                    if (!ok) return 1;
+                } else try printBody(arena, stdout, response.body, options.format);
+            } else if (std.mem.eql(u8, command.name, "metrics")) {
                 // Preserve Prometheus framing, including the final newline.
                 try stdout.writeAll(response.body);
             } else try printBody(arena, stdout, response.body, options.format);
@@ -141,6 +145,35 @@ fn printBody(arena: std.mem.Allocator, stdout: *Writer, body: []const u8, format
         } else |_| {}
     }
     try stdout.print("{s}\n", .{body});
+}
+
+/// Presents a qBittorrent 5.3.2 `torrents/add` summary. Returns null when the
+/// body is not such a summary (a legacy `Ok.` or an empty reply), so the caller
+/// prints it as before. `false` means the reply says nothing was added.
+fn printAddReply(arena: std.mem.Allocator, stdout: *Writer, body: []const u8, format: cli.Format) !?bool {
+    const Summary = struct {
+        success_count: i64 = 0,
+        failure_count: i64 = 0,
+        pending_count: i64 = 0,
+        added_torrent_ids: []const []const u8 = &.{},
+    };
+    const summary = std.json.parseFromSliceLeaky(Summary, arena, body, .{
+        .ignore_unknown_fields = true,
+        .allocate = .alloc_always,
+    }) catch return null;
+    if (format != .human) {
+        try stdout.print("{s}\n", .{body});
+        return true;
+    }
+    if (summary.success_count == 0 and summary.pending_count == 0) {
+        log.err("the daemon added nothing. Is the torrent there already?", .{});
+        return false;
+    }
+    try stdout.print("Added {d} torrent(s).", .{summary.success_count});
+    if (summary.pending_count > 0) try stdout.print(" {d} waiting for a URL.", .{summary.pending_count});
+    if (summary.failure_count > 0) try stdout.print(" {d} failed.", .{summary.failure_count});
+    try stdout.writeAll("\n");
+    return true;
 }
 
 fn printUsage(w: *Writer) !void {

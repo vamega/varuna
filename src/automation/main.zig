@@ -1920,7 +1920,7 @@ fn runCtl(shell: *Shell) !void {
     const hash = "0102030405060708091011121314151617181920";
     const save_path = try shell.path(&.{ work_dir, "a&b+c" });
     const magnet = "magnet:?xt=urn:btih:" ++ hash ++ "&dn=AT%26T&tr=http%3A%2F%2F127.0.0.1%3A1%2Fa";
-    try ctlExpect(shell, work_dir, &.{ "add", "--magnet", magnet, "--save-path", save_path }, "Ok.");
+    try ctlExpect(shell, work_dir, &.{ "add", "--magnet", magnet, "--save-path", save_path }, "\"success_count\":1");
     try ctlExpect(shell, work_dir, &.{ "status", hash }, "\"name\":\"AT&T\"");
     try ctlExpect(shell, work_dir, &.{ "status", hash }, save_path);
     try ctlExpect(shell, work_dir, &.{"metrics"}, "varuna_torrents 1\n");

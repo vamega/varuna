@@ -272,6 +272,12 @@ pub const SpeedStats = struct {
     wasted_total: u64 = 0,
 };
 
+/// Connected peers of a torrent, split the way qBittorrent reports them.
+pub const SeedCounts = struct {
+    seeds: u16 = 0,
+    leechers: u16 = 0,
+};
+
 pub const TorrentContext = struct {
     /// Set by `EventLoop.addTorrentContext`.
     id: TorrentId = 0,

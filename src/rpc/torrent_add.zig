@@ -1,6 +1,12 @@
 //! `torrents/add`, which may bring thousands of torrents. Reading and saving one
 //! takes a part of a millisecond, so a few are added in each pass of the event
 //! loop (see `body_stream.zig`). The reply comes when all are added.
+//!
+//! qBittorrent 5.3.2 (WebAPI 2.16.2) answers with a JSON summary:
+//! `{"added_torrent_ids":[...],"failure_count":N,"pending_count":N,"success_count":N}`.
+//! A request that adds nothing is `409 Conflict`, and one that only starts
+//! HTTP(S) fetches is `202 Accepted`. All torrents must be processed before the
+//! status is known, so this walk builds the whole body in one piece.
 
 const std = @import("std");
 const AddOptions = @import("../daemon/session_manager.zig").AddOptions;
@@ -44,6 +50,18 @@ pub fn downloadPath(
 const part_torrents = 16;
 const part_bytes = 64 * 1024;
 
+/// Counts of one `torrents/add` request, filled in when the walk finishes.
+/// `success` and `pending` decide the status, and `added_ids` holds the hashes
+/// of the torrents that exist now, in request order.
+pub const AddResult = struct {
+    /// Set when every torrent of the request was handled. A rejection leaves it
+    /// false and its own status.
+    finished: bool = false,
+    success: usize = 0,
+    pending: usize = 0,
+    failures: usize = 0,
+};
+
 pub fn AddWalk(comptime Manager: type) type {
     return struct {
         const Self = @This();
@@ -60,9 +78,12 @@ pub fn AddWalk(comptime Manager: type) type {
         files: []const []const u8,
         save_path: []const u8,
         options: AddOptions,
+        /// Written when the last torrent is handled. It lives on the request.
+        result: *AddResult,
         next_index: usize = 0,
-        /// Torrents that this request has added.
-        added: usize = 0,
+        added_ids: std.ArrayList([40]u8) = .empty,
+        pending: usize = 0,
+        failures: usize = 0,
         rejected: ?server.Response = null,
 
         /// Copies its arguments, which belong to the request. `urls` has one URL
@@ -75,6 +96,7 @@ pub fn AddWalk(comptime Manager: type) type {
             files: []const []const u8,
             save_path: []const u8,
             options: AddOptions,
+            result: *AddResult,
         ) !*Self {
             const self = try gpa.create(Self);
             errdefer gpa.destroy(self);
@@ -92,20 +114,23 @@ pub fn AddWalk(comptime Manager: type) type {
                 .save_path = try a.dupe(u8, save_path),
                 .options = try options.clone(a),
                 .arena = arena,
+                .result = result,
             };
             return self;
         }
 
         pub fn deinit(self: *Self) void {
+            self.added_ids.deinit(self.gpa);
             self.arena.deinit();
             self.gpa.destroy(self);
         }
 
+        /// The status depends on every torrent, so the whole body is made before
+        /// it is sent. Add requests are bounded and their ids are only 40 bytes
+        /// each.
         pub fn isShort(self: *const Self) bool {
-            const count = self.urls.len + self.files.len;
-            var bytes: usize = 0;
-            for (self.files) |file| bytes += file.len;
-            return count <= 1 or (count <= part_torrents and bytes <= part_bytes);
+            _ = self;
+            return true;
         }
 
         pub fn next(self: *Self, out: *std.Io.Writer) BodyStream.Error!bool {
@@ -114,26 +139,50 @@ pub fn AddWalk(comptime Manager: type) type {
                 const index = self.next_index;
                 self.next_index += 1;
                 if (index < self.urls.len) {
-                    const is_new = self.manager.addTorrentUrl(self.urls[index], self.save_path, self.options) catch |err|
-                        return self.reject(if (err == error.OutOfMemory) 500 else 400, err);
-                    self.added += @intFromBool(is_new);
+                    const outcome = self.manager.addTorrentUrl(self.urls[index], self.save_path, self.options) catch |err|
+                        return self.reject(if (err == error.OutOfMemory) 500 else 409, err);
+                    switch (outcome.outcome) {
+                        .added => if (outcome.info_hash_hex) |hash| {
+                            self.added_ids.append(self.gpa, hash) catch return error.OutOfMemory;
+                        },
+                        .pending => self.pending += 1,
+                        .duplicate => self.failures += 1,
+                    }
                 } else if (index - self.urls.len < self.files.len) {
                     const file = self.files[index - self.urls.len];
                     bytes += file.len;
-                    if (self.manager.addTorrent(file, self.save_path, self.options)) |_| {
-                        self.added += 1;
+                    if (self.manager.addTorrent(file, self.save_path, self.options)) |session| {
+                        self.added_ids.append(self.gpa, session.info_hash_hex) catch return error.OutOfMemory;
                     } else |err| switch (err) {
-                        error.TorrentAlreadyExists => {},
+                        error.TorrentAlreadyExists => self.failures += 1,
                         error.OutOfMemory, error.StoreBacklogFull, error.SharedEventLoopNotConfigured => return self.reject(500, err),
                         else => return self.reject(415, err),
                     }
                     if (bytes >= part_bytes) break;
                 } else {
-                    try out.writeAll(if (self.added > 0) "Ok." else "Fails.");
-                    return false;
+                    return self.finish(out);
                 }
             }
             return true;
+        }
+
+        fn finish(self: *Self, out: *std.Io.Writer) BodyStream.Error!bool {
+            const success = self.added_ids.items.len;
+            self.result.finished = true;
+            self.result.success = success;
+            self.result.pending = self.pending;
+            self.result.failures = self.failures;
+
+            out.writeAll("{\"added_torrent_ids\":[") catch return error.WriteFailed;
+            for (self.added_ids.items, 0..) |hash, i| {
+                if (i > 0) out.writeByte(',') catch return error.WriteFailed;
+                out.print("\"{s}\"", .{hash}) catch return error.WriteFailed;
+            }
+            out.print(
+                "],\"failure_count\":{d},\"pending_count\":{d},\"success_count\":{d}}}",
+                .{ self.failures, self.pending, success },
+            ) catch return error.WriteFailed;
+            return false;
         }
 
         fn reject(self: *Self, status: u16, err: anyerror) error{Rejected} {

@@ -886,8 +886,8 @@ test "maindata sends what was added, changed and removed" {
     var two = one;
     two.info_hash_hex = @splat('2');
     manager.stats = &.{ one, two };
-    try manager.category_store.create("tv", "/tv");
-    try manager.category_store.create("film", "");
+    try manager.category_store.create("tv", .{ .save_path = "/tv" });
+    try manager.category_store.create("film", .{});
     try manager.tag_store.create("x");
 
     const full = try Sync.get(&state, &manager, a, 0);
@@ -911,7 +911,7 @@ test "maindata sends what was added, changed and removed" {
     two.name = "renamed";
     two.trackers = &.{"http://a"};
     manager.stats = &.{two};
-    try manager.category_store.edit("tv", "/other");
+    try manager.category_store.edit("tv", .{ .save_path = "/other" });
     manager.category_store.remove("film");
     manager.tag_store.delete("x");
     try manager.tag_store.create("y");

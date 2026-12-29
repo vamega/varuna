@@ -125,7 +125,12 @@ fn measure(shell: *Shell, dir: []const u8, options: Options) !void {
         const begin = Shell.nowSeconds();
         try client.send("POST", "/api/v2/torrents/add", "multipart/form-data; boundary=" ++ boundary, body);
         slowest_add = @max(slowest_add, Shell.nowSeconds() - begin);
-        if (!std.mem.eql(u8, client.body.items, "Ok.")) return error.TorrentNotAdded;
+        const Summary = struct { success_count: usize = 0 };
+        const summary = std.json.parseFromSliceLeaky(Summary, shell.allocator, client.body.items, .{ .ignore_unknown_fields = true }) catch blk: {
+            if (!std.mem.eql(u8, client.body.items, "Ok.")) return error.TorrentNotAdded;
+            break :blk Summary{ .success_count = count };
+        };
+        if (summary.success_count != count) return error.TorrentNotAdded;
         added += count;
     }
     phase.end("add", 0);
