@@ -3926,7 +3926,7 @@ pub fn SessionManagerOf(comptime IO: type) type {
             }
 
             const total = self.sessions.count();
-            self.step_scan.period_ms = if (total <= SessionScan.part_size) 0 else std.time.ms_per_s;
+            self.step_scan.period_ms = if (total <= SessionScan.per_pass_max) 0 else std.time.ms_per_s;
             var budget = self.step_scan.begin(total, self.nowMs());
             while (budget > 0) : (budget -= 1) {
                 const session = self.step_scan.next(&self.sessions) orelse break;
@@ -4753,9 +4753,10 @@ pub fn SessionManagerOf(comptime IO: type) type {
                 result.deinit(allocator);
             }
 
-            for (el.peers, el.peer_times) |*peer, times| {
+            for (el.peerSlots(), 0..) |*peer, slot| {
                 if (peer.state == .free) continue;
                 if (peer.torrent_id != tid) continue;
+                const times = el.peer_times[slot];
 
                 // Format IP address (just the IP, no port). See `formatPeerIp`
                 // for why this used to be a `{any}` struct-dump bug.
@@ -5302,6 +5303,40 @@ test "the walk that starts waiting torrents takes a part of the queue in each pa
     sm.queue_manager.removeTorrent(sm.queue_manager.queue.items[0]);
     for (0..2) |_| sm.tickStarts();
     try std.testing.expect(sm.starts_waiting);
+}
+
+test "many sessions are stepped once a second, not on every pass" {
+    const count = SessionScan.per_pass_max + 1;
+    const sessions = try std.testing.allocator.alloc(DefaultTorrentSession, count);
+    defer std.testing.allocator.free(sessions);
+    var sm = SessionManager.init(std.testing.allocator);
+    defer sm.deinit();
+    defer sm.sessions.clearRetainingCapacity();
+    for (sessions, 0..) |*session, i| {
+        session.* = .{
+            .allocator = std.testing.allocator,
+            .state = .paused,
+            .torrent_bytes = "",
+            .save_path = "",
+            .info_hash = @splat(0),
+            .info_hash_hex = undefined,
+            .name = "",
+            .total_size = 0,
+            .piece_count = 0,
+            .added_on = 0,
+            .peer_id = @splat(0),
+            .tracker_key = @splat(0),
+        };
+        _ = try std.fmt.bufPrint(&session.info_hash_hex, "{d:0>40}", .{i});
+        try sm.sessions.put(&session.info_hash_hex, session);
+    }
+    _ = sm.tickSessions();
+    try std.testing.expectEqual(@as(i64, std.time.ms_per_s), sm.step_scan.period_ms);
+
+    // A small collection is still stepped on every pass.
+    for (sessions[1..]) |*session| _ = sm.sessions.remove(&session.info_hash_hex);
+    _ = sm.tickSessions();
+    try std.testing.expectEqual(@as(i64, 0), sm.step_scan.period_ms);
 }
 
 test "torrents that wait for a check get their steps a part in each pass" {

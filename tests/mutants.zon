@@ -179,8 +179,8 @@
     .{
         .name = "remove-torrent-index-only",
         .file = "src/io/event_loop.zig",
-        .old = "            for (self.peers, 0..) |*peer, i| {",
-        .new = "            for (self.peers[0..0], 0..) |*peer, i| {",
+        .old = "            for (self.peerSlots(), 0..) |*peer, i| {",
+        .new = "            for (self.peerSlots()[0..0], 0..) |*peer, i| {",
     },
     .{
         .name = "metrics-read-torn-status",
@@ -4566,7 +4566,7 @@
     .{
         .name = "piece-holder-overflow-loses-reference",
         .file = "src/io/peer_policy.zig",
-        .old = "for (0..self.peers.len) |i| detachPieceSlot(self, dp, @intCast(i), except_slot);",
+        .old = "for (0..self.peerSlots().len) |i| detachPieceSlot(self, dp, @intCast(i), except_slot);",
         .new = "return;",
     },
     .{
@@ -5786,5 +5786,11 @@
         .file = "src/io/peer_candidates.zig",
         .old = "                    const slot = self.index.getPtr(moved_key) orelse unreachable;\n                    slot.* = @intCast(evict_idx);",
         .new = "                    const slot = self.index.getPtr(moved_key) orelse unreachable;\n                    _ = slot;",
+    },
+    .{
+        .name = "idle-step-scan-runs-every-pass",
+        .file = "src/daemon/session_manager.zig",
+        .old = "self.step_scan.period_ms = if (total <= SessionScan.per_pass_max) 0 else std.time.ms_per_s;",
+        .new = "self.step_scan.period_ms = if (total <= SessionScan.part_size) 0 else std.time.ms_per_s;",
     },
 }
