@@ -1101,6 +1101,7 @@ pub fn EventLoopOf(comptime IO: type) type {
                 // Free async MSE handshake state
                 if (peer.mse_initiator) |mi| self.allocator.destroy(mi);
                 if (peer.mse_responder) |mr| self.allocator.destroy(mr);
+                peer.clearCrypto(self.allocator);
             }
             self.allocator.free(self.peer_times);
             self.allocator.free(self.peers);
@@ -4324,8 +4325,8 @@ pub fn EventLoopOf(comptime IO: type) type {
         pub fn submitPendingSend(self: *Self, ps: *PendingSend) void {
             const peer = &self.peers[ps.slot];
             switch (ps.storage) {
-                .owned => |owned| peer.crypto.encryptBuf(owned.buf),
-                .vectored => std.debug.assert(!peer.crypto.isEncrypted()),
+                .owned => |owned| peer.encryptBuf(owned.buf),
+                .vectored => std.debug.assert(!peer.isEncrypted()),
                 .free => unreachable, // active PendingSend can't be in `free` state
             }
             peer.send_pending = true;
@@ -4625,6 +4626,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             // Free async MSE handshake state
             if (peer.mse_initiator) |mi| self.allocator.destroy(mi);
             if (peer.mse_responder) |mr| self.allocator.destroy(mr);
+            peer.clearCrypto(self.allocator);
         }
 
         fn registerTorrentHashes(self: *Self, torrent_id: TorrentId, info_hash: [20]u8, info_hash_v2: ?[20]u8) !void {
@@ -5931,4 +5933,99 @@ test "interleaved peer removals keep active indices and release vectored piece b
     try std.testing.expectEqual(@as(u32, 0), el.pending_send_pool.in_use);
     try std.testing.expectEqual(@as(u32, 0), el.small_send_pool.in_use);
     try std.testing.expectEqual(@as(usize, 0), el.piece_buffer_pool.live_bytes);
+}
+
+test "removing a peer frees its crypto state and slot reuse starts clean" {
+    const SimIO = @import("sim_io.zig").SimIO;
+    const EL = EventLoopOf(SimIO);
+    const Rc4 = @import("../crypto/rc4.zig").Rc4;
+    const allocator = std.testing.allocator;
+    const key: [20]u8 = @splat(0x42);
+    const crypto_state: mse.PeerCrypto = .{
+        .encrypt = Rc4.initDiscardBep6(&key),
+        .decrypt = Rc4.initDiscardBep6(&key),
+        .crypto_method = mse.crypto_rc4,
+    };
+
+    var el = try EL.initBareWithIO(allocator, try SimIO.init(allocator, .{ .socket_capacity = 4 }), 0);
+    defer el.deinit();
+    const info_hash: [20]u8 = @splat(0xAB);
+    const tid = try el.addTorrentContext(.{ .shared_fds = &.{}, .info_hash = info_hash, .peer_id = @splat(0xCC) });
+
+    for (0..2) |_| {
+        const fds = try el.io.createSocketpair();
+        const peer = &el.peers[0];
+        peer.* = .{
+            .fd = fds[0],
+            .state = .active_recv_header,
+            .mode = .inbound,
+            .torrent_id = tid,
+            .address = net.Address.initIp4(.{ 10, 0, 0, 1 }, 6881),
+        };
+        el.peer_count = 1;
+        el.markActivePeer(0);
+        el.attachPeerToTorrent(tid, 0);
+        try peer.installCrypto(allocator, crypto_state);
+        try std.testing.expect(peer.crypto != null);
+        try std.testing.expect(peer.isEncrypted());
+
+        el.removePeer(0);
+        try std.testing.expectEqual(PeerState.free, el.peers[0].state);
+        try std.testing.expect(el.peers[0].crypto == null);
+        try std.testing.expect(!el.peers[0].isEncrypted());
+        try std.testing.expectEqual(@as(u16, 0), el.peer_count);
+    }
+}
+
+test "quarantined peer frees crypto when its last completion drains" {
+    const SimIO = @import("sim_io.zig").SimIO;
+    const EL = EventLoopOf(SimIO);
+    const Rc4 = @import("../crypto/rc4.zig").Rc4;
+    const allocator = std.testing.allocator;
+    const key: [20]u8 = @splat(0x24);
+    const crypto_state: mse.PeerCrypto = .{
+        .encrypt = Rc4.initDiscardBep6(&key),
+        .decrypt = Rc4.initDiscardBep6(&key),
+        .crypto_method = mse.crypto_rc4,
+    };
+
+    var el = try EL.initBareWithIO(allocator, try SimIO.init(allocator, .{ .socket_capacity = 4 }), 0);
+    defer el.deinit();
+    const info_hash: [20]u8 = @splat(0xAC);
+    const tid = try el.addTorrentContext(.{ .shared_fds = &.{}, .info_hash = info_hash, .peer_id = @splat(0xCD) });
+    const fds = try el.io.createSocketpair();
+    const slot = try el.addInboundPeer(tid, fds[0], net.Address.initIp4(.{ 10, 0, 0, 2 }, 6881));
+    try el.peers[slot].installCrypto(allocator, crypto_state);
+    try std.testing.expect(el.peers[slot].crypto != null);
+
+    el.removePeer(slot);
+    try std.testing.expectEqual(PeerState.disconnecting, el.peers[slot].state);
+    var ticks: usize = 0;
+    while (el.peers[slot].state != .free) : (ticks += 1) {
+        try std.testing.expect(ticks < 16);
+        try el.tick();
+    }
+    try std.testing.expect(el.peers[slot].crypto == null);
+    try std.testing.expectEqual(@as(u16, 0), el.peer_count);
+}
+
+test "event loop teardown frees live peer crypto state" {
+    const SimIO = @import("sim_io.zig").SimIO;
+    const EL = EventLoopOf(SimIO);
+    const Rc4 = @import("../crypto/rc4.zig").Rc4;
+    const allocator = std.testing.allocator;
+    const key: [20]u8 = @splat(0x77);
+    const crypto_state: mse.PeerCrypto = .{
+        .encrypt = Rc4.initDiscardBep6(&key),
+        .decrypt = Rc4.initDiscardBep6(&key),
+        .crypto_method = mse.crypto_rc4,
+    };
+
+    var el = try EL.initBareWithIO(allocator, try SimIO.init(allocator, .{ .socket_capacity = 4 }), 0);
+    const tid = try el.addTorrentContext(.{ .shared_fds = &.{}, .info_hash = @splat(0xAD), .peer_id = @splat(0xCE) });
+    const fds = try el.io.createSocketpair();
+    const slot = try el.addInboundPeer(tid, fds[0], net.Address.initIp4(.{ 10, 0, 0, 3 }, 6881));
+    try el.peers[slot].installCrypto(allocator, crypto_state);
+    try std.testing.expect(el.peers[slot].crypto != null);
+    el.deinit();
 }

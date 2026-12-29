@@ -399,13 +399,13 @@ fn runSimultaneousFaults(seed: u64, knobs: FaultKnobs) !RunResult {
     }
 
     // The EL signals success by clearing peer.mse_initiator /
-    // peer.mse_responder and setting peer.crypto. Inspect the slot.
+    // peer.mse_responder and installing peer.crypto. Inspect the slot.
     const out_peer_slot = &el.peers[out_slot];
     const in_peer_slot = &el.peers[in_slot];
     const out_completed = out_peer_slot.mse_initiator == null and
-        out_peer_slot.crypto.crypto_method == mse.crypto_rc4;
+        out_peer_slot.crypto != null and out_peer_slot.crypto.?.crypto_method == mse.crypto_rc4;
     const in_completed = in_peer_slot.mse_responder == null and
-        in_peer_slot.crypto.crypto_method == mse.crypto_rc4;
+        in_peer_slot.crypto != null and in_peer_slot.crypto.?.crypto_method == mse.crypto_rc4;
 
     return .{
         .out_outcome = out_driver.outcome,
@@ -547,7 +547,8 @@ test "MSE removePeer during in-flight handshake — does not crash or corrupt ne
 
         try testing.expectEqual(PeerMseDriver.Outcome.complete, in_driver.outcome);
         try testing.expect(el.peers[in_slot].mse_responder == null);
-        try testing.expectEqual(mse.crypto_rc4, el.peers[in_slot].crypto.crypto_method);
+        try testing.expect(el.peers[in_slot].crypto != null);
+        try testing.expectEqual(mse.crypto_rc4, el.peers[in_slot].crypto.?.crypto_method);
     }
 }
 
@@ -626,7 +627,8 @@ test "MSE removePeer with delayed close CQE quarantines slot until stale recv dr
     try testing.expectEqual(varuna.io.event_loop.PeerState.free, el.peers[out_slot].state);
     try testing.expectEqual(PeerMseDriver.Outcome.complete, in_driver.outcome);
     try testing.expect(el.peers[in_slot].mse_responder == null);
-    try testing.expectEqual(mse.crypto_rc4, el.peers[in_slot].crypto.crypto_method);
+    try testing.expect(el.peers[in_slot].crypto != null);
+    try testing.expectEqual(mse.crypto_rc4, el.peers[in_slot].crypto.?.crypto_method);
 }
 
 test "MSE handshake under recv-error injection (8 seeds × 0.05 fault prob)" {

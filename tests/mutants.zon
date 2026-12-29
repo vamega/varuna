@@ -1194,7 +1194,7 @@
     .{
         .name = "mse-forced-rejects-inbound",
         .file = "src/io/peer_steps.zig",
-        .old = "if (peer.state == .inbound_handshake_recv and !peer.crypto.isEncrypted() and self.encryption_mode != .disabled) {",
+        .old = "if (peer.state == .inbound_handshake_recv and !peer.isEncrypted() and self.encryption_mode != .disabled) {",
         .new = "if (peer.state == .inbound_handshake_recv and self.encryption_mode != .disabled) {",
     },
     .{
@@ -2238,7 +2238,7 @@
     .{
         .name = "encrypted-handshake-read-as-plaintext",
         .file = "src/io/peer_steps.zig",
-        .old = "if (peer.state == .inbound_handshake_recv and !peer.crypto.isEncrypted() and self.encryption_mode != .disabled) {",
+        .old = "if (peer.state == .inbound_handshake_recv and !peer.isEncrypted() and self.encryption_mode != .disabled) {",
         .new = "if (false) {",
     },
     .{
@@ -5852,5 +5852,29 @@
         .file = "src/io/buffer_pools.zig",
         .old = "        const rel: usize = @intCast(offset - self.piece_base);",
         .new = "        const rel: usize = @intCast(offset);",
+    },
+    .{
+        .name = "peer-crypto-oom-continues-plaintext",
+        .file = "src/io/peer_handler.zig",
+        .old = "                        log.debug(\"MSE crypto allocation failed, disconnecting\", .{ .slot = slot });\n                        self.removePeer(slot);\n                        return;",
+        .new = "                        log.debug(\"MSE crypto allocation failed, disconnecting\", .{ .slot = slot });",
+    },
+    .{
+        .name = "peer-crypto-oom-continues-plaintext",
+        .file = "src/io/utp_handler.zig",
+        .old = "                    log.debug(\"uTP MSE crypto allocation failed, disconnecting\", .{ .slot = peer_slot });\n                    self.removePeer(peer_slot);\n                    return;",
+        .new = "                    log.debug(\"uTP MSE crypto allocation failed, disconnecting\", .{ .slot = peer_slot });",
+    },
+    .{
+        .name = "peer-crypto-fallback-keeps-cipher",
+        .file = "src/io/peer_handler.zig",
+        .old = "    peer.clearCrypto(self.allocator);\n",
+        .new = "",
+    },
+    .{
+        .name = "peer-crypto-fallback-keeps-cipher",
+        .file = "src/io/utp_handler.zig",
+        .old = "    peer.clearCrypto(self.allocator);\n",
+        .new = "",
     },
 }

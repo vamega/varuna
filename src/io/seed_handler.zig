@@ -915,7 +915,7 @@ pub fn flushQueuedResponses(self: anytype) void {
         // uTP peers: route through the uTP byte stream instead of io_uring send.
         const sent = if (peer.transport == .utp)
             submitUtpPieceBatch(self, current_slot, batch)
-        else if ((!peer.crypto.isEncrypted() and submitPlaintextPieceBatch(self, current_slot, batch)) or
+        else if ((!peer.isEncrypted() and submitPlaintextPieceBatch(self, current_slot, batch)) or
             submitCopiedPieceBatch(self, current_slot, batch))
             batch.len
         else
@@ -956,7 +956,7 @@ pub fn sendPieceBlock(self: anytype, slot: u16, piece_index: u32, block_offset: 
     if (peer.transport == .utp) {
         submitted = submitUtpPieceBatch(self, slot, batch[0..]) == 1;
     } else {
-        if (!peer.crypto.isEncrypted()) {
+        if (!peer.isEncrypted()) {
             submitted = submitPlaintextPieceBatch(self, slot, batch[0..]);
         }
         if (!submitted) {

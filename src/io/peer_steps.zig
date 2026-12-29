@@ -43,7 +43,7 @@ pub fn receiveMore(self: anytype, slot: u16) void {
 pub fn received(self: anytype, slot: u16, n: usize) void {
     const peer = &self.peers[slot];
     const bytes = receiveRoom(peer)[0..n];
-    if (peer.state == .inbound_handshake_recv and !peer.crypto.isEncrypted() and self.encryption_mode != .disabled) {
+    if (peer.state == .inbound_handshake_recv and !peer.isEncrypted() and self.encryption_mode != .disabled) {
         const total = peer.handshake_offset + n;
         switch (mse.classifyFirstBytes(peer.handshake_buf[0..total])) {
             // The responder takes over the bytes that are here.
@@ -59,7 +59,7 @@ pub fn received(self: anytype, slot: u16, n: usize) void {
             },
         }
     }
-    peer.crypto.decryptBuf(bytes);
+    peer.decryptBuf(bytes);
 
     switch (peer.state) {
         .handshake_recv => {
@@ -228,7 +228,7 @@ fn sendHandshake(self: anytype, slot: u16, hash: [20]u8, state: PeerState) void 
     peer.state = state;
     const result = switch (peer.transport) {
         .tcp => peer_handler.submitUntrackedSend(self, slot, blk: {
-            peer.crypto.encryptBuf(buf);
+            peer.encryptBuf(buf);
             break :blk buf;
         }),
         .utp => utp_handler.utpSendData(self, slot, buf), // encrypts it
