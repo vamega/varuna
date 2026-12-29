@@ -27,6 +27,13 @@ pub const NodeStatus = enum {
     bad,
 };
 
+/// True when `a` sorts before `b` for `findClosest`: non-bad nodes before
+/// bad ones, then smaller XOR distance to `target`.
+fn nodeIsBetter(target: NodeId, a: *const NodeInfo, b: *const NodeInfo) bool {
+    if (a.isBad() != b.isBad()) return b.isBad();
+    return node_id.isCloser(target, a.id, b.id);
+}
+
 /// Classify a node's status per BEP 5 section 2.
 pub fn classifyNode(n: *const NodeInfo, now: i64) NodeStatus {
     if (n.isBad()) return .bad;
@@ -164,12 +171,48 @@ pub const RoutingTable = struct {
     /// Returns nodes sorted by XOR distance to target. Bad nodes come last:
     /// after a time without a network all are bad, and are worth a try.
     pub fn findClosest(self: *const RoutingTable, target: NodeId, count: u8, buf: []NodeInfo) u8 {
-        // Collect candidate nodes from all buckets
-        var candidates_buf: [160 * K]NodeInfo = undefined;
+        const requested: usize = @min(@as(usize, count), buf.len);
+        if (requested == 0) return 0;
+        if (requested > K) {
+            return @call(.never_inline, findClosestLarge, .{ self, target, requested, buf });
+        }
+
+        // Hot path: keep only the best `requested` pointers. Most production
+        // callers request K or fewer nodes, so this avoids both the 184 KiB
+        // stack buffer and sorting the whole table.
+        var top: [K]*const NodeInfo = undefined;
+        var found: usize = 0;
+
+        for (&self.buckets) |*bucket| {
+            for (bucket.getNodes()) |*n| {
+                if (found == requested and !nodeIsBetter(target, n, top[found - 1])) {
+                    continue;
+                }
+
+                const start = @min(found, requested - 1);
+                var pos = start;
+                while (pos > 0 and nodeIsBetter(target, n, top[pos - 1])) : (pos -= 1) {}
+                var j = start;
+                while (j > pos) : (j -= 1) {
+                    top[j] = top[j - 1];
+                }
+                top[pos] = n;
+                if (found < requested) found += 1;
+            }
+        }
+
+        for (0..found) |i| buf[i] = top[i].*;
+        return @intCast(found);
+    }
+
+    noinline fn findClosestLarge(self: *const RoutingTable, target: NodeId, requested: usize, buf: []NodeInfo) u8 {
+        // Fallback for callers asking for more than K nodes. Keep pointers so
+        // the stack buffer stays small and only copy the winning records.
+        var candidates_buf: [160 * K]*const NodeInfo = undefined;
         var candidate_count: usize = 0;
 
         for (&self.buckets) |*bucket| {
-            for (bucket.getNodes()) |n| {
+            for (bucket.getNodes()) |*n| {
                 if (candidate_count < candidates_buf.len) {
                     candidates_buf[candidate_count] = n;
                     candidate_count += 1;
@@ -177,20 +220,16 @@ pub const RoutingTable = struct {
             }
         }
 
-        // Sort by distance to target
         const candidates = candidates_buf[0..candidate_count];
-        std.mem.sort(NodeInfo, candidates, target, struct {
-            fn lessThan(ctx: NodeId, a: NodeInfo, b: NodeInfo) bool {
-                if (a.isBad() != b.isBad()) return b.isBad();
-                return node_id.isCloser(ctx, a.id, b.id);
+        std.mem.sort(*const NodeInfo, candidates, target, struct {
+            fn lessThan(ctx: NodeId, a: *const NodeInfo, b: *const NodeInfo) bool {
+                return nodeIsBetter(ctx, a, b);
             }
         }.lessThan);
 
-        // Return up to count nodes
-        const requested: usize = @min(@as(usize, count), buf.len);
         const actual_count_usize = @min(requested, candidate_count);
         const actual_count: u8 = @intCast(actual_count_usize);
-        @memcpy(buf[0..actual_count], candidates[0..actual_count]);
+        for (0..actual_count) |i| buf[i] = candidates[i].*;
         return actual_count;
     }
 
@@ -526,4 +565,176 @@ test "times at the ends of their range do not overflow" {
     _ = table.addNode(node, node.last_seen);
     try std.testing.expectEqual(.good, classifyNode(&node, -now));
     try std.testing.expectEqual(null, table.needsRefresh(-now));
+}
+
+/// Original full-table sort implementation kept as the oracle for findClosest.
+fn findClosestReference(table: *const RoutingTable, target: NodeId, count: u8, buf: []NodeInfo) u8 {
+    var candidates_buf: [160 * K]NodeInfo = undefined;
+    var candidate_count: usize = 0;
+
+    for (&table.buckets) |*bucket| {
+        for (bucket.getNodes()) |n| {
+            if (candidate_count < candidates_buf.len) {
+                candidates_buf[candidate_count] = n;
+                candidate_count += 1;
+            }
+        }
+    }
+
+    const candidates = candidates_buf[0..candidate_count];
+    std.mem.sort(NodeInfo, candidates, target, struct {
+        fn lessThan(ctx: NodeId, a: NodeInfo, b: NodeInfo) bool {
+            if (a.isBad() != b.isBad()) return b.isBad();
+            return node_id.isCloser(ctx, a.id, b.id);
+        }
+    }.lessThan);
+
+    const requested: usize = @min(@as(usize, count), buf.len);
+    const actual_count_usize = @min(requested, candidate_count);
+    const actual_count: u8 = @intCast(actual_count_usize);
+    @memcpy(buf[0..actual_count], candidates[0..actual_count]);
+    return actual_count;
+}
+
+fn buildTestTable(
+    allocator: std.mem.Allocator,
+    rng: *Random,
+    desired_nodes: usize,
+    bad_percent: u8,
+) !*RoutingTable {
+    std.debug.assert(desired_nodes <= 160 * K);
+    const table = try allocator.create(RoutingTable);
+    errdefer allocator.destroy(table);
+
+    const own_id = node_id.generateRandom(rng);
+    table.* = RoutingTable.init(own_id);
+    const now: i64 = 1_000_000;
+
+    var added: usize = 0;
+    var bucket_index: usize = 160;
+    while (bucket_index > 0 and added < desired_nodes) {
+        bucket_index -= 1;
+        // Buckets 0..K-1 only contain 2^bucket distinct IDs.
+        const capacity: usize = if (bucket_index < K)
+            @min(K, @as(usize, 1) << @intCast(bucket_index))
+        else
+            K;
+        var in_bucket: usize = 0;
+        while (in_bucket < capacity and added < desired_nodes) {
+            var attempts: usize = 0;
+            while (attempts < 1024) : (attempts += 1) {
+                const id = node_id.randomIdInBucket(rng, own_id, @intCast(bucket_index));
+                const is_bad = if (bad_percent == 0)
+                    false
+                else if (bad_percent >= 100)
+                    true
+                else
+                    rng.uintLessThan(u8, 100) < bad_percent;
+                const result = table.addNode(.{
+                    .id = id,
+                    .address = net.Address.initIp4(.{ 10, 0, 0, @intCast((added % 250) + 1) }, 6881),
+                    .last_seen = now,
+                    .ever_responded = !is_bad,
+                    .failed_queries = if (is_bad) 2 else 0,
+                }, now);
+                if (result == .added) {
+                    added += 1;
+                    in_bucket += 1;
+                    break;
+                }
+            }
+            if (attempts == 1024) return error.TestUnexpectedResult;
+        }
+    }
+    return table;
+}
+
+fn expectSameNodes(expected: []const NodeInfo, actual: []const NodeInfo) !void {
+    try std.testing.expectEqual(expected.len, actual.len);
+    for (expected, actual) |e, a| {
+        try std.testing.expectEqual(e.id, a.id);
+        try std.testing.expectEqual(e.last_seen, a.last_seen);
+        try std.testing.expectEqual(e.ever_responded, a.ever_responded);
+        try std.testing.expectEqual(e.failed_queries, a.failed_queries);
+        try std.testing.expectEqual(e.address.in.sa.addr, a.address.in.sa.addr);
+        try std.testing.expectEqual(e.address.getPort(), a.address.getPort());
+    }
+}
+
+test "findClosest matches full-sort reference across table shapes" {
+    const allocator = std.testing.allocator;
+    const seeds = [_]u64{ 0x501, 0x502 };
+    const sizes = [_]usize{ 0, 1, 8, 64, 256, 1024, 1263 };
+    const bad_percents = [_]u8{ 0, 50, 100 };
+    const counts = [_]u8{ 0, 1, 3, 8, 9, 16, 64, 255 };
+
+    for (seeds) |seed| {
+        var rng = Random.simRandom(seed);
+        for (sizes) |size| {
+            for (bad_percents) |bad_percent| {
+                const table = try buildTestTable(allocator, &rng, size, bad_percent);
+                defer allocator.destroy(table);
+                try std.testing.expectEqual(size, table.nodeCount());
+
+                var targets: [5]NodeId = undefined;
+                var target_count: usize = 0;
+                targets[target_count] = @as(NodeId, @splat(0));
+                target_count += 1;
+                targets[target_count] = table.own_id;
+                target_count += 1;
+                targets[target_count] = node_id.generateRandom(&rng);
+                target_count += 1;
+                targets[target_count] = node_id.randomIdInBucket(&rng, table.own_id, 159);
+                target_count += 1;
+                find_node: for (&table.buckets) |*bucket| {
+                    const nodes = bucket.getNodes();
+                    if (nodes.len > 0) {
+                        targets[target_count] = nodes[0].id;
+                        target_count += 1;
+                        break :find_node;
+                    }
+                }
+
+                for (targets[0..target_count]) |target| {
+                    for (counts) |count| {
+                        var actual_buf: [255]NodeInfo = undefined;
+                        var expected_buf: [255]NodeInfo = undefined;
+                        const actual_count = table.findClosest(target, count, &actual_buf);
+                        const expected_count = findClosestReference(table, target, count, &expected_buf);
+                        try std.testing.expectEqual(expected_count, actual_count);
+                        try expectSameNodes(expected_buf[0..expected_count], actual_buf[0..actual_count]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "findClosest clamps to buffer length and handles empty buffers" {
+    const allocator = std.testing.allocator;
+    var rng = Random.simRandom(0x504);
+    const table = try buildTestTable(allocator, &rng, 64, 50);
+    defer allocator.destroy(table);
+    const target = node_id.generateRandom(&rng);
+
+    // Empty output buffer clamps count to zero.
+    var empty: [0]NodeInfo = undefined;
+    try std.testing.expectEqual(@as(u8, 0), table.findClosest(target, 8, &empty));
+    try std.testing.expectEqual(@as(u8, 0), table.findClosest(target, 0, &empty));
+
+    // Buffer smaller than count clamps to buffer length.
+    var small: [3]NodeInfo = undefined;
+    try std.testing.expectEqual(@as(u8, 3), table.findClosest(target, 64, &small));
+    var expected: [3]NodeInfo = undefined;
+    try std.testing.expectEqual(@as(u8, 3), findClosestReference(table, target, 3, &expected));
+    try expectSameNodes(&expected, &small);
+
+    // Entries past the provided slice are not touched.
+    var padded: [4]NodeInfo = undefined;
+    padded[3] = .{
+        .id = @splat(0xAA),
+        .address = net.Address.initIp4(.{ 10, 0, 0, 1 }, 1),
+    };
+    try std.testing.expectEqual(@as(u8, 3), table.findClosest(target, 64, padded[0..3]));
+    try std.testing.expectEqual(@as(u8, 0xAA), padded[3].id[0]);
 }
