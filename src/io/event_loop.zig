@@ -2937,6 +2937,12 @@ pub fn EventLoopOf(comptime IO: type) type {
 
             self.pumpLogs();
 
+            // Send what the passes above queued before the ring blocks. A
+            // completed hash check (skip_checking) or a waiting request that
+            // got upload tokens has its blocks in `queued_responses`; without
+            // this they would wait the whole idle timeout before leaving.
+            seed_handler.flushQueuedResponses(self);
+
             // Block on the io_interface ring — every active op type lives
             // there (peer recv/send/connect/socket, accept, disk r/w,
             // timer, signal poll, HTTP/RPC/metadata/uTP/UDP tracker).

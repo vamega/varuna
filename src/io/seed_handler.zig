@@ -1040,6 +1040,215 @@ test "the last block of a v2 file is served with its padding" {
     try std.testing.expect(std.mem.allEqual(u8, block[5..], 0));
 }
 
+const TestSimIO = @import("sim_io.zig").SimIO;
+
+/// Emulates a blocking `io.tick(1)` in SimIO: when nothing is due now, the
+/// wait lasts until the earliest pending completion is due. Only the first
+/// tick of an EventLoop pass is such a wait.
+const BlockingWait = struct {
+    armed: bool = true,
+
+    fn beforeTick(io: *TestSimIO, context: ?*anyopaque) void {
+        const self: *BlockingWait = @ptrCast(@alignCast(context.?));
+        if (!self.armed) return;
+        self.armed = false;
+        var earliest: ?u64 = null;
+        for (io.pending[0..io.pending_len]) |entry| {
+            if (earliest == null or entry.deadline_ns < earliest.?) earliest = entry.deadline_ns;
+        }
+        const deadline = earliest orelse return;
+        if (deadline > io.now_ns) io.now_ns = deadline;
+    }
+};
+
+/// Takes what the far side of a socketpair has received without advancing
+/// simulated time.
+fn readSocketBytes(el: anytype, fd: posix.fd_t, out: []u8) !usize {
+    const io_interface = @import("io_interface.zig");
+    const Reader = struct {
+        completion: io_interface.Completion = .{},
+        got: usize = 0,
+
+        fn done(context: ?*anyopaque, _: *io_interface.Completion, result: io_interface.Result) io_interface.CallbackAction {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.got = result.recv catch 0;
+            return .disarm;
+        }
+    };
+    var reader: Reader = .{};
+    try el.io.recv(.{ .fd = fd, .buf = out }, &reader.completion, &reader, Reader.done);
+    try el.io.tick(0);
+    return reader.got;
+}
+
+test "a completed skip_checking check sends its block before the loop waits" {
+    const SimEventLoop = @import("event_loop.zig").EventLoopOf(TestSimIO);
+    const net = @import("net_compat");
+    const Session = @import("../torrent/session.zig").Session;
+    const Bitfield = @import("../bitfield.zig").Bitfield;
+    const UncheckedPieces = @import("unchecked_pieces.zig").UncheckedPieces;
+    const allocator = std.testing.allocator;
+    const root = @import("../torrent/merkle.zig").pieceHash("hello", 1);
+
+    const metainfo = try std.mem.concat(allocator, u8, &.{
+        "d4:infod9:file treed1:ad0:d6:lengthi5e11:pieces root32:", &root,
+        "eee12:meta versioni2e4:name1:a12:piece lengthi32768eee",
+    });
+    defer allocator.free(metainfo);
+    const session = try Session.load(allocator, metainfo, "/tmp");
+    defer session.deinit(allocator);
+    var complete = try Bitfield.init(allocator, 1);
+    defer complete.deinit(allocator);
+    try complete.set(0);
+    var unchecked: UncheckedPieces = .{ .pieces = try Bitfield.init(allocator, 1) };
+    defer unchecked.pieces.deinit(allocator);
+    try unchecked.pieces.set(0);
+
+    var el = SimEventLoop.initBareWithIO(allocator, try TestSimIO.init(allocator, .{
+        .socket_capacity = 4,
+        .hostility = .none,
+    }), 0) catch |err|
+        return if (err == error.SystemResources) error.SkipZigTest else err;
+    defer el.deinit();
+    el.clock = @import("event_loop.zig").Clock.simAtSecs(1000);
+    el.encryption_mode = .disabled;
+    el.hasher = try Hasher.simInit(allocator, 0);
+    try el.io.setFileBytes(50, "hello");
+    const torrent_id = try el.addTorrentContext(.{
+        .session = &session,
+        .shared_fds = &.{50},
+        .complete_pieces = &complete,
+        .unchecked = &unchecked,
+        .info_hash = session.metainfo.info_hash,
+        .peer_id = @splat('p'),
+    });
+    const pair = try el.io.createSocketpair();
+    defer el.io.closeSocket(pair[1]);
+    el.peers[0] = .{
+        .fd = pair[0],
+        .state = .active_recv_header,
+        .torrent_id = torrent_id,
+        .address = net.Address.initIp4(.{ 127, 0, 0, 1 }, 6881),
+    };
+    el.peer_count = 1;
+    el.markActivePeer(0);
+    el.attachPeerToTorrent(torrent_id, 0);
+    el.peer_times[0].last_activity = el.clock.now();
+
+    // The request reads the piece, and the check of the unchecked piece is
+    // submitted to the hasher. Its result waits for processHashResults.
+    var request: [12]u8 = @splat(0);
+    std.mem.writeInt(u32, request[8..12], 5, .big);
+    servePieceRequest(&el, 0, &request);
+    for (0..4) |_| {
+        if (el.hasher.?.hasPendingWork()) break;
+        try el.io.tick(1);
+    }
+    try std.testing.expect(el.hasher.?.hasPendingWork());
+    try std.testing.expectEqual(@as(usize, 0), el.queued_responses.items.len);
+
+    try el.submitTimeout(100 * std.time.ns_per_ms);
+    var wait: BlockingWait = .{};
+    el.io.pre_tick_hook = BlockingWait.beforeTick;
+    el.io.pre_tick_ctx = &wait;
+    try el.tick();
+    el.io.pre_tick_hook = null;
+    el.io.pre_tick_ctx = null;
+
+    // The timeout was not what answered the peer.
+    try std.testing.expectEqual(@as(u64, 0), el.io.now());
+    try std.testing.expectEqual(@as(usize, 0), el.queued_responses.items.len);
+    try std.testing.expect(unchecked.pieces.has(0) == false);
+    var received: [64]u8 = undefined;
+    const got = try readSocketBytes(&el, pair[1], &received);
+    try std.testing.expectEqual(@as(usize, 18), got);
+    try std.testing.expectEqual(@as(u8, 7), received[4]);
+    try std.testing.expectEqualStrings("hello", received[13..18]);
+}
+
+test "a waiting request released by tokens sends its block before the loop waits" {
+    const SimEventLoop = @import("event_loop.zig").EventLoopOf(TestSimIO);
+    const net = @import("net_compat");
+    const Session = @import("../torrent/session.zig").Session;
+    const Bitfield = @import("../bitfield.zig").Bitfield;
+    const allocator = std.testing.allocator;
+    const block_len: u32 = 16 * 1024;
+
+    const metainfo = "d4:infod6:lengthi16384e4:name1:a12:piece lengthi16384e6:pieces20:" ++
+        @as([20]u8, @splat('h')) ++ "ee";
+    const session = try Session.load(allocator, metainfo, "/tmp");
+    defer session.deinit(allocator);
+    var complete = try Bitfield.init(allocator, 1);
+    defer complete.deinit(allocator);
+    try complete.set(0);
+
+    var el = SimEventLoop.initBareWithIO(allocator, try TestSimIO.init(allocator, .{
+        .socket_capacity = 4,
+        .hostility = .none,
+    }), 0) catch |err|
+        return if (err == error.SystemResources) error.SkipZigTest else err;
+    defer el.deinit();
+    el.clock = @import("event_loop.zig").Clock.simAtSecs(1000);
+    el.encryption_mode = .disabled;
+    const file_bytes = try allocator.alloc(u8, block_len);
+    defer allocator.free(file_bytes);
+    @memset(file_bytes, 'a');
+    try el.io.setFileBytes(50, file_bytes);
+    const torrent_id = try el.addTorrentContext(.{
+        .session = &session,
+        .shared_fds = &.{50},
+        .complete_pieces = &complete,
+        .info_hash = session.metainfo.info_hash,
+        .peer_id = @splat('p'),
+    });
+    const pair = try el.io.createSocketpair();
+    defer el.io.closeSocket(pair[1]);
+    el.peers[0] = .{
+        .fd = pair[0],
+        .state = .active_recv_header,
+        .torrent_id = torrent_id,
+        .address = net.Address.initIp4(.{ 127, 0, 0, 1 }, 6881),
+    };
+    el.peer_count = 1;
+    el.markActivePeer(0);
+    el.attachPeerToTorrent(torrent_id, 0);
+    el.peer_times[0].last_activity = el.clock.now();
+
+    const cached = try el.createPieceBuffer(block_len);
+    @memset(cached.buf, 'a');
+    el.seed_cache.put(&el, .{ .torrent_id = torrent_id, .piece_index = 0 }, cached);
+
+    // No upload tokens now; the request waits for them.
+    el.setTorrentUlLimit(torrent_id, block_len);
+    el.spend(torrent_id, .upload, block_len);
+    try std.testing.expectEqual(@as(u64, 0), el.allowance(torrent_id, .upload));
+    var request: [12]u8 = @splat(0);
+    std.mem.writeInt(u32, request[8..12], block_len, .big);
+    servePieceRequest(&el, 0, &request);
+    try std.testing.expectEqual(@as(usize, 1), el.peers[0].waiting_requests.items.len);
+    try std.testing.expectEqual(@as(usize, 0), el.queued_responses.items.len);
+
+    // One second earns the tokens of the 16 KiB block.
+    el.clock.advanceSecs(1);
+    try el.submitTimeout(100 * std.time.ns_per_ms);
+    var wait: BlockingWait = .{};
+    el.io.pre_tick_hook = BlockingWait.beforeTick;
+    el.io.pre_tick_ctx = &wait;
+    try el.tick();
+    el.io.pre_tick_hook = null;
+    el.io.pre_tick_ctx = null;
+
+    try std.testing.expectEqual(@as(u64, 0), el.io.now());
+    try std.testing.expectEqual(@as(usize, 0), el.peers[0].waiting_requests.items.len);
+    try std.testing.expectEqual(@as(usize, 0), el.queued_responses.items.len);
+    const received = try allocator.alloc(u8, 13 + block_len);
+    defer allocator.free(received);
+    const got = try readSocketBytes(&el, pair[1], received);
+    try std.testing.expectEqual(@as(usize, 13 + block_len), got);
+    try std.testing.expectEqual(@as(u8, 7), received[4]);
+    try std.testing.expect(std.mem.allEqual(u8, received[13..], 'a'));
+}
+
 test "upload waits for the last send reference to release its buffer" {
     var el = try EventLoop.initBare(std.testing.allocator, 0);
     defer el.deinit();

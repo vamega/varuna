@@ -5787,4 +5787,10 @@
         .old = "                    const slot = self.index.getPtr(moved_key) orelse unreachable;\n                    slot.* = @intCast(evict_idx);",
         .new = "                    const slot = self.index.getPtr(moved_key) orelse unreachable;\n                    _ = slot;",
     },
+    .{
+        .name = "seed-queued-response-waits-for-idle-timeout",
+        .file = "src/io/event_loop.zig",
+        .old = "            seed_handler.flushQueuedResponses(self);\n\n            // Block on the io_interface ring",
+        .new = "            // Block on the io_interface ring",
+    },
 }
