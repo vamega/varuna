@@ -951,6 +951,7 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
             self: *Self,
             scheduler: *disk_scheduler.Scheduler,
             file_index: usize,
+            bytes: u64,
             now_ms: i64,
             set: *disk_scheduler.ChargeSet,
         ) !void {
@@ -960,6 +961,7 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
                 .domain = id,
                 .generation = scheduler.domains[id].generation,
                 .spans = 1,
+                .bytes = @intCast(@min(bytes, std.math.maxInt(usize))),
             });
         }
 
@@ -987,13 +989,53 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
                         const lo = @max(piece_start, file.torrent_offset);
                         const hi = @min(piece_end, file.torrent_offset + file.length);
                         if (lo >= hi) continue;
-                        try self.addFileCharge(scheduler, idx, now_ms, set);
+                        try self.addFileCharge(scheduler, idx, hi - lo, now_ms, set);
                     }
                     return;
                 },
                 else => return err,
             };
-            for (mapped) |span| try self.addFileCharge(scheduler, span.file_index, now_ms, set);
+            for (mapped) |span| try self.addFileCharge(scheduler, span.file_index, span.length, now_ms, set);
+        }
+
+        /// Global recheck isolation: when other domains are active, cap any
+        /// single domain at half the shared budget, and never let a slow
+        /// rotational/mixed-pool domain consume the 12.5% reserve that keeps
+        /// immediate headroom for fast domains.
+        fn recheckReserveAllows(
+            _: *const Self,
+            scheduler: *const disk_scheduler.Scheduler,
+            budget: *const Budget,
+            charges: *const disk_scheduler.ChargeSet,
+        ) bool {
+            if (charges.isEmpty()) return true;
+            const active_domains = scheduler.activeDomainCount();
+            const total_reads = charges.totalSpans();
+            const total_bytes: u64 = @intCast(@min(charges.totalBytes(), std.math.maxInt(u64)));
+            const after_reads = budget.reads +| total_reads;
+            const after_bytes = budget.bytes +| total_bytes;
+            const reserve_reads = @max(@as(u32, 1), @as(u32, @intCast((@as(u64, budget.max_reads) * 7) / 8)));
+            const reserve_bytes = @max(
+                @as(u64, 1),
+                (budget.max_bytes / 8) * 7 + ((budget.max_bytes % 8) * 7) / 8,
+            );
+            const half_reads = @max(@as(u32, 1), budget.max_reads / 2);
+            const half_bytes = @max(@as(u64, 1), budget.max_bytes / 2);
+            var i: usize = 0;
+            while (i < charges.count) : (i += 1) {
+                const charge = charges.get(i);
+                if (charge.domain == 0 or charge.domain > disk_scheduler.reserved_domain_count) continue;
+                const d = &scheduler.domains[charge.domain];
+                if (d.backing == null or d.generation != charge.generation) continue;
+                const count = @max(charge.spans, 1);
+                if (active_domains > 1) {
+                    if (d.outstanding[@backingInt(disk_scheduler.Lane.recheck)] +| count > half_reads) return false;
+                    if (d.recheck_bytes +| charge.bytes > half_bytes) return false;
+                }
+                const slow_profile = d.profile == .multi_device_pool or d.profile == .rotational;
+                if (slow_profile and (after_reads > reserve_reads or after_bytes > reserve_bytes)) return false;
+            }
+            return true;
         }
 
         fn releaseCharges(self: *Self, set: *disk_scheduler.ChargeSet) void {
@@ -1042,6 +1084,12 @@ pub fn AsyncRecheckOf(comptime IO: type) type {
                     charges.discard(self.allocator);
                     return false;
                 };
+                if (self.budget) |budget| {
+                    if (!self.recheckReserveAllows(scheduler, budget, &charges)) {
+                        charges.discard(self.allocator);
+                        return false;
+                    }
+                }
                 if (!charges.tryAdmitAll(scheduler, .recheck, now_ms)) {
                     charges.discard(self.allocator);
                     return false;

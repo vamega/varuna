@@ -277,6 +277,7 @@ pub fn MerkleReadJob(comptime EL: type) type {
         sched_domain: disk_scheduler.DomainId = 0,
         sched_generation: u32 = 0,
         sched_spans: u32 = 0,
+        sched_lane: disk_scheduler.Lane = .fast_read,
         /// Scalar physical-operation ticket around one in-flight chunk read.
         physical_sample: disk_scheduler.Sample = .{},
 
@@ -316,7 +317,7 @@ pub fn MerkleReadJob(comptime EL: type) type {
                         .domain = self.sched_domain,
                         .generation = self.sched_generation,
                         .spans = self.sched_spans,
-                    }, .fast_read);
+                    }, self.sched_lane);
                 }
                 self.sched_spans = 0;
             }
@@ -424,7 +425,14 @@ pub fn MerkleReadJob(comptime EL: type) type {
             self.physical_sample = .{};
             if (comptime @hasField(@TypeOf(self.el.*), "disk_scheduler")) {
                 const now_us = loopNowUs(self.el);
-                self.physical_sample = self.el.disk_scheduler.onPhysicalStart(self.sched_domain, .fast_read, now_us);
+                self.physical_sample = self.el.disk_scheduler.onPhysicalStartTracked(
+                    self.sched_domain,
+                    self.sched_lane,
+                    now_us,
+                    self.torrent_id,
+                    self.file_index,
+                    true,
+                );
             }
             self.el.data_files.submit(
                 &self.el.io,
@@ -637,9 +645,10 @@ fn submitJob(self: anytype, tc: *TorrentContext, slot: u16, request: Request, jo
     const new_reader = !cache.hasPendingJob(job);
     var admitted_domain: disk_scheduler.DomainId = 0;
     var admitted_generation: u32 = 0;
+    var admitted_lane: disk_scheduler.Lane = .fast_read;
     // Coalescing onto an already-running reader allocates zero new reader bytes
     // and bypasses admission. New readers are bounded by both count, combined
-    // buffer/hash memory, and per-domain fast-read admission.
+    // buffer/hash memory, and per-domain foreground-read admission.
     if (new_reader) {
         if (self.merkle_readers.items.len >= max_merkle_readers or
             self.merkle_reader_bytes +| sizing.total_bytes > self.merkle_reader_bytes_limit)
@@ -649,10 +658,12 @@ fn submitJob(self: anytype, tc: *TorrentContext, slot: u16, request: Request, jo
         if (comptime @hasField(@TypeOf(self.*), "disk_scheduler")) {
             const now_ms = loopNowMs(self);
             const domain = self.disk_scheduler.resolve(disk_io.deviceForFile(self, tc, job.file_index), now_ms);
-            if (!self.disk_scheduler.tryAdmit(domain, .fast_read, 1, now_ms)) return error.DiskReadDeferred;
+            const lane = self.disk_scheduler.classifyRead(domain, tc.id, job.file_index, now_ms);
+            if (!self.disk_scheduler.tryAdmit(domain, lane, 1, now_ms)) return error.DiskReadDeferred;
             if (domain != 0) {
                 admitted_domain = domain;
                 admitted_generation = self.disk_scheduler.domains[domain].generation;
+                admitted_lane = lane;
             }
         }
     }
@@ -662,7 +673,7 @@ fn submitJob(self: anytype, tc: *TorrentContext, slot: u16, request: Request, jo
                 .domain = admitted_domain,
                 .generation = admitted_generation,
                 .spans = 1,
-            }, .fast_read);
+            }, admitted_lane);
         }
     };
 
@@ -674,7 +685,7 @@ fn submitJob(self: anytype, tc: *TorrentContext, slot: u16, request: Request, jo
                     .domain = admitted_domain,
                     .generation = admitted_generation,
                     .spans = 1,
-                }, .fast_read);
+                }, admitted_lane);
             }
             admitted_domain = 0;
         }
@@ -689,7 +700,7 @@ fn submitJob(self: anytype, tc: *TorrentContext, slot: u16, request: Request, jo
         piece_length,
         job,
         sizing,
-        .{ .domain = admitted_domain, .generation = admitted_generation },
+        .{ .domain = admitted_domain, .generation = admitted_generation, .lane = admitted_lane },
     ) catch |err| {
         if (!rejectCacheJob(self, tc.id, job)) return err;
         // `rejectCacheJob` already sent msg_hash_reject to waiting peers.
@@ -701,7 +712,7 @@ fn submitJob(self: anytype, tc: *TorrentContext, slot: u16, request: Request, jo
                     .domain = admitted_domain,
                     .generation = admitted_generation,
                     .spans = 1,
-                }, .fast_read);
+                }, admitted_lane);
             }
             admitted_domain = 0;
         }
@@ -728,6 +739,7 @@ fn loopNowUs(el: anytype) u64 {
 const ReaderAdmission = struct {
     domain: disk_scheduler.DomainId = 0,
     generation: u32 = 0,
+    lane: disk_scheduler.Lane = .fast_read,
 };
 
 fn createReader(
@@ -772,6 +784,7 @@ fn createReader(
         .sched_domain = admission.domain,
         .sched_generation = admission.generation,
         .sched_spans = if (admission.domain != 0) 1 else 0,
+        .sched_lane = admission.lane,
     };
 
     self.merkle_readers.appendAssumeCapacity(reader);

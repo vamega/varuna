@@ -69,7 +69,13 @@ pub fn DiskOpOf(comptime EL: type) type {
                         self,
                         onTimeout,
                         clock,
-                        .{ .device = self.device, .lane = self.sched_lane },
+                        .{
+                            .device = self.device,
+                            .lane = self.sched_lane,
+                            .torrent_id = self.torrent_id,
+                            .file_index = self.file_index,
+                            .track_file = self.sched_lane == .fast_read or self.sched_lane == .slow_read,
+                        },
                     ),
                     .write => |buf| self.el.data_files.submitWatched(
                         &self.el.io,
@@ -442,6 +448,7 @@ pub fn addSpanCharges(
             .domain = id,
             .generation = el.disk_scheduler.domains[id].generation,
             .spans = 1,
+            .bytes = span.length,
         });
     }
 }

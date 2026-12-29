@@ -107,6 +107,21 @@ pub fn deinit(el: anytype) void {
     }
 }
 
+fn webSeedCanDownload(el: anytype, tc: *const TorrentContext, piece_index: u32, piece_bytes: usize) bool {
+    if (comptime @hasField(@TypeOf(el.*), "disk_scheduler") and @hasField(@TypeOf(el.*), "clock")) {
+        const sess = tc.session orelse return true;
+        if (comptime @hasDecl(@TypeOf(sess.layout), "firstFile") and @hasField(@TypeOf(sess.layout), "files")) {
+            const file_index = sess.layout.firstFile(piece_index);
+            if (file_index >= sess.layout.files.len) return true;
+            const device = disk_io.deviceForFile(el, tc, @intCast(file_index));
+            const now_ms = disk_io.schedulerNowMs(el);
+            const domain = el.disk_scheduler.resolve(device, now_ms);
+            return el.disk_scheduler.canAcceptDownload(domain, piece_bytes, el.download_budget.limit);
+        }
+    }
+    return true;
+}
+
 /// Called each tick from the event loop. Scans torrents for available
 /// web seeds and unclaimed pieces, then submits batched HTTP range requests
 /// covering contiguous runs of pieces (up to web_seed_max_request_bytes).
@@ -145,13 +160,22 @@ pub fn tryAssignWebSeedPieces(el: anytype) void {
             // Claim a contiguous run of pieces up to max_bytes
             const claimed = wsm.claimPiece(pt, now);
             const first_piece = claimed orelse slowPeerPiece(el, torrent_id, pt, wsm, now) orelse break;
+            const first_size = sess.layout.pieceSize(first_piece) catch {
+                releaseRun(el, torrent_id, first_piece, 1);
+                continue;
+            };
+            if (!webSeedCanDownload(el, tc, first_piece, first_size)) {
+                el.download_budget.downstream_deferrals +|= 1;
+                releaseRun(el, torrent_id, first_piece, 1);
+                break;
+            }
 
             const run_start = sess.layout.pieceOffset(first_piece) catch {
                 releaseRun(el, torrent_id, first_piece, 1);
                 continue;
             };
 
-            if ((sess.layout.pieceSize(first_piece) catch 0) > room and
+            if (first_size > room and
                 (el.download_budget.web_reserved != 0 or el.download_budget.downstream() != 0))
             {
                 releaseRun(el, torrent_id, first_piece, 1);
@@ -172,6 +196,10 @@ pub fn tryAssignWebSeedPieces(el: anytype) void {
                 if (run_count > 0) {
                     if (run_count >= jobs) break;
                     if (run_bytes >= max_bytes or size > room -| run_bytes or size > max_run_bytes or file_count >= enough_files) break;
+                    if (!webSeedCanDownload(el, tc, first_piece + run_count, size)) {
+                        el.download_budget.downstream_deferrals +|= 1;
+                        break;
+                    }
                     if (claimed == null or !wsm.seedHas(seed_index, first_piece + run_count) or !pt.claimSpecificPiece(first_piece + run_count)) break;
                 }
                 run_count += 1;

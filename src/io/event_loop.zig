@@ -247,6 +247,8 @@ pub fn EventLoopOf(comptime IO: type) type {
             stale: bool = false,
             /// Logical scheduler charges held until the read is answered/dropped.
             sched_charges: disk_scheduler.ChargeSet = .{},
+            /// Lane chosen at admission, reused for tracking and release.
+            sched_lane: disk_scheduler.Lane = .fast_read,
         };
 
         const ReadFollower = struct {
@@ -1114,7 +1116,7 @@ pub fn EventLoopOf(comptime IO: type) type {
             self.vectored_send_pool.deinit(self.allocator);
             self.small_send_pool.deinit(self.allocator);
             for (self.pending_reads.items) |*pr| {
-                pr.sched_charges.releaseAll(&self.disk_scheduler, .fast_read, self.allocator);
+                pr.sched_charges.releaseAll(&self.disk_scheduler, pr.sched_lane, self.allocator);
                 self.releasePieceBuffer(pr.piece_buffer);
             }
             self.pending_reads.deinit(self.allocator);

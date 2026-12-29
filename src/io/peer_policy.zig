@@ -17,6 +17,7 @@ const seed_handler = @import("seed_handler.zig");
 const have = @import("have.zig");
 const BanList = @import("../net/ban_list.zig").BanList;
 const disk_io = @import("disk_io.zig");
+const disk_scheduler = @import("disk_scheduler.zig");
 const SmartBan = @import("../net/smart_ban.zig").SmartBan;
 const dp_mod = @import("downloading_piece.zig");
 const DownloadingPiece = dp_mod.DownloadingPiece;
@@ -258,6 +259,22 @@ pub fn dropDownloadingPiece(self: anytype, torrent_id: u32, piece_index: u32) vo
     dp_mod.destroyDownloadingPieceFull(self.allocator, dp);
 }
 
+fn downloadDomainForPiece(self: anytype, torrent_id: u32, piece_index: u32) disk_scheduler.DomainId {
+    if (comptime @hasField(@TypeOf(self.*), "disk_scheduler") and @hasField(@TypeOf(self.*), "clock")) {
+        const tc = self.getTorrentContext(torrent_id) orelse return 0;
+        if (comptime @hasField(@TypeOf(tc.*), "shared_fds")) {
+            const sess = tc.session orelse return 0;
+            if (comptime @hasDecl(@TypeOf(sess.layout), "firstFile")) {
+                const file_index = sess.layout.firstFile(piece_index);
+                const device = disk_io.deviceForFile(self, tc, @intCast(file_index));
+                const now_ms = disk_io.schedulerNowMs(self);
+                return self.disk_scheduler.resolve(device, now_ms);
+            }
+        }
+    }
+    return 0;
+}
+
 fn getOrCreateDownloadingPiece(self: anytype, torrent_id: u32, piece_index: u32, piece_size: u32, block_count: u32) !*DownloadingPiece {
     const key = DownloadingPieceKey{ .torrent_id = torrent_id, .piece_index = piece_index };
     if (self.downloading_pieces.get(key)) |existing| return existing;
@@ -266,6 +283,13 @@ fn getOrCreateDownloadingPiece(self: anytype, torrent_id: u32, piece_index: u32,
     if (self.download_budget.downstream() >= self.download_budget.limit) {
         self.download_budget.downstream_deferrals +|= 1;
         return error.DownloadBackpressure;
+    }
+    if (comptime @hasField(@TypeOf(self.*), "disk_scheduler") and @hasField(@TypeOf(self.*), "clock")) {
+        const domain = downloadDomainForPiece(self, torrent_id, piece_index);
+        if (!self.disk_scheduler.canAcceptDownload(domain, piece_size, self.download_budget.limit)) {
+            self.download_budget.downstream_deferrals +|= 1;
+            return error.DownloadBackpressure;
+        }
     }
     // Leave space for seed reads and rechecks even with many partial pieces.
     if (self.verificationRoom() <= 64) {

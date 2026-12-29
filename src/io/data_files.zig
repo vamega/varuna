@@ -15,6 +15,10 @@ const Clock = @import("clock.zig").Clock;
 pub const DiskSchedule = struct {
     device: ?StorageDevice = null,
     lane: disk_scheduler.Lane = .fast_read,
+    /// Foreground read classification identity for per-file history.
+    torrent_id: u32 = 0,
+    file_index: u32 = 0,
+    track_file: bool = false,
 };
 const log = @import("logging").scoped(.data_files);
 const Key = posix.fd_t;
@@ -556,7 +560,17 @@ pub fn Pool(comptime IO: type) type {
                             const now_us = r.clock.?.monotonicUs();
                             const now_ms: i64 = @intCast(now_us / std.time.us_per_ms);
                             const domain = if (watchdog.scheduler) |s| s.resolve(r.sched.device, now_ms) else 0;
-                            const sample: disk_scheduler.Sample = if (watchdog.scheduler) |s| s.onPhysicalStart(domain, r.sched.lane, now_us) else .{};
+                            const sample: disk_scheduler.Sample = if (watchdog.scheduler) |s|
+                                s.onPhysicalStartTracked(
+                                    domain,
+                                    r.sched.lane,
+                                    now_us,
+                                    r.sched.torrent_id,
+                                    r.sched.file_index,
+                                    r.sched.track_file,
+                                )
+                            else
+                                .{};
                             watchdog.watch(
                                 r.watch.?,
                                 r.completion,
@@ -677,7 +691,17 @@ pub fn Pool(comptime IO: type) type {
                         const now_us = clock.monotonicUs();
                         const now_ms: i64 = @intCast(now_us / std.time.us_per_ms);
                         const domain = if (watchdog.scheduler) |s| s.resolve(schedule.device, now_ms) else 0;
-                        const sample: disk_scheduler.Sample = if (watchdog.scheduler) |s| s.onPhysicalStart(domain, schedule.lane, now_us) else .{};
+                        const sample: disk_scheduler.Sample = if (watchdog.scheduler) |s|
+                            s.onPhysicalStartTracked(
+                                domain,
+                                schedule.lane,
+                                now_us,
+                                schedule.torrent_id,
+                                schedule.file_index,
+                                schedule.track_file,
+                            )
+                        else
+                            .{};
                         watchdog.watch(watch, c, ud, cb, timeout_ud, timeout_cb, now_ms, sample);
                         errdefer watchdog.rollbackSubmit(watch);
                         try @field(IO, @tagName(tag))(io, args, c, watch, Watchdog.onTargetDone);

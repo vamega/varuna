@@ -1,10 +1,12 @@
-//! Adaptive per-domain disk scheduler (Phase 1: measurement foundation).
+//! Adaptive per-domain disk scheduler (Phase 2: mixed-tier classification,
+//! slow lane, download admission and global memory isolation).
 //!
 //! This module owns **no** work queue, buffers, or completions. It holds only
-//! fixed scalar counters, timestamps, and bounded delay-controller state (zero
-//! steady-state heap allocations). Existing deferral points decide when to
-//! submit work; the scheduler only answers whether a lane may start now and
-//! records physical service times so per-device windows can adapt.
+//! fixed scalar counters, timestamps, a fixed 256-entry per-file read-history
+//! classifier, and bounded delay-controller state (zero steady-state heap
+//! allocations). Existing deferral points decide when to submit work; the
+//! scheduler only answers whether a lane may start now and records physical
+//! service times so per-device windows can adapt.
 //!
 //! Domains are keyed by `StorageDevice.backing` (not `mount`) so resolved
 //! mergerfs branches get independent windows. Domain `0` is permanently
@@ -55,14 +57,49 @@ pub const Sample = struct {
     lane: Lane = .fast_read,
     started_us: u64 = 0,
     sampled: bool = false,
+    /// Foreground read classification identity for `recordFileLatency`.
+    torrent_id: u32 = 0,
+    file_index: u32 = 0,
+    track_file: bool = false,
 };
 
 /// One logical admission charge against a domain. A piece that spans several
-/// files on the same domain is merged into one `spans` total.
+/// files on the same domain is merged into one `spans` total and `bytes` sum.
 pub const Charge = struct {
     domain: DomainId = 0,
     generation: u32 = 0,
     spans: u32 = 0,
+    bytes: usize = 0,
+};
+
+/// Fixed 4-way set-associative per-file foreground read latency history.
+/// Keyed by `(domain, generation, torrent_id, file_index)`, with no heap
+/// storage. `.multi_device_pool` and `.rotational` domains start on the safe
+/// slow probation lane until proven fast; others start fast.
+pub const ReadHistory = struct {
+    pub const set_count: usize = 64;
+    pub const ways: usize = 4;
+    pub const entry_count: usize = set_count * ways;
+    pub const expiry_ms: i64 = 30_000;
+
+    domain: DomainId = 0,
+    domain_generation: u32 = 0,
+    torrent_id: u32 = 0,
+    file_index: u32 = 0,
+    ewma_us: u32 = 0,
+    samples: u16 = 0,
+    fast_streak: u8 = 0,
+    slow_streak: u8 = 0,
+    ewma_slow_streak: u8 = 0,
+    lane: Lane = .slow_read,
+    last_sample_ms: ?i64 = null,
+    used: bool = false,
+
+    fn expired(self: *const ReadHistory, now_ms: i64) bool {
+        const last = self.last_sample_ms orelse return true;
+        if (now_ms < last) return true;
+        return now_ms - last >= expiry_ms;
+    }
 };
 
 /// Inline capacity for a piece touching up to four distinct domains, with a
@@ -85,6 +122,7 @@ pub const ChargeSet = struct {
         for (self.inline_charges[0..inline_len]) |*existing| {
             if (existing.domain == charge.domain) {
                 existing.spans +|= charge.spans;
+                existing.bytes +|= charge.bytes;
                 return;
             }
         }
@@ -93,6 +131,7 @@ pub const ChargeSet = struct {
             for (extra[0..extra_len]) |*existing| {
                 if (existing.domain == charge.domain) {
                     existing.spans +|= charge.spans;
+                    existing.bytes +|= charge.bytes;
                     return;
                 }
             }
@@ -165,7 +204,7 @@ pub const ChargeSet = struct {
                 const count = @max(charge.spans, 1);
                 if (lane == .write) continue;
                 if (!scheduler.canAdmit(charge.domain, lane, count, now_ms)) {
-                    if (lane == .fast_read) Scheduler.recordDemand(d, now_ms);
+                    Scheduler.recordLaneDemand(d, lane, now_ms);
                     Scheduler.noteDenied(d, lane, count);
                 }
             }
@@ -177,10 +216,19 @@ pub const ChargeSet = struct {
     }
 
     pub fn admitAll(self: *const ChargeSet, scheduler: *Scheduler, lane: Lane, now_ms: i64) void {
-        for (0..self.count) |i| {
-            const charge = self.get(i);
-            scheduler.admitUnconditional(charge.domain, lane, charge.spans, now_ms);
-        }
+        for (0..self.count) |i| scheduler.admitChargeUnconditional(self.get(i), lane, now_ms);
+    }
+
+    pub fn totalBytes(self: *const ChargeSet) usize {
+        var total: usize = 0;
+        for (0..self.count) |i| total +|= self.get(i).bytes;
+        return total;
+    }
+
+    pub fn totalSpans(self: *const ChargeSet) u32 {
+        var total: u32 = 0;
+        for (0..self.count) |i| total +|= @max(self.get(i).spans, 1);
+        return total;
     }
 
     /// Free extra storage without touching scheduler counters (for a set
@@ -404,21 +452,31 @@ pub const StorageDomain = struct {
     cwnd: u16 = 8,
     min_cwnd: u16 = 2,
     max_cwnd: u16 = 128,
+    /// Independent window for classified slow foreground reads so cold
+    /// archive/HDD traffic never collapses the fast/baseline window.
+    slow_cwnd: u16 = 2,
     outstanding: [lane_count]u32 = @splat(0),
     physical: [lane_count]u32 = @splat(0),
     read_delay: DelayController = .{},
+    slow_delay: DelayController = .{},
     last_active_ms: i64 = 0,
     last_foreground_demand_ms: ?i64 = null,
+    last_fast_demand_ms: ?i64 = null,
     last_recheck_grant_ms: ?i64 = null,
     admitted: [lane_count]u64 = @splat(0),
     deferred: [lane_count]u64 = @splat(0),
     peak_physical: u32 = 0,
     zero_us_hits: u64 = 0,
+    /// Live per-lane payload bytes for global memory isolation.
+    write_bytes: usize = 0,
+    recheck_bytes: usize = 0,
+    seed_bytes: usize = 0,
 
     // Internal sampling/backoff state (fixed scalars).
     sample_counter: u32 = 0,
     full_sample_until_us: u64 = 0,
     suppress_growth_until_ms: i64 = 0,
+    suppress_slow_growth_until_ms: i64 = 0,
 
     pub fn initForProfile(self: *StorageDomain, profile: Profile) void {
         const limits = profile.limits();
@@ -429,7 +487,13 @@ pub const StorageDomain = struct {
             .cwnd = limits.cwnd,
             .min_cwnd = limits.min_cwnd,
             .max_cwnd = limits.max_cwnd,
+            .slow_cwnd = @as(u16, @intCast(@min(@as(u32, 2), @max(@as(u32, 1), @as(u32, limits.cwnd) / 4)))),
         };
+    }
+
+    pub fn slowMaxCwnd(self: *const StorageDomain) u16 {
+        const max: u32 = @max(@as(u32, 1), @as(u32, self.cwnd) / 4);
+        return @intCast(@min(max, std.math.maxInt(u16)));
     }
 
     /// Change profile on a live domain without wiping accounting state.
@@ -439,8 +503,10 @@ pub const StorageDomain = struct {
         self.min_cwnd = limits.min_cwnd;
         self.max_cwnd = limits.max_cwnd;
         self.cwnd = std.math.clamp(self.cwnd, self.min_cwnd, self.max_cwnd);
+        self.slow_cwnd = std.math.clamp(self.slow_cwnd, 1, self.slowMaxCwnd());
         if (self.totalOutstanding() == 0 and self.totalPhysical() == 0) {
             self.read_delay.reset();
+            self.slow_delay.reset();
         }
     }
 
@@ -465,14 +531,18 @@ pub const StorageDomain = struct {
     }
 
     fn decideSampled(self: *StorageDomain, now_us: u64) bool {
+        return self.decideSampledFor(&self.read_delay, now_us);
+    }
+
+    fn decideSampledFor(self: *StorageDomain, delay: *const DelayController, now_us: u64) bool {
         if (now_us < self.full_sample_until_us) return true;
-        if (self.read_delay.total_samples != 0 and
-            now_us >= self.read_delay.last_sample_us and
-            now_us - self.read_delay.last_sample_us >= DelayController.history_us)
+        if (delay.total_samples != 0 and
+            now_us >= delay.last_sample_us and
+            now_us - delay.last_sample_us >= DelayController.history_us)
         {
             return true;
         }
-        if (!self.read_delay.isFastStable(self.profile)) return true;
+        if (!delay.isFastStable(self.profile)) return true;
         self.sample_counter +%= 1;
         return (self.sample_counter & 31) == 0;
     }
@@ -482,11 +552,30 @@ pub const StorageDomain = struct {
         if (now_ms < last) return false;
         return now_ms - last <= 50;
     }
+
+    fn fastDemandRecent(self: *const StorageDomain, now_ms: i64) bool {
+        const last = self.last_fast_demand_ms orelse return false;
+        if (now_ms < last) return false;
+        return now_ms - last <= 100;
+    }
+
+    fn effectiveSlowLimit(self: *const StorageDomain, now_ms: i64) u32 {
+        const slow_max = @max(@as(u32, 1), @as(u32, self.cwnd) / 4);
+        var limit = @max(@as(u32, 1), @min(@as(u32, self.slow_cwnd), slow_max));
+        // A known rotational single disk may lend its window to background
+        // cold reads when no fast foreground read has demanded it recently.
+        if (self.profile == .rotational and !self.fastDemandRecent(now_ms)) {
+            limit = self.readLimit();
+        }
+        return limit;
+    }
 };
 
 /// Bounded per-domain scheduler table. No heap allocation on any path.
 pub const Scheduler = struct {
     domains: [domain_slots]StorageDomain = @splat(.{}),
+    /// Fixed 64-set × 4-way per-file foreground read classifier.
+    read_history: [ReadHistory.entry_count]ReadHistory = @splat(.{}),
     /// Open-addressed map from backing device key to domain id; 0 is empty.
     index: [128]DomainId = @splat(0),
     last_device: ?u64 = null,
@@ -496,6 +585,161 @@ pub const Scheduler = struct {
 
     pub fn init() Scheduler {
         return .{};
+    }
+
+    pub fn historySetIndex(domain_id: DomainId, torrent_id: u32, file_index: u32) usize {
+        const mixed: u64 = (@as(u64, domain_id) << 56) ^
+            (@as(u64, torrent_id) *% 0x9e37_79b9_7f4a_7c15) ^
+            (@as(u64, file_index) *% 0xbf58_476d_1ce4_e5b9);
+        return hashKey(mixed) & (ReadHistory.set_count - 1);
+    }
+
+    fn defaultReadLane(profile: Profile) Lane {
+        return switch (profile) {
+            .multi_device_pool, .rotational => .slow_read,
+            .nonrotational, .unknown => .fast_read,
+        };
+    }
+
+    fn findHistoryEntry(self: *const Scheduler, set_idx: usize, domain_id: DomainId, generation: u32, torrent_id: u32, file_index: u32) ?*const ReadHistory {
+        const base = set_idx * ReadHistory.ways;
+        for (self.read_history[base..][0..ReadHistory.ways]) |*entry| {
+            if (!entry.used) continue;
+            if (entry.domain == domain_id and entry.domain_generation == generation and
+                entry.torrent_id == torrent_id and entry.file_index == file_index) return entry;
+        }
+        return null;
+    }
+
+    fn findHistoryEntryMut(self: *Scheduler, set_idx: usize, domain_id: DomainId, generation: u32, torrent_id: u32, file_index: u32) ?*ReadHistory {
+        const base = set_idx * ReadHistory.ways;
+        for (self.read_history[base..][0..ReadHistory.ways]) |*entry| {
+            if (!entry.used) continue;
+            if (entry.domain == domain_id and entry.domain_generation == generation and
+                entry.torrent_id == torrent_id and entry.file_index == file_index) return entry;
+        }
+        return null;
+    }
+
+    fn pickHistorySlot(self: *Scheduler, set_idx: usize) *ReadHistory {
+        const base = set_idx * ReadHistory.ways;
+        var chosen: *ReadHistory = &self.read_history[base];
+        var chosen_ms: i64 = std.math.maxInt(i64);
+        for (self.read_history[base..][0..ReadHistory.ways]) |*entry| {
+            if (!entry.used) return entry;
+            const stamp = entry.last_sample_ms orelse std.math.minInt(i64);
+            if (stamp < chosen_ms) {
+                chosen_ms = stamp;
+                chosen = entry;
+            }
+        }
+        return chosen;
+    }
+
+    /// Classify a foreground read for `file_index` of `torrent_id` at
+    /// `now_ms`. Missing or stale (>30 s) history uses the profile-safe
+    /// default (`slow_read` probation for mixed pools and rotational disks).
+    pub fn classifyRead(self: *const Scheduler, domain_id: DomainId, torrent_id: u32, file_index: u32, now_ms: i64) Lane {
+        if (domain_id == 0 or domain_id > reserved_domain_count or !self.enabled) return .fast_read;
+        const d = &self.domains[domain_id];
+        if (d.backing == null) return .fast_read;
+        const set_idx = historySetIndex(domain_id, torrent_id, file_index);
+        if (self.findHistoryEntry(set_idx, domain_id, d.generation, torrent_id, file_index)) |entry| {
+            if (!entry.expired(now_ms)) return entry.lane;
+        }
+        return defaultReadLane(d.profile);
+    }
+
+    /// Record one successful foreground read latency (never writes or
+    /// rechecks) into the fixed per-file history. EWMA uses alpha = 1/8.
+    pub fn recordFileLatency(
+        self: *Scheduler,
+        domain_id: DomainId,
+        generation: u32,
+        torrent_id: u32,
+        file_index: u32,
+        latency_us: u32,
+        now_ms: i64,
+    ) void {
+        if (domain_id == 0 or domain_id > reserved_domain_count or !self.enabled) return;
+        const d = &self.domains[domain_id];
+        if (d.backing == null or d.generation != generation) return;
+        const set_idx = historySetIndex(domain_id, torrent_id, file_index);
+        var entry = self.findHistoryEntryMut(set_idx, domain_id, generation, torrent_id, file_index);
+        if (entry == null or entry.?.expired(now_ms)) {
+            if (entry == null) entry = self.pickHistorySlot(set_idx);
+            entry.?.* = .{
+                .domain = domain_id,
+                .domain_generation = generation,
+                .torrent_id = torrent_id,
+                .file_index = file_index,
+                .lane = defaultReadLane(d.profile),
+                .used = true,
+            };
+        }
+        const h = entry.?;
+        const sample_us: u32 = @max(latency_us, 1);
+        if (h.samples == 0) {
+            h.ewma_us = sample_us;
+        } else {
+            h.ewma_us = @intCast((@as(u64, h.ewma_us) * 7 + sample_us) / 8);
+        }
+        h.samples +|= 1;
+
+        if (sample_us < 1000) {
+            h.fast_streak +|= 1;
+            h.slow_streak = 0;
+            if (h.ewma_us < 2000) h.ewma_slow_streak = 0;
+            if (h.fast_streak >= 2) {
+                h.lane = .fast_read;
+                h.ewma_slow_streak = 0;
+            }
+        } else {
+            h.fast_streak = 0;
+            if (h.ewma_us >= 2000) {
+                h.ewma_slow_streak +|= 1;
+            } else {
+                h.ewma_slow_streak = 0;
+            }
+            if (sample_us > 4000) {
+                h.slow_streak +|= 1;
+                if (h.slow_streak >= 2 or h.ewma_slow_streak >= 4) h.lane = .slow_read;
+            } else {
+                h.slow_streak = 0;
+                if (h.ewma_slow_streak >= 4) h.lane = .slow_read;
+            }
+        }
+        h.last_sample_ms = now_ms;
+    }
+
+    /// Number of domains with logical or physical I/O currently active.
+    pub fn activeDomainCount(self: *const Scheduler) u32 {
+        var count: u32 = 0;
+        for (1..domain_slots) |i| {
+            const d = &self.domains[i];
+            if (d.backing != null and (d.totalOutstanding() != 0 or d.totalPhysical() != 0)) count += 1;
+        }
+        return count;
+    }
+
+    /// Whether a new download piece of `piece_bytes` may be admitted on
+    /// `id` without letting one saturated/slow disk monopolize memory.
+    pub fn canAcceptDownload(
+        self: *const Scheduler,
+        id: DomainId,
+        piece_bytes: usize,
+        global_downstream_limit: usize,
+    ) bool {
+        if (id == 0 or id > reserved_domain_count or !self.enabled) return true;
+        const d = &self.domains[id];
+        if (d.backing == null) return true;
+        const write_idx = @backingInt(Lane.write);
+        if (d.totalOutstanding() >= @as(u32, d.cwnd) and d.outstanding[write_idx] > 0) return false;
+        if (global_downstream_limit > 0) {
+            const half = global_downstream_limit / 2;
+            if (d.write_bytes > half or piece_bytes > half - d.write_bytes) return false;
+        }
+        return true;
     }
 
     fn hashKey(key: u64) usize {
@@ -622,6 +866,21 @@ pub const Scheduler = struct {
         }
     }
 
+    fn recordFastDemand(d: *StorageDomain, now_ms: i64) void {
+        recordDemand(d, now_ms);
+        if (d.last_fast_demand_ms == null or now_ms > d.last_fast_demand_ms.?) {
+            d.last_fast_demand_ms = now_ms;
+        }
+    }
+
+    fn recordLaneDemand(d: *StorageDomain, lane: Lane, now_ms: i64) void {
+        switch (lane) {
+            .fast_read => recordFastDemand(d, now_ms),
+            .slow_read => recordDemand(d, now_ms),
+            .write, .recheck => {},
+        }
+    }
+
     pub fn noteForegroundDemand(self: *Scheduler, id: DomainId, now_ms: i64) void {
         if (id == 0 or id > reserved_domain_count or !self.enabled) return;
         const d = &self.domains[id];
@@ -637,6 +896,12 @@ pub const Scheduler = struct {
         const total = d.totalOutstanding();
         const read = d.readOutstanding();
         return total + spans <= window and read + spans <= read_limit;
+    }
+
+    fn slowRule(d: *const StorageDomain, spans: u32, now_ms: i64) bool {
+        const effective_slow_limit = d.effectiveSlowLimit(now_ms);
+        if (spans > effective_slow_limit) return d.totalOutstanding() == 0;
+        return fastRule(d, spans) and d.outstanding[@backingInt(Lane.slow_read)] + spans <= effective_slow_limit;
     }
 
     fn recheckRecentAllow(d: *const StorageDomain, spans: u32, now_ms: i64) bool {
@@ -662,7 +927,8 @@ pub const Scheduler = struct {
     fn allowRead(d: *const StorageDomain, lane: Lane, spans: u32, now_ms: i64) bool {
         return switch (lane) {
             .write => true,
-            .fast_read, .slow_read => fastRule(d, spans),
+            .fast_read => fastRule(d, spans),
+            .slow_read => slowRule(d, spans, now_ms),
             .recheck => recheckRecentAllow(d, spans, now_ms),
         };
     }
@@ -677,7 +943,11 @@ pub const Scheduler = struct {
 
     fn noteDenied(d: *StorageDomain, lane: Lane, spans: u32) void {
         d.deferred[@backingInt(lane)] +|= spans;
-        d.read_delay.noteDenial();
+        if (lane == .slow_read) {
+            d.slow_delay.noteDenial();
+        } else {
+            d.read_delay.noteDenial();
+        }
     }
 
     /// Side-effect-free (apart from recording foreground demand/denials)
@@ -687,8 +957,8 @@ pub const Scheduler = struct {
         if (id == 0 or id > reserved_domain_count or !self.enabled) return true;
         const d = &self.domains[id];
         if (d.backing == null) return true;
-        if (lane == .fast_read) {
-            recordDemand(d, now_ms);
+        if (lane == .fast_read or lane == .slow_read) {
+            recordLaneDemand(d, lane, now_ms);
             if (now_ms > d.last_active_ms) d.last_active_ms = now_ms;
         }
         if (allowRead(d, lane, count, now_ms)) return true;
@@ -703,16 +973,38 @@ pub const Scheduler = struct {
         return d;
     }
 
+    fn chargeBytesField(d: *StorageDomain, lane: Lane) *usize {
+        return switch (lane) {
+            .write => &d.write_bytes,
+            .recheck => &d.recheck_bytes,
+            .fast_read, .slow_read => &d.seed_bytes,
+        };
+    }
+
+    fn addChargeBytes(d: *StorageDomain, lane: Lane, bytes: usize) void {
+        if (bytes == 0) return;
+        const field = chargeBytesField(d, lane);
+        field.* +|= bytes;
+    }
+
+    fn subChargeBytes(d: *StorageDomain, lane: Lane, bytes: usize) void {
+        if (bytes == 0) return;
+        const field = chargeBytesField(d, lane);
+        std.debug.assert(field.* >= bytes);
+        field.* -= bytes;
+    }
+
     /// Commit one charge after every charge in the set passed evaluation.
     fn commitChargeAdmit(self: *Scheduler, charge: Charge, lane: Lane, now_ms: i64) void {
         const d = self.chargeTarget(charge) orelse return;
         const count = @max(charge.spans, 1);
-        if (lane == .fast_read) recordDemand(d, now_ms);
+        recordLaneDemand(d, lane, now_ms);
         if (lane == .recheck and d.foregroundRecent(now_ms)) {
             d.last_recheck_grant_ms = now_ms;
         }
         d.outstanding[@backingInt(lane)] +|= count;
         d.admitted[@backingInt(lane)] +|= count;
+        addChargeBytes(d, lane, charge.bytes);
         if (now_ms > d.last_active_ms) d.last_active_ms = now_ms;
     }
 
@@ -728,8 +1020,8 @@ pub const Scheduler = struct {
             self.admitUnconditional(id, lane, count, now_ms);
             return true;
         }
-        if (lane == .fast_read) {
-            recordDemand(d, now_ms);
+        if (lane == .fast_read or lane == .slow_read) {
+            recordLaneDemand(d, lane, now_ms);
             if (now_ms > d.last_active_ms) d.last_active_ms = now_ms;
         }
         if (!allowRead(d, lane, count, now_ms)) {
@@ -747,13 +1039,20 @@ pub const Scheduler = struct {
 
     /// Committed writes, fsyncs, and other unconditional lanes always enter.
     pub fn admitUnconditional(self: *Scheduler, id: DomainId, lane: Lane, spans: u32, now_ms: i64) void {
-        if (id == 0 or id > reserved_domain_count or !self.enabled) return;
-        const d = &self.domains[id];
-        if (d.backing == null) return;
-        const count = @max(spans, 1);
-        if (lane == .fast_read) recordDemand(d, now_ms);
+        self.admitChargeUnconditional(.{
+            .domain = id,
+            .generation = if (id != 0 and id <= reserved_domain_count) self.domains[id].generation else 0,
+            .spans = spans,
+        }, lane, now_ms);
+    }
+
+    pub fn admitChargeUnconditional(self: *Scheduler, charge: Charge, lane: Lane, now_ms: i64) void {
+        const d = self.chargeTarget(charge) orelse return;
+        const count = @max(charge.spans, 1);
+        recordLaneDemand(d, lane, now_ms);
         d.outstanding[@backingInt(lane)] +|= count;
         d.admitted[@backingInt(lane)] +|= count;
+        addChargeBytes(d, lane, charge.bytes);
         if (now_ms > d.last_active_ms) d.last_active_ms = now_ms;
     }
 
@@ -775,11 +1074,24 @@ pub const Scheduler = struct {
         const idx = @backingInt(lane);
         std.debug.assert(d.outstanding[idx] >= count);
         d.outstanding[idx] -= count;
+        subChargeBytes(d, lane, charge.bytes);
     }
 
     // ── Physical accounting ──────────────────────────────
 
     pub fn onPhysicalStart(self: *Scheduler, id: DomainId, lane: Lane, now_us: u64) Sample {
+        return self.onPhysicalStartTracked(id, lane, now_us, 0, 0, false);
+    }
+
+    pub fn onPhysicalStartTracked(
+        self: *Scheduler,
+        id: DomainId,
+        lane: Lane,
+        now_us: u64,
+        torrent_id: u32,
+        file_index: u32,
+        track_file: bool,
+    ) Sample {
         if (id == 0 or id > reserved_domain_count or !self.enabled) {
             return .{ .domain = id, .lane = lane, .started_us = now_us };
         }
@@ -789,13 +1101,21 @@ pub const Scheduler = struct {
         }
         d.physical[@backingInt(lane)] += 1;
         d.peak_physical = @max(d.peak_physical, d.totalPhysical());
-        const sampled = if (lane == .write) false else d.decideSampled(now_us);
+        const sampled = if (lane == .write)
+            false
+        else if (lane == .slow_read)
+            d.decideSampledFor(&d.slow_delay, now_us)
+        else
+            d.decideSampled(now_us);
         return .{
             .domain = id,
             .generation = d.generation,
             .lane = lane,
             .started_us = now_us,
             .sampled = sampled,
+            .torrent_id = torrent_id,
+            .file_index = file_index,
+            .track_file = track_file,
         };
     }
 
@@ -817,9 +1137,13 @@ pub const Scheduler = struct {
         const idx = @backingInt(sample.lane);
         std.debug.assert(d.physical[idx] > 0);
         d.physical[idx] -= 1;
-        if (!valid_success or !sample.sampled or sample.lane == .write) return;
+        if (!valid_success or sample.lane == .write) return;
         if (now_us < sample.started_us) {
-            d.read_delay.resetEpoch();
+            if (sample.lane == .slow_read) {
+                d.slow_delay.resetEpoch();
+            } else {
+                d.read_delay.resetEpoch();
+            }
             return;
         }
         var latency = now_us - sample.started_us;
@@ -829,17 +1153,41 @@ pub const Scheduler = struct {
         }
         const clamped: u32 = @intCast(@min(latency, std.math.maxInt(u32)));
         const now_us_i: i64 = @intCast(@min(now_us / std.time.us_per_ms, std.math.maxInt(i64)));
-        const allow_growth = now_us_i >= d.suppress_growth_until_ms;
-        const outcome = d.read_delay.record(
+
+        if (sample.track_file and (sample.lane == .fast_read or sample.lane == .slow_read)) {
+            self.recordFileLatency(
+                sample.domain,
+                sample.generation,
+                sample.torrent_id,
+                sample.file_index,
+                clamped,
+                now_us_i,
+            );
+        }
+        if (!sample.sampled) return;
+
+        const is_slow = sample.lane == .slow_read;
+        if (is_slow) d.slow_cwnd = std.math.clamp(d.slow_cwnd, 1, d.slowMaxCwnd());
+        const slow_cap = d.slowMaxCwnd();
+        const delay = if (is_slow) &d.slow_delay else &d.read_delay;
+        const cwnd_ptr = if (is_slow) &d.slow_cwnd else &d.cwnd;
+        const min_cwnd = if (is_slow) @as(u16, 1) else d.min_cwnd;
+        const max_cwnd = if (is_slow) slow_cap else d.max_cwnd;
+        const allow_growth = if (is_slow)
+            now_us_i >= d.suppress_slow_growth_until_ms
+        else
+            now_us_i >= d.suppress_growth_until_ms;
+        const outcome = delay.record(
             now_us,
             clamped,
             d.profile,
-            &d.cwnd,
-            d.min_cwnd,
-            d.max_cwnd,
+            cwnd_ptr,
+            min_cwnd,
+            max_cwnd,
             d.totalOutstanding(),
             allow_growth,
         );
+        if (is_slow) d.slow_cwnd = std.math.clamp(d.slow_cwnd, 1, d.slowMaxCwnd());
         if (outcome.congested or outcome.decreased) {
             d.full_sample_until_us = now_us +| std.time.us_per_s;
         }
@@ -850,6 +1198,18 @@ pub const Scheduler = struct {
         if (sample.generation == 0) return;
         const d = &self.domains[sample.domain];
         if (d.backing == null or d.generation != sample.generation) return;
+        if (sample.lane == .slow_read) {
+            d.slow_cwnd = @max(@as(u16, 1), d.slow_cwnd / 2);
+            d.slow_delay.healthy_since_decrease = 0;
+            d.suppress_slow_growth_until_ms = now_ms +| std.time.ms_per_s;
+            if (d.profile != .multi_device_pool) {
+                d.suppress_growth_until_ms = now_ms +| std.time.ms_per_s;
+                d.full_sample_until_us = @as(u64, @intCast(@max(now_ms, 0))) *| std.time.us_per_ms +| std.time.us_per_s;
+                d.cwnd = @max(d.min_cwnd, d.cwnd / 2);
+                d.read_delay.healthy_since_decrease = 0;
+            }
+            return;
+        }
         d.suppress_growth_until_ms = now_ms +| std.time.ms_per_s;
         d.full_sample_until_us = @as(u64, @intCast(@max(now_ms, 0))) *| std.time.us_per_ms +| std.time.us_per_s;
         d.cwnd = @max(d.min_cwnd, d.cwnd / 2);

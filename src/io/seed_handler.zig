@@ -420,22 +420,27 @@ fn seedSchedulerNowMs(self: anytype) i64 {
 
 fn releasePendingReadCharges(self: anytype, pending: anytype) void {
     if (comptime @hasField(@TypeOf(self.*), "disk_scheduler")) {
-        pending.sched_charges.releaseAll(&self.disk_scheduler, .fast_read, self.allocator);
+        pending.sched_charges.releaseAll(&self.disk_scheduler, pending.sched_lane, self.allocator);
     } else {
         var copy = pending;
         copy.sched_charges = .{};
     }
 }
 
-/// Count clipped disk spans per resolved scheduler domain for the seed window
-/// of `piece_index`, without allocating.
-fn clippedSpanCounts(
+const ClippedWindowInfo = struct {
+    counts: [disk_scheduler.domain_slots]u32 = @splat(0),
+    lane: disk_scheduler.Lane = .fast_read,
+};
+
+/// Count clipped disk spans per resolved scheduler domain and classify the
+/// window lane for `piece_index`, without allocating.
+fn clippedWindowInfo(
     self: anytype,
     tc: *const TorrentContext,
     piece_index: u32,
     window: SeedWindow,
     now_ms: i64,
-    counts: *[disk_scheduler.domain_slots]u32,
+    info: *ClippedWindowInfo,
 ) void {
     if (comptime !@hasField(@TypeOf(self.*), "disk_scheduler")) return;
     const sess = tc.session orelse return;
@@ -447,14 +452,17 @@ fn clippedSpanCounts(
             ctx_self: @TypeOf(self),
             ctx_tc: *const TorrentContext,
             ctx_now: i64,
-            ctx_counts: *[disk_scheduler.domain_slots]u32,
+            ctx_info: *ClippedWindowInfo,
             file_index: u32,
         ) void {
             const id = ctx_self.disk_scheduler.resolve(
                 disk_io.deviceForFile(ctx_self, ctx_tc, file_index),
                 ctx_now,
             );
-            if (id != 0 and id < disk_scheduler.domain_slots) ctx_counts[id] +|= 1;
+            if (id != 0 and id < disk_scheduler.domain_slots) ctx_info.counts[id] +|= 1;
+            if (ctx_self.disk_scheduler.classifyRead(id, ctx_tc.id, file_index, ctx_now) == .slow_read) {
+                ctx_info.lane = .slow_read;
+            }
         }
     }.call;
 
@@ -463,7 +471,7 @@ fn clippedSpanCounts(
         const piece_size: u64 = layout.pieceSize(piece_index) catch return;
         const lo = @max(@as(u64, 0), @as(u64, window.base));
         const hi = @min(piece_size, window_end);
-        if (lo < hi) addFile(self, tc, now_ms, counts, @intCast(file_index));
+        if (lo < hi) addFile(self, tc, now_ms, info, @intCast(file_index));
         return;
     }
 
@@ -483,23 +491,41 @@ fn clippedSpanCounts(
         const lo = @max(span_start, @as(u64, window.base));
         const hi = @min(span_end, window_end);
         if (lo >= hi) continue;
-        addFile(self, tc, now_ms, counts, @intCast(idx));
+        addFile(self, tc, now_ms, info, @intCast(idx));
     }
 }
 
-fn probeClippedSpans(self: anytype, tc: *const TorrentContext, piece_index: u32, window: SeedWindow) bool {
+fn probeClippedSpans(
+    self: anytype,
+    tc: *const TorrentContext,
+    piece_index: u32,
+    window: SeedWindow,
+    lane: disk_scheduler.Lane,
+) bool {
     if (comptime !@hasField(@TypeOf(self.*), "disk_scheduler")) return true;
     const scheduler = &self.disk_scheduler;
     if (!scheduler.enabled) return true;
     const now_ms = seedSchedulerNowMs(self);
-    var counts: [disk_scheduler.domain_slots]u32 = @splat(0);
-    clippedSpanCounts(self, tc, piece_index, window, now_ms, &counts);
+    var info: ClippedWindowInfo = .{};
+    clippedWindowInfo(self, tc, piece_index, window, now_ms, &info);
     var ok = true;
     for (1..disk_scheduler.domain_slots) |i| {
-        if (counts[i] == 0) continue;
-        if (!scheduler.probeAdmit(@intCast(i), .fast_read, counts[i], now_ms)) ok = false;
+        if (info.counts[i] == 0) continue;
+        if (!scheduler.probeAdmit(@intCast(i), lane, info.counts[i], now_ms)) ok = false;
     }
     return ok;
+}
+
+fn sevenEighths(value: usize) usize {
+    return (value / 8) * 7 + ((value % 8) * 7) / 8;
+}
+
+/// Keep 12.5% of the global piece-buffer pool immediately available for fast
+/// reads; classified slow reads may only use the remaining seven eighths.
+fn slowReadReserveExceeded(pool: anytype, window_len: u32) bool {
+    const window_storage = buffer_pools.PieceBufferPool.preferredStorageSize(window_len);
+    const threshold = sevenEighths(pool.live_limit);
+    return pool.live_bytes >= threshold or window_storage >= threshold - pool.live_bytes;
 }
 
 /// Defer new reads under pressure. A cached or pending piece costs no
@@ -539,7 +565,17 @@ fn hasUploadRoom(self: anytype, slot: u16, request: BlockRequest) bool {
                                 ps;
                             if (@as(u64, request.block_offset) + @as(u64, request.block_length) <= served_size) {
                                 const window = seedWindowFor(tc, request.piece_index, ps, served_size, request.block_offset, request.block_length);
-                                if (!probeClippedSpans(self, tc, request.piece_index, window)) return false;
+                                const now_ms = seedSchedulerNowMs(self);
+                                var info: ClippedWindowInfo = .{};
+                                clippedWindowInfo(self, tc, request.piece_index, window, now_ms, &info);
+                                const lane = if (self.disk_scheduler.enabled) info.lane else .fast_read;
+                                if (!probeClippedSpans(self, tc, request.piece_index, window, lane)) return false;
+                                if (lane == .slow_read and
+                                    slowReadReserveExceeded(&self.piece_buffer_pool, window.len))
+                                {
+                                    self.piece_buffer_pool.deferrals +|= 1;
+                                    return false;
+                                }
                             }
                         }
                     } else |_| {}
@@ -707,14 +743,26 @@ fn serveBlockWithCharge(self: anytype, slot: u16, request: BlockRequest, charge_
     const clipped_spans = clipped_storage[0..clipped_len];
 
     var charges: disk_scheduler.ChargeSet = .{};
+    var lane: disk_scheduler.Lane = .fast_read;
     if (comptime @hasField(@TypeOf(self.*), "disk_scheduler")) {
         const now_ms = seedSchedulerNowMs(self);
+        if (self.disk_scheduler.enabled) {
+            for (clipped_spans) |span| {
+                const id = self.disk_scheduler.resolve(
+                    disk_io.deviceForFile(self, tc, span.file_index),
+                    now_ms,
+                );
+                if (self.disk_scheduler.classifyRead(id, tc.id, span.file_index, now_ms) == .slow_read) {
+                    lane = .slow_read;
+                }
+            }
+        }
         disk_io.addSpanCharges(self, tc, clipped_spans, now_ms, &charges) catch {
             charges.discard(self.allocator);
             log.warn("cannot charge seed read", .{ .piece = piece_index });
             return;
         };
-        if (!charges.tryAdmitAll(&self.disk_scheduler, .fast_read, now_ms)) {
+        if (!charges.tryAdmitAll(&self.disk_scheduler, lane, now_ms)) {
             charges.discard(self.allocator);
             if (charge_upload) self.giveBack(peer.torrent_id, .upload, block_length);
             if (peer.waiting_requests.items.len < max_waiting_requests) {
@@ -730,7 +778,7 @@ fn serveBlockWithCharge(self: anytype, slot: u16, request: BlockRequest, charge_
         // a seed-side stall investigation. Still recoverable (peer will
         // re-REQUEST); don't drop the connection for a transient pool miss.
         if (comptime @hasField(@TypeOf(self.*), "disk_scheduler")) {
-            charges.releaseAll(&self.disk_scheduler, .fast_read, self.allocator);
+            charges.releaseAll(&self.disk_scheduler, lane, self.allocator);
         } else {
             charges.discard(self.allocator);
         }
@@ -755,9 +803,10 @@ fn serveBlockWithCharge(self: anytype, slot: u16, request: BlockRequest, charge_
         .slot_generation = self.slot_generations[slot],
         .cache_generation = tc.seed_cache_generation,
         .sched_charges = charges,
+        .sched_lane = lane,
     }) catch |err| {
         if (comptime @hasField(@TypeOf(self.*), "disk_scheduler")) {
-            charges.releaseAll(&self.disk_scheduler, .fast_read, self.allocator);
+            charges.releaseAll(&self.disk_scheduler, lane, self.allocator);
         } else {
             charges.discard(self.allocator);
         }
@@ -791,6 +840,7 @@ fn serveBlockWithCharge(self: anytype, slot: u16, request: BlockRequest, charge_
             .data = .{ .read = piece_buffer.buf[span.piece_offset..][0..span.length] },
             .owner_id = read_id,
             .on_done = ReadSpanDone(@TypeOf(self.*)).call,
+            .sched_lane = lane,
         };
         const idx = findPendingSeedReadIndex(self.pending_reads.items, read_id).?;
         self.pending_reads.items[idx].spans_remaining += 1;

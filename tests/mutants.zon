@@ -6009,4 +6009,28 @@
         .old = "            if (node.scheduler) |scheduler| {\n                scheduler.onPhysicalRollback(node.sample);\n                node.sample = .{};\n            }",
         .new = "            if (node.scheduler) |_| {\n                node.sample = .{};\n            }",
     },
+    .{
+        .name = "disk-slow-unbounded",
+        .file = "src/io/disk_scheduler.zig",
+        .old = "        return fastRule(d, spans) and d.outstanding[@backingInt(Lane.slow_read)] + spans <= effective_slow_limit;",
+        .new = "        return fastRule(d, spans);",
+    },
+    .{
+        .name = "disk-delay-global-minimum",
+        .file = "src/io/disk_scheduler.zig",
+        .old = "        const delay = if (is_slow) &d.slow_delay else &d.read_delay;",
+        .new = "        const delay = &d.read_delay;",
+    },
+    .{
+        .name = "disk-download-ignores-domain-write-pressure",
+        .file = "src/io/peer_policy.zig",
+        .old = "        if (!self.disk_scheduler.canAcceptDownload(domain, piece_size, self.download_budget.limit)) {",
+        .new = "        if (false and !self.disk_scheduler.canAcceptDownload(domain, piece_size, self.download_budget.limit)) {",
+    },
+    .{
+        .name = "disk-slow-read-no-memory-reserve",
+        .file = "src/io/seed_handler.zig",
+        .old = "                                if (lane == .slow_read and\n                                    slowReadReserveExceeded(&self.piece_buffer_pool, window.len))",
+        .new = "                                if (false and lane == .slow_read and\n                                    slowReadReserveExceeded(&self.piece_buffer_pool, window.len))",
+    },
 }
