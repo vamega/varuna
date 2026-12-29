@@ -464,6 +464,8 @@ pub fn vectoredSendLayout(block_capacity: usize) VectoredSendLayout {
 }
 
 pub const PendingSend = struct {
+    pub const invalid_active_index: u32 = std.math.maxInt(u32);
+
     sent: usize = 0,
     slot: u16 = 0,
     /// Unique ID for matching CQEs to the correct PendingSend when
@@ -473,6 +475,14 @@ pub const PendingSend = struct {
     /// (slot, send_id) pair in the active list.
     /// `send_id == 0` is a sentinel meaning "this pool slot is free".
     send_id: u32 = 0,
+    /// Intrusive per-peer FIFO links. Pool slots never move, so these
+    /// pointers stay valid for the lifetime of a send. `abandoned` sends
+    /// are detached from the peer FIFO but remain in `EventLoop.pending_sends`.
+    next_for_peer: ?*PendingSend = null,
+    prev_for_peer: ?*PendingSend = null,
+    /// Index in `EventLoop.pending_sends` for O(1) swap-remove, or
+    /// `invalid_active_index` when not in the list.
+    active_index: u32 = invalid_active_index,
     storage: union(enum) {
         /// Pool-free sentinel. Active PendingSends have either `owned`
         /// or `vectored`; `free` is only set by `PendingSendPool.release`.

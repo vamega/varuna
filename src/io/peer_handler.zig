@@ -17,6 +17,7 @@ const proxy_mod = @import("proxy.zig");
 const peer_policy = @import("peer_policy.zig");
 const peer_steps = @import("peer_steps.zig");
 const BanList = @import("../net/ban_list.zig").BanList;
+const PendingSend = @import("buffer_pools.zig").PendingSend;
 
 /// Default peer TCP connect timeout. Keep this short so stale half-open
 /// connects don't delay useful peer attempts in DHT-heavy swarms.
@@ -564,7 +565,7 @@ pub fn peerSendCompleteFor(comptime EL: type) io_interface.Callback {
                     -1,
                 else => -1,
             };
-            handleSendResult(self, slot, 0, res);
+            handleSendResult(self, slot, null, res);
             return .disarm;
         }
     }.cb;
@@ -572,8 +573,8 @@ pub fn peerSendCompleteFor(comptime EL: type) io_interface.Callback {
 
 /// Factory: callback for a tracked peer send (PendingSend with a
 /// heap-owned or vectored buffer). Driven by `PendingSend.completion`.
-/// Recovers the PendingSend pointer via `@fieldParentPtr` and feeds
-/// `handleSendResult` with the (slot, send_id) pair.
+/// Recovers the PendingSend pointer via `@fieldParentPtr` and passes it
+/// straight to `handleSendResult` — no lookup needed.
 pub fn pendingSendCompleteFor(comptime EL: type) io_interface.Callback {
     return struct {
         fn cb(
@@ -582,9 +583,7 @@ pub fn pendingSendCompleteFor(comptime EL: type) io_interface.Callback {
             result: io_interface.Result,
         ) io_interface.CallbackAction {
             const self: *EL = @ptrCast(@alignCast(userdata.?));
-            const ps: *@import("buffer_pools.zig").PendingSend = @fieldParentPtr("completion", completion);
-            const slot = ps.slot;
-            const send_id = ps.send_id;
+            const ps: *PendingSend = @fieldParentPtr("completion", completion);
             const res: i32 = switch (result) {
                 .send => |r| if (r) |n|
                     std.math.cast(i32, n) orelse std.math.maxInt(i32)
@@ -596,20 +595,25 @@ pub fn pendingSendCompleteFor(comptime EL: type) io_interface.Callback {
                     -1,
                 else => -1,
             };
-            handleSendResult(self, slot, send_id, res);
+            handleSendResult(self, ps.slot, ps, res);
             return .disarm;
         }
     }.cb;
 }
 
-fn handleSendResult(self: anytype, slot: u16, send_id: u32, send_res: i32) void {
-    const peer = &self.peers[slot];
-    const pending_send = if (send_id != 0) self.findPendingSend(slot, send_id).? else null;
-
+fn handleSendResult(self: anytype, slot: u16, pending_send: ?*PendingSend, send_res: i32) void {
     if (pending_send) |ps| {
         ps.in_flight = false;
-        // The peer that this belonged to is gone.
-        if (ps.abandoned) return self.freeOnePendingSend(slot, send_id);
+        // The peer that this belonged to is gone. Its slot may belong to
+        // another peer by now, so do not touch `self.peers[slot]`.
+        if (ps.abandoned) {
+            self.freePendingSend(ps);
+            return;
+        }
+    }
+    const peer = &self.peers[slot];
+    if (pending_send) |ps| {
+        if (peer.send_inflight == ps) peer.send_inflight = null;
     } else {
         peer.untracked_send_pending = false;
         if (peer.state == .disconnecting) return self.completeDisconnectingPeerCompletion(slot);
@@ -618,16 +622,18 @@ fn handleSendResult(self: anytype, slot: u16, send_id: u32, send_res: i32) void 
     }
 
     if (send_res <= 0) {
-        if (send_id != 0) self.freeOnePendingSend(slot, send_id);
+        if (pending_send) |ps| self.freePendingSend(ps);
         // Guard: if the peer is reconnecting (connecting state), this is a stale
         // send CQE from the previous connection's fd. Ignore it.
         if (peer.state == .connecting) {
+            peer.send_pending = peer.send_head != null or peer.untracked_send_pending;
             log.debug("ignoring stale send error during reconnect", .{ .slot = slot });
             return;
         }
         // MSE fallback: if send failed during MSE handshake and mode is "preferred",
         // try reconnecting without MSE
         if (peer.state == .mse_handshake_send and self.encryption_mode == .preferred and !peer.mse_fallback) {
+            peer.send_pending = peer.send_head != null or peer.untracked_send_pending;
             log.debug("MSE send failed, attempting plaintext fallback", .{ .slot = slot, .result = send_res });
             attemptMseFallback(self, slot);
             return;
@@ -644,7 +650,7 @@ fn handleSendResult(self: anytype, slot: u16, send_id: u32, send_res: i32) void 
             return;
         };
         if (more) return;
-        self.freeOnePendingSend(slot, send_id);
+        self.freePendingSend(ps);
     } else if (bytes_sent < peer.untracked_unsent.len) {
         submitUntrackedSend(self, slot, peer.untracked_unsent[bytes_sent..]) catch self.removePeer(slot);
         return;
@@ -654,7 +660,7 @@ fn handleSendResult(self: anytype, slot: u16, send_id: u32, send_res: i32) void 
         return;
     };
 
-    peer.send_pending = self.hasPendingSendForSlot(slot);
+    peer.send_pending = peer.send_head != null or peer.untracked_send_pending;
 
     switch (peer.state) {
         .mse_handshake_send => {
@@ -939,6 +945,7 @@ pub fn redial(self: anytype, slot: u16) void {
     peer.state = .connecting;
     peer.crypto = mse.PeerCrypto.plaintext;
     peer.handshake_offset = 0;
+    peer.send_pending = peer.send_head != null or peer.untracked_send_pending;
 
     // Submit async socket creation — peerSocketComplete will configure
     // the fd and chain the connect.

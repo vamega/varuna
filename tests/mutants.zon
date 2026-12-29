@@ -978,8 +978,14 @@
     .{
         .name = "two-sends-per-peer",
         .file = "src/io/event_loop.zig",
-        .old = "std.debug.assert(!ps.in_flight);",
-        .new = "if (ps.in_flight) continue;",
+        .old = "            std.debug.assert(!ps.in_flight and !ps.abandoned);\n            std.debug.assert(peer.send_inflight == null);",
+        .new = "            if (ps.in_flight or ps.abandoned or peer.send_inflight != null) return;",
+    },
+    .{
+        .name = "two-sends-per-peer",
+        .file = "src/io/event_loop.zig",
+        .old = "            const callback = peer_handler.pendingSendCompleteFor(Self);\n            std.debug.assert(peer.send_inflight == null);\n            std.debug.assert(peer.send_head == ps);\n            ps.in_flight = true;",
+        .new = "            const callback = peer_handler.pendingSendCompleteFor(Self);\n            ps.in_flight = true;",
     },
     .{
         .name = "short-handshake-send-not-finished",
@@ -5130,7 +5136,7 @@
     .{
         .name = "unsent-bytes-not-limited-over-tcp",
         .file = "src/io/protocol.zig",
-        .old = " or bytes > max_unsent_bytes",
+        .old = " or peer.unsent_owned_bytes > max_unsent_bytes",
         .new = "",
     },
     .{

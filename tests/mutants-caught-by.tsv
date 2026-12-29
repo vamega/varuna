@@ -782,7 +782,7 @@ tracker-shares-scrape-counts	tests.all	sim_executors_test.test.public tracker ro
 tracker-shutdown-skips-http	tests.all	sim_executors_test.test.tracker shutdown drains a stalled connect after DNS without another event loop tick
 tracker-shutdown-skips-udp	tests.all	sim_executors_test.test.tracker shutdown drains a stalled connect after DNS without another event loop tick
 trust-penalty-1	src.root	io.peer_policy.test.penalizePeerTrust decrements trust_points by 2 and increments hashfails
-two-sends-per-peer	tests.all	disk_failure_test.test.a download that ends during a recheck is announced as completed
+two-sends-per-peer	src.root	io.event_loop.test.tracked sends preserve FIFO order through short writes
 udp-option-on-the-stack	src.root	io.event_loop.test.the option of the UDP socket outlives a tick error
 udp-silence-means-tracker-down	tests.all	sim_executors_test.test.a request without an answer does not cost other torrents theirs
 unasked-piece-renews-timeout	tests.all	received_once_test.test.a web seed takes the pieces that peers are slow with or have left

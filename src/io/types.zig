@@ -129,6 +129,17 @@ pub const Peer = struct {
 
     // Peer wire state
     send_pending: bool = false,
+    /// Intrusive FIFO of non-abandoned tracked sends for this peer. The
+    /// PendingSend pointers live in a fixed pool backing array and never move.
+    send_head: ?*@import("buffer_pools.zig").PendingSend = null,
+    send_tail: ?*@import("buffer_pools.zig").PendingSend = null,
+    /// The currently in-flight tracked send on this peer, if any. Cleared
+    /// before `send_head` is advanced and on abandonment.
+    send_inflight: ?*@import("buffer_pools.zig").PendingSend = null,
+    /// Exact count of non-abandoned tracked sends owned by this peer.
+    unsent_messages: u32 = 0,
+    /// Exact sum of `owned.buf.len` for non-abandoned owned sends.
+    unsent_owned_bytes: usize = 0,
     /// The backend refused the next send. `retryStalledSends` tries once more.
     send_stalled: bool = false,
     recv_pending: bool = false,
