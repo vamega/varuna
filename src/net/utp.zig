@@ -309,6 +309,12 @@ pub const UtpSocket = struct {
     out_buf_head: usize = 0,
     /// Sequence number of the oldest unacknowledged packet.
     out_seq_start: u16 = 1,
+    /// Sum of `packetWireSize` over packets in `out_buf[out_buf_head..]` that
+    /// are neither acknowledged nor waiting to be sent again. Kept
+    /// incrementally so `outstanding()` is O(1) on the send path.
+    bytes_in_flight: u32 = 0,
+    /// Count of packets in `out_buf[out_buf_head..]` waiting to be sent again.
+    resend_pending_count: u16 = 0,
 
     /// Cold receive reorder state, allocated on the first out-of-order packet.
     /// `null` on sockets that only ever received in-order data.
@@ -360,6 +366,8 @@ pub const UtpSocket = struct {
     /// Free all owned outbound packet buffers and any in-flight reorder
     /// buffer storage. Call on socket teardown.
     pub fn deinit(self: *UtpSocket) void {
+        self.bytes_in_flight = 0;
+        self.resend_pending_count = 0;
         const alloc = self.allocator orelse return;
         for (self.out_buf.items) |*pkt| pkt.deinit(self.packet_pool);
         self.out_buf.deinit(alloc);
@@ -685,17 +693,62 @@ pub const UtpSocket = struct {
 
     const Outstanding = struct { in_flight: u32 = 0, waits_for_resend: bool = false };
 
-    fn outstanding(self: *const UtpSocket) Outstanding {
+    fn packetWireSize(pkt: *const OutPacket) u32 {
+        return @as(u32, pkt.payload_len) + @as(u32, Header.size);
+    }
+
+    fn markPacketAcked(self: *UtpSocket, pkt: *OutPacket) void {
+        if (pkt.acked) return;
+        if (pkt.needs_resend) {
+            self.resend_pending_count -= 1;
+            pkt.needs_resend = false;
+        } else {
+            self.bytes_in_flight -= packetWireSize(pkt);
+        }
+        pkt.acked = true;
+    }
+
+    fn markPacketNeedsResend(self: *UtpSocket, pkt: *OutPacket) void {
+        if (pkt.acked or pkt.needs_resend) return;
+        self.bytes_in_flight -= packetWireSize(pkt);
+        self.resend_pending_count += 1;
+        pkt.needs_resend = true;
+    }
+
+    fn markPacketResent(self: *UtpSocket, pkt: *OutPacket) void {
+        std.debug.assert(!pkt.acked and pkt.needs_resend);
+        self.resend_pending_count -= 1;
+        self.bytes_in_flight += packetWireSize(pkt);
+        pkt.needs_resend = false;
+    }
+
+    fn outstandingScan(self: *const UtpSocket) Outstanding {
         var result: Outstanding = .{};
         for (self.out_buf.items[self.out_buf_head..]) |*pkt| {
             if (pkt.acked) continue;
             if (pkt.needs_resend) {
                 result.waits_for_resend = true;
             } else {
-                result.in_flight += @as(u32, pkt.payload_len) + @as(u32, Header.size);
+                result.in_flight += packetWireSize(pkt);
             }
         }
         return result;
+    }
+
+    fn assertOutstandingCounters(self: *const UtpSocket) void {
+        if (comptime @import("builtin").mode == .debug or @import("builtin").mode == .safe) {
+            const expected = self.outstandingScan();
+            std.debug.assert(self.bytes_in_flight == expected.in_flight);
+            std.debug.assert((self.resend_pending_count > 0) == expected.waits_for_resend);
+        }
+    }
+
+    fn outstanding(self: *const UtpSocket) Outstanding {
+        self.assertOutstandingCounters();
+        return .{
+            .in_flight = self.bytes_in_flight,
+            .waits_for_resend = self.resend_pending_count > 0,
+        };
     }
 
     /// Returns estimated bytes currently in flight (neither acknowledged nor lost).
@@ -790,6 +843,7 @@ pub const UtpSocket = struct {
         if (self.shouldCloseAfterTimeout()) {
             self.timeout_close_pending = true;
             self.state = .reset;
+            self.assertOutstandingCounters();
             return;
         }
 
@@ -804,16 +858,21 @@ pub const UtpSocket = struct {
         self.dup_ack_count = 0;
         self.window_cut_at = self.seq_nr;
         self.markAllLost();
+        self.assertOutstandingCounters();
     }
 
     /// Nothing of what we sent is in flight any more. `collectRetransmits` sends it
     /// again as fast as the window allows.
     fn markAllLost(self: *UtpSocket) void {
         for (self.out_buf.items[self.out_buf_head..]) |*pkt| {
+            self.markPacketNeedsResend(pkt);
+            // Keep the direct assignment that tests/mutants.zon seeds; it is
+            // redundant after markPacketNeedsResend.
             if (!pkt.acked) {
                 pkt.needs_resend = true;
             }
         }
+        self.assertOutstandingCounters();
     }
 
     /// Collect packets that need retransmission. Returns the number of
@@ -828,7 +887,7 @@ pub const UtpSocket = struct {
         for (self.out_buf.items[self.out_buf_head..]) |*pkt| {
             if (count >= out.len) break;
             if (pkt.needs_resend and !pkt.acked) {
-                const size = @as(u32, pkt.payload_len) + @as(u32, Header.size);
+                const size = packetWireSize(pkt);
                 // The first may always go: everything waits for it.
                 const is_first = pkt.seq_nr == self.out_seq_start;
                 if (!is_first and in_flight > 0 and in_flight + size > window) break;
@@ -843,7 +902,7 @@ pub const UtpSocket = struct {
                     std.mem.writeInt(u32, buf[12..16], self.advertisedWindow(), .big);
                     std.mem.writeInt(u16, buf[18..20], self.ack_nr, .big);
                     out[count] = .{ .data = buf, .seq_nr = pkt.seq_nr, .handle = pkt.handle.? };
-                    pkt.needs_resend = false;
+                    self.markPacketResent(pkt);
                     pkt.retransmit_count +|= 1;
                     pkt.send_time_us = now_us;
                     if (is_first) self.timer_start_us = now_us;
@@ -855,6 +914,7 @@ pub const UtpSocket = struct {
         if (count > 0) {
             self.last_send_time_us = now_us;
         }
+        self.assertOutstandingCounters();
         return count;
     }
 
@@ -880,6 +940,7 @@ pub const UtpSocket = struct {
             self.timer_start_us = now_us;
             self.markAllLost();
         }
+        self.assertOutstandingCounters();
     }
 
     fn endBackoff(self: *UtpSocket) void {
@@ -907,12 +968,12 @@ pub const UtpSocket = struct {
             } else break;
             if (!is_acked or pkt.acked) continue;
 
-            pkt.acked = true;
-            newly_acked_bytes += @as(u32, pkt.payload_len) + @as(u32, Header.size);
             // Karn: the answer to a packet that was sent twice tells nothing. The
             // others in the same ACK may have waited for that one.
             if (pkt.retransmit_count > 0 or pkt.needs_resend) has_rtt = false;
             newest_send_time_us = pkt.send_time_us;
+            self.markPacketAcked(pkt);
+            newly_acked_bytes += packetWireSize(pkt);
             // Free the owned packet buffer now that it is acked.
             pkt.deinit(self.packet_pool);
         }
@@ -933,6 +994,7 @@ pub const UtpSocket = struct {
             self.dup_ack_count +|= 1;
         }
         if (sack != null or self.dup_ack_count >= loss_threshold) self.detectLosses();
+        self.assertOutstandingCounters();
     }
 
     fn dropAcked(self: *UtpSocket) void {
@@ -944,6 +1006,7 @@ pub const UtpSocket = struct {
         if (self.window_cut_at) |cut_at| {
             if (!seqLessThan(self.out_seq_start, cut_at)) self.window_cut_at = null;
         }
+        self.assertOutstandingCounters();
     }
 
     /// Find packets that later ones have overtaken. Each is sent again only once
@@ -961,7 +1024,7 @@ pub const UtpSocket = struct {
             }
             const is_lost = arrived_later >= loss_threshold or (i == 0 and self.dup_ack_count >= loss_threshold);
             if (!is_lost or pkt.needs_resend or pkt.retransmit_count > 0) continue;
-            pkt.needs_resend = true;
+            self.markPacketNeedsResend(pkt);
             const is_same_event = if (self.window_cut_at) |cut_at| seqLessThan(pkt.seq_nr, cut_at) else false;
             if (!is_same_event) {
                 self.ledbat.onLoss();
@@ -969,6 +1032,7 @@ pub const UtpSocket = struct {
             }
         }
         if (self.dup_ack_count >= loss_threshold) self.dup_ack_count = 0;
+        self.assertOutstandingCounters();
     }
 
     fn updateRtt(self: *UtpSocket, rtt_us: u32) void {
@@ -1091,7 +1155,9 @@ pub const UtpSocket = struct {
             .send_time_us = now_us,
         };
         try self.out_buf.append(alloc, packet);
+        self.bytes_in_flight += packetWireSize(&packet);
         self.may_probe = false;
+        self.assertOutstandingCounters();
         return handle;
     }
 
@@ -2570,7 +2636,7 @@ test "retransmit refreshes timestamp ack and window header fields" {
     try sock.bufferSentPacket(10, &datagram, 100, 1_000_000);
     sock.ack_nr = 9;
     sock.recv_buf_bytes = 1024;
-    sock.outPacketForSeq(10).?.needs_resend = true;
+    sock.markPacketNeedsResend(sock.outPacketForSeq(10).?);
 
     var entries: [1]RetransmitEntry = undefined;
     const n = sock.collectRetransmits(&entries, 1_200_000);
@@ -3132,4 +3198,279 @@ test "FIN and RESET with buffered reorder entries return empty reorder data" {
         sock.deinit();
         try std.testing.expect(sock.reorder == null);
     }
+}
+
+const CounterDifferentialHarness = struct {
+    pool: UtpPacketPool,
+    failing: std.testing.FailingAllocator,
+    sock: UtpSocket = .{},
+    retained: std.ArrayList(UtpPacketHandle) = .empty,
+    rng: std.Random.DefaultPrng,
+    now_us: u32 = 1_000_000,
+
+    fn create(seed: u64, base_seq: u16) !*CounterDifferentialHarness {
+        const self = try std.testing.allocator.create(CounterDifferentialHarness);
+        errdefer std.testing.allocator.destroy(self);
+        self.* = .{
+            .pool = try initTestPacketPool(),
+            .failing = std.testing.FailingAllocator.init(std.testing.allocator, .{}),
+            .rng = std.Random.DefaultPrng.init(seed),
+            .sock = .{},
+        };
+        self.sock.allocator = self.failing.allocator();
+        self.sock.packet_pool = &self.pool;
+        self.sock.state = .connected;
+        self.sock.send_id = 42;
+        self.sock.recv_id = 41;
+        self.sock.seq_nr = base_seq;
+        self.sock.out_seq_start = base_seq;
+        self.sock.ledbat.cwnd = Ledbat.max_cwnd;
+        self.sock.peer_wnd_size = default_recv_window;
+        return self;
+    }
+
+    fn destroy(self: *CounterDifferentialHarness) void {
+        for (self.retained.items) |handle| self.pool.free(handle);
+        self.retained.deinit(std.testing.allocator);
+        self.sock.deinit();
+        std.debug.assert(self.sock.bytes_in_flight == 0);
+        std.debug.assert(self.sock.resend_pending_count == 0);
+        std.debug.assert(self.pool.stats().used_bytes == 0);
+        self.pool.deinit();
+        std.testing.allocator.destroy(self);
+    }
+
+    fn next(self: *CounterDifferentialHarness, comptime T: type, max: T) T {
+        return self.rng.random().uintLessThan(T, max);
+    }
+
+    fn setOom(self: *CounterDifferentialHarness, enabled: bool) void {
+        if (enabled) {
+            self.failing.fail_index = self.failing.alloc_index;
+            self.failing.resize_fail_index = self.failing.resize_index;
+        } else {
+            self.failing.fail_index = std.math.maxInt(usize);
+            self.failing.resize_fail_index = std.math.maxInt(usize);
+        }
+    }
+
+    fn assertCounters(self: *CounterDifferentialHarness) !void {
+        const expected = self.sock.outstandingScan();
+        try std.testing.expectEqual(expected.in_flight, self.sock.bytes_in_flight);
+        try std.testing.expectEqual(expected.waits_for_resend, self.sock.resend_pending_count > 0);
+        var pending: u16 = 0;
+        for (self.sock.out_buf.items[self.sock.out_buf_head..]) |*pkt| {
+            if (!pkt.acked and pkt.needs_resend) pending += 1;
+        }
+        try std.testing.expectEqual(pending, self.sock.resend_pending_count);
+        self.sock.assertOutstandingCounters();
+    }
+
+    fn sendPacket(self: *CounterDifferentialHarness) void {
+        if (self.sock.state != .connected) return;
+        const want: usize = 1 + self.next(u16, max_payload);
+        const prepared = self.sock.prepareDataPacket(want, self.now_us) orelse return;
+        var body: [max_payload]u8 = @splat(0xab);
+        _ = self.sock.bufferData(
+            self.sock.seq_nr,
+            &prepared.header,
+            body[0..prepared.payload_len],
+            prepared.payload_len,
+            self.now_us,
+        ) catch return;
+    }
+
+    fn randomWindow(self: *CounterDifferentialHarness) u32 {
+        return switch (self.next(u32, 8)) {
+            0 => 0,
+            1 => self.next(u32, 3) * 700,
+            2 => default_recv_window,
+            else => @max(@as(u32, 1400), self.next(u32, 64 * 1024)),
+        };
+    }
+
+    fn makeAckHeader(self: *CounterDifferentialHarness, ack_nr: u16, selective_ack: bool, window: u32) Header {
+        return .{
+            .packet_type = .st_state,
+            .extension = if (selective_ack) .selective_ack else .none,
+            .connection_id = self.sock.recv_id,
+            .timestamp_us = self.now_us,
+            .timestamp_diff_us = self.next(u32, 100_000),
+            .wnd_size = window,
+            .seq_nr = 1,
+            .ack_nr = ack_nr,
+        };
+    }
+
+    fn ackAction(self: *CounterDifferentialHarness) void {
+        const count = self.sock.outBufCount();
+        const ahead: u16 = if (count == 0) 0 else self.next(u16, count + 1);
+        const ack_nr: u16 = if (ahead == 0)
+            self.sock.out_seq_start -% 1
+        else
+            self.sock.out_seq_start +% (ahead - 1);
+
+        var maybe_sack: ?SelectiveAck = null;
+        if (self.next(u32, 4) != 0) {
+            const len: u8 = 1 + self.next(u8, sack_bitmask_max);
+            var sack = SelectiveAck{ .next_extension = .none, .len = len };
+            self.rng.random().bytes(sack.bitmask[0..sack.len]);
+            if (count > 0 and self.next(u32, 2) == 0) {
+                const idx = self.next(usize, count);
+                const pkt = &self.sock.out_buf.items[self.sock.out_buf_head + idx];
+                const bit_index = seqDiff(pkt.seq_nr, ack_nr +% 2);
+                if (bit_index >= 0) {
+                    const bit: u16 = @intCast(bit_index);
+                    if (bit < @as(u16, sack.len) * 8) sack.setBit(bit);
+                }
+            }
+            maybe_sack = sack;
+        }
+        const hdr = self.makeAckHeader(ack_nr, maybe_sack != null, self.randomWindow());
+        _ = self.sock.processPacketWithSack(hdr, &.{}, self.now_us, maybe_sack);
+    }
+
+    fn ackLostAction(self: *CounterDifferentialHarness) void {
+        const packets = self.sock.out_buf.items[self.sock.out_buf_head..];
+        var candidates: usize = 0;
+        for (packets) |*pkt| {
+            if (!pkt.acked and pkt.needs_resend) candidates += 1;
+        }
+        if (candidates == 0) return;
+
+        var pick = self.next(usize, candidates);
+        var target: ?*OutPacket = null;
+        for (packets) |*pkt| {
+            if (!pkt.acked and pkt.needs_resend) {
+                if (pick == 0) {
+                    target = pkt;
+                    break;
+                }
+                pick -= 1;
+            }
+        }
+        const pkt = target orelse return;
+        if (self.next(u32, 2) == 0) {
+            const hdr = self.makeAckHeader(pkt.seq_nr, false, self.randomWindow());
+            _ = self.sock.processPacket(hdr, &.{}, self.now_us);
+            return;
+        }
+        const ack_nr = self.sock.out_seq_start -% 1;
+        const bit_index = seqDiff(pkt.seq_nr, ack_nr +% 2);
+        if (bit_index < 0 or @as(u16, @intCast(bit_index)) >= @as(u16, sack_bitmask_max) * 8) {
+            const hdr = self.makeAckHeader(pkt.seq_nr, false, self.randomWindow());
+            _ = self.sock.processPacket(hdr, &.{}, self.now_us);
+            return;
+        }
+        var sack = SelectiveAck{ .next_extension = .none, .len = sack_bitmask_max };
+        sack.setBit(@intCast(bit_index));
+        const hdr = self.makeAckHeader(ack_nr, true, self.randomWindow());
+        _ = self.sock.processPacketWithSack(hdr, &.{}, self.now_us, sack);
+    }
+
+    fn tripleDupAckAction(self: *CounterDifferentialHarness) !void {
+        if (self.sock.outBufCount() == 0) return;
+        const ack_nr = self.sock.out_seq_start -% 1;
+        for (0..3) |_| {
+            const hdr = self.makeAckHeader(ack_nr, false, default_recv_window);
+            _ = self.sock.processPacket(hdr, &.{}, self.now_us);
+            try self.assertCounters();
+        }
+    }
+
+    fn timeoutAction(self: *CounterDifferentialHarness) void {
+        self.sock.handleTimeout(self.now_us);
+        if (self.sock.state == .reset) {
+            self.sock.state = .connected;
+            self.sock.timeout_close_pending = false;
+            self.sock.unanswered_timeouts = 0;
+        }
+    }
+
+    fn collectAction(self: *CounterDifferentialHarness) void {
+        var entries: [max_outbuf]RetransmitEntry = undefined;
+        const out_len: usize = if (self.next(u32, 8) == 0)
+            entries.len
+        else
+            1 + self.next(usize, 63);
+        _ = self.sock.collectRetransmits(entries[0..out_len], self.now_us);
+    }
+
+    fn retainAction(self: *CounterDifferentialHarness) !void {
+        if (self.retained.items.len >= max_outbuf) return;
+        const packets = self.sock.out_buf.items[self.sock.out_buf_head..];
+        var candidates: usize = 0;
+        for (packets) |*pkt| {
+            if (pkt.acked) continue;
+            const handle = pkt.handle orelse continue;
+            if (self.pool.isShared(handle)) continue;
+            candidates += 1;
+        }
+        if (candidates == 0) return;
+
+        var pick = self.next(usize, candidates);
+        for (packets) |*pkt| {
+            if (pkt.acked) continue;
+            const handle = pkt.handle orelse continue;
+            if (self.pool.isShared(handle)) continue;
+            if (pick == 0) {
+                self.pool.retainSend(handle);
+                self.retained.append(std.testing.allocator, handle) catch |err| {
+                    self.pool.free(handle);
+                    return err;
+                };
+                return;
+            }
+            pick -= 1;
+        }
+    }
+
+    fn releaseAction(self: *CounterDifferentialHarness) void {
+        if (self.retained.items.len == 0) return;
+        const idx = self.next(usize, self.retained.items.len);
+        const last_index = self.retained.items.len - 1;
+        const handle = self.retained.items[idx];
+        self.retained.items[idx] = self.retained.items[last_index];
+        self.retained.items.len = last_index;
+        self.pool.free(handle);
+    }
+};
+
+test "outstanding counters match scan across randomized uTP state changes" {
+    const bases = [_]u16{ 65530, 1, 12345, 60000, 0 };
+    var total_steps: usize = 0;
+    for (bases, 0..) |base, round| {
+        const h = try CounterDifferentialHarness.create(
+            0x9e3779b97f4a7c15 ^ (@as(u64, round) *% 0x100000001b3),
+            base,
+        );
+        defer h.destroy();
+
+        var reached_full = false;
+        for (0..1000) |step| {
+            h.now_us +%= 1 + h.next(u32, 200_000);
+            h.setOom(h.next(u32, 8) == 0);
+            if (step < 580) {
+                h.sendPacket();
+            } else {
+                switch (h.next(u32, 100)) {
+                    0...24 => h.sendPacket(),
+                    25...39 => h.ackAction(),
+                    40...47 => h.ackLostAction(),
+                    48...54 => try h.tripleDupAckAction(),
+                    55...64 => h.timeoutAction(),
+                    65...79 => h.collectAction(),
+                    80...89 => try h.retainAction(),
+                    90...99 => h.releaseAction(),
+                    else => unreachable,
+                }
+            }
+            try h.assertCounters();
+            if (h.sock.outBufCount() == max_outbuf) reached_full = true;
+            total_steps += 1;
+        }
+        try std.testing.expect(reached_full);
+        h.setOom(false);
+    }
+    try std.testing.expectEqual(@as(usize, 5000), total_steps);
 }
