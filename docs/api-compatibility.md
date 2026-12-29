@@ -39,8 +39,8 @@ The list is in `src/automation/api_compat.zig`. Any other difference fails the c
 - One `torrents/add` request handles every torrent before it replies, so the qBittorrent 5.3.2 status and counts cover the whole request. A request with more than 16 files or 64 KiB no longer starts answering `200` before the last batch is known.
 - A successful `torrents/add` returns `200` with `application/json` and `{"added_torrent_ids":[...],"failure_count":N,"pending_count":N,"success_count":N}`. An HTTP(S) `.torrent` URL that is still downloading makes it `202` with `pending_count`. A request that adds nothing (all duplicates included) returns `409` with the plain text `Conflict`.
 - After a start, a `POST` that changes a torrent of the last run waits until that torrent is restored, and one for `all` until all are.
-- `contentLayout` and `autoTMM` of `torrents/add` are ignored. `forced` sets `force_start` and bypasses queue limits when the torrent is not added stopped (`stopped=true` ignores it). `cookie` is sent only when fetching a remote HTTP(S) `.torrent` URL, validated against header injection and the 512-byte request limit, and dropped on cross-server redirects. `stopCondition` accepts `None`, `MetadataReceived`, and `FilesChecked` case-sensitively; unknown values mean `None`, `MetadataReceived` stops a magnet right after metadata is saved (or a `.torrent` immediately), and `FilesChecked` stops after the first startup check. `stopped=true` still stops immediately. The one-shot condition is not persisted across a daemon restart.
-- `torrents/add` supports `downloadPath` and `useDownloadPath`. An explicit false disables staging. Existing data at the destination takes precedence. With [incomplete storage](../progress-reports/2026-12-25-incomplete-downloads.md), `save_path` is the final directory, while `content_path` and `root_path` reflect where the files are now. After the selected pieces complete, the ordinary move checks apply.
+- `contentLayout` of `torrents/add` is ignored. `forced` sets `force_start` and bypasses queue limits when the torrent is not added stopped (`stopped=true` ignores it). `cookie` is sent only when fetching a remote HTTP(S) `.torrent` URL, validated against header injection and the 512-byte request limit, and dropped on cross-server redirects. `stopCondition` accepts `None`, `MetadataReceived`, and `FilesChecked` case-sensitively; unknown values mean `None`, `MetadataReceived` stops a magnet right after metadata is saved (or a `.torrent` immediately), and `FilesChecked` stops after the first startup check. `stopped=true` still stops immediately. The one-shot condition is not persisted across a daemon restart.
+- Manual `torrents/add` supports `downloadPath` and `useDownloadPath`. An explicit false disables staging. Existing data at the destination takes precedence. With [incomplete storage](../progress-reports/2026-12-25-incomplete-downloads.md), `save_path` is the final directory, while `content_path` and `root_path` reflect where the files are now. After the selected pieces complete, the ordinary move checks apply.
 - With a persistent resume database, [saved preferences](../progress-reports/2026-12-25-saved-preferences.md) override TOML one field at a time. These include global rate limits, queue settings, ratio and seeding limits, DHT, PEX, transport settings, `web_seed_max_request_bytes`, the ban list and the fields below. DHT needs an engine at startup. A 503 during persistence can follow a successful live change. Read back the value before retrying. Unsupported fields such as `upnp` can still receive 200.
 - `save_path` and `temp_path` are absolute directories for new torrents. Set both `temp_path` and `temp_path_enabled=true` to enable staging. `max_connec` limits new peer admissions (-1 removes the global cap). `encryption` controls peer handshakes (0 preferred, 1 required, 2 disabled). See [effective settings](../progress-reports/2026-12-25-effective-webapi-preferences.md).
 - `listen_port` and `current_network_interface` change torrent traffic independently of the WebAPI. An occupied port, unavailable interface or inherited peer listener can prevent a change. See [live peer networking](../progress-reports/2026-12-25-live-peer-network.md) and [DNS and interface binding](bind-settings.md).
@@ -56,8 +56,45 @@ The list is in `src/automation/api_compat.zig`. Any other difference fails the c
 - `addTrackers` and `removeTrackers` accept qBittorrent's `hash` with several hashes separated by `|`, plus `all` and `*`; varuna also takes `hashes`. `setTags` takes `hashes` with the same selection forms.
 - `num_seeds`, `num_leechs`, properties `seeds` and `peers`, and sorting by them use connected peers: a connected peer with every piece (or an upload-only peer) is a seed, the rest are leechers. `num_complete`/`seeds_total` and `num_incomplete`/`peers_total` stay the tracker scrape's swarm numbers.
 - `torrents/info?sort=share_limits_mode` is accepted; every torrent reports `Default`.
-- Category objects include the 5.3.2 `download_path` (`null` when unset), `ratio_limit`, `seeding_time_limit`, `inactive_seeding_time_limit`, `share_limit_action` and `share_limits_mode` fields. `createCategory` and `editCategory` accept those snake_case options in memory; persistence is not part of schema v8. `savePath` is optional on `editCategory` and keeps the current path when it is left out. Category names may not be `.`, `..`, a path component that is either, or contain NUL or ASCII control characters.
 - Per-torrent `share_limit_action` is serialized in torrent info, properties, and sync deltas; it participates in the sync revision. `share_limits_mode` is reported as `Default`, because Varuna does not model alternative per-torrent modes.
+
+### Automatic Torrent Management
+
+`autoTMM=true` on `torrents/add` chooses category paths before the first file
+open, ignoring manual paths. `false` selects manual placement. With no flag,
+`auto_tmm_enabled` (default false) applies if both `savepath` and `downloadPath`
+are empty. `useDownloadPath` alone leaves that decision unchanged in 5.3.2.
+Existing torrents migrate to manual mode. `torrents/info` and `sync/maindata`
+report `auto_tmm`; `sort=auto_tmm` orders the list by this flag.
+
+An empty `savePath` appends the category component to the parent's resolved
+path, starting at the global save directory. Relative overrides start at that
+global directory; absolute overrides stand alone. Category names reject dot
+components and control bytes. Overrides reject `..`. Configured `allowed_roots`
+apply to the derived directories (403 on a direct policy violation).
+
+On `createCategory` and `editCategory`, send `downloadPathEnabled=false` to
+disable staging (`download_path: false`), `true` with `downloadPath` to enable
+it (string, including `""` for the category under the temporary directory), or
+an empty `downloadPathEnabled` to inherit (`null`). Omitted options keep their
+values. `ratioLimit`, `seedingTimeLimit`, `inactiveSeedingTimeLimit`,
+`shareLimitAction` and `shareLimitsMode` (`Default`, `MatchAll`, `MatchAny`)
+are stored and returned as snake_case fields. Varuna also accepts its earlier
+snake_case inputs. Category share limits are metadata only: they never trigger
+an inherited action such as `RemoveWithContent`.
+
+`torrent_changed_tmm_enabled` (default true) controls reassignment.
+`category_changed_tmm_enabled` (false) controls category edits and removals.
+`save_path_changed_tmm_enabled` (false) controls default and temporary path
+changes. True queues placement; false switches affected torrents to manual
+mode, preserving any planned completion path. Varuna consistently includes
+inheriting children; 5.3.2 can leave them managed on parent edits or keep
+management enabled on removal. An accepted manual move disables management.
+
+Shared names, destination collisions and invalid restored policies can disable
+management and raise `autotmm_placement_frozen` until removal, re-enabling or
+manual relocation. Split moves recover first. Failed completion moves retain
+their staged location and error. See [implementation and tests](../progress-reports/2026-12-28-core-autotmm.md).
 
 ## Implemented Endpoints
 
@@ -152,7 +189,7 @@ See [implementation and test notes](../progress-reports/2026-12-25-webapi-status
 | `GET /api/v2/torrents/connDiagnostics` | Full (Varuna extension) |
 | `POST /api/v2/torrents/rename` | Full |
 | `POST /api/v2/torrents/toggleSequentialDownload` | Full |
-| `POST /api/v2/torrents/setAutoManagement` | `enable=false` does nothing. `enable=true` gives 501 — auto-management requires per-category save paths, post-completion move hooks (io_uring), and PieceStore mapping updates. Use `POST /api/v2/varuna/torrents/move` manually or automate via `varuna-ctl move`. |
+| `POST /api/v2/torrents/setAutoManagement` | `hashes` and `enable` required (400). 200 for accepted changes or unknown hashes. Known ownership conflicts give 409; paths outside storage roots give 403. Moves finish asynchronously. |
 | `POST /api/v2/torrents/setForceStart` | Full (bypasses queue limits) |
 | `GET /api/v2/torrents/pieceStates` | Full |
 | `GET /api/v2/torrents/pieceHashes` | Full (v1 only) |
@@ -177,7 +214,7 @@ either path affect the same underlying file.
 | Endpoint | Status |
 |---|---|
 | `GET /api/v2/torrents/categories` | Full. Each entry has `name`, `savePath`, `download_path`, `ratio_limit`, `seeding_time_limit`, `inactive_seeding_time_limit`, `share_limit_action` and `share_limits_mode` |
-| `POST /api/v2/torrents/createCategory` | Full. Accepts `savePath` and the 5.3.2 snake_case options |
+| `POST /api/v2/torrents/createCategory` | Accepts `savePath` and the [5.3.2 category options](#automatic-torrent-management) |
 | `POST /api/v2/torrents/editCategory` | Full. `savePath` is optional and preserved when omitted |
 | `POST /api/v2/torrents/removeCategories` | Full |
 | `POST /api/v2/torrents/setCategory` | Full |
@@ -242,7 +279,7 @@ of `varlink`, `c_ares` or `threadpool`, `binding_enforced`, `bind_device`,
 list of objects with stable `code`, `severity` (`warning` or `critical`),
 `message` and `action`. Codes are `network_binding_unavailable`,
 `dns_binding_unenforced`, `webapi_listener_unavailable`,
-`log_output_degraded`, `log_outputs_failed`, `file_pool_pressure` and
+`log_output_degraded`, `log_outputs_failed`, `file_pool_pressure`, `autotmm_placement_frozen` and
 `torrents_in_error`. The snapshot omits tracker URLs, queried hostnames,
 passkeys and log paths. The error-torrent check reads session states only and
 does not build statistics or hash pieces.

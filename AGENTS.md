@@ -275,6 +275,7 @@ When adding daemon I/O, use the ring or event loop and run `zig build test-sysca
 See [docs/io_uring_static_violation_analysis.md](docs/io_uring_static_violation_analysis.md) for the static analysis of current and historical violations.
 
 ## Key Docs
+- [Core AutoTMM](progress-reports/2026-12-28-core-autotmm.md) - deterministic category paths, schema v9, bounded moves, restart recovery and frozen placement warnings
 - [qBittorrent 5.3.2 Tier 1 API parity](progress-reports/2026-12-28-qbittorrent-532-tier1-api.md) - `torrents/add` 200/202/409 JSON & `seedMode`, 5.3.2 category option fields & `.`/`..` hardening, connected seed/leech & `peers_total` fixes, `204`/multi-hash trackers & tags, `app/processInfo`, confined `app/getFreeSpaceAtPath`
 - [Optional pinned storage roots](progress-reports/2026-12-28-storage-allowed-roots.md) - `[storage] allowed_roots`, pinned directory descriptors, fail-closed Linux `openat2(RESOLVE_BENEATH)` / macOS component-wise `O_NOFOLLOW` containment across IO backends, `PieceStore`/`MoveJob`/`DeleteJob`/file-pool/preferences enforcement
 - [Fast edit-compile-test loop and 5-tier test hierarchy](progress-reports/2026-12-28-fast-dev-loop.md) - sharded Zig global cache, prebuilt Nix & Mise C deps (`llhttp`, `c-ares`, `sim_cares`, `BoringSSL`), tiered/runtime-filtered/parallel `--listen=-` test runner, deduplicated `check-all`, fast `test-mutants`, parallel TLC/Z3, isolated Ghostty PTY harness, and slow-test fixes
