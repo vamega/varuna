@@ -4071,6 +4071,7 @@ pub fn EventLoopOf(comptime IO: type) type {
         /// same peer (e.g. extension handshake + piece response).
         pub fn freeOnePendingSend(self: *Self, slot: u16, send_id: u32) void {
             const ps = self.findPendingSend(slot, send_id) orelse return;
+            std.debug.assert(!ps.in_flight);
             self.freePendingSend(ps);
         }
 
@@ -4123,6 +4124,7 @@ pub fn EventLoopOf(comptime IO: type) type {
         /// peer FIFO and must not touch the slot, which may belong to another
         /// peer now.
         pub fn freePendingSend(self: *Self, ps: *PendingSend) void {
+            std.debug.assert(!ps.in_flight);
             if (!ps.abandoned) self.unlinkFromPeerSendQueue(ps);
             self.unlinkFromGlobalPendingSends(ps);
             self.releasePendingSend(ps);
@@ -5283,6 +5285,25 @@ fn testQueueSend(el: anytype, slot: u16, data: []const u8) !*@import("buffer_poo
     return ps;
 }
 
+fn testQueueVectoredSend(
+    el: anytype,
+    slot: u16,
+    pieces: []const *@import("buffer_pools.zig").PieceBuffer,
+) !*@import("buffer_pools.zig").PendingSend {
+    const state = try el.acquireVectoredSendState(pieces.len);
+    for (pieces, 0..) |piece, i| {
+        const header = &state.headers[i];
+        @memset(header, 0);
+        state.iovecs[i * 2] = .{ .base = @ptrCast(header), .len = header.len };
+        state.iovecs[i * 2 + 1] = .{ .base = @ptrCast(piece.buf.ptr), .len = piece.buf.len };
+        state.piece_buffers[i] = piece;
+    }
+    const send_id = el.nextSendId();
+    const ps = try el.trackPendingSendVectored(slot, send_id, state);
+    el.submitPendingSend(ps);
+    return ps;
+}
+
 fn testCheckActiveIndices(el: anytype) !void {
     for (el.pending_sends.items, 0..) |ps, i| {
         try std.testing.expectEqual(@as(u32, @intCast(i)), ps.active_index);
@@ -5599,4 +5620,218 @@ test "retryStalledSends recovers the FIFO after a failed submission" {
     try std.testing.expectEqualStrings("ABCDE", &received);
 
     el.removePeer(slot);
+}
+
+test "tracked sends wait for an untracked partial send" {
+    const SimIO = @import("sim_io.zig").SimIO;
+    const EL = EventLoopOf(SimIO);
+    const allocator = std.testing.allocator;
+    var el = try EL.initBareWithIOCapacity(allocator, try SimIO.init(allocator, .{
+        .socket_capacity = 4,
+        .recv_queue_capacity_bytes = 1024,
+        .max_ops_per_tick = 1,
+        .hostility = .{ .short_stream = 1 },
+    }), 0, 4);
+    defer el.deinit();
+    const tid = try el.addTorrentContext(.{ .shared_fds = &.{}, .info_hash = @splat(0x99), .peer_id = @splat(0xAA) });
+    const fds = try el.io.createSocketpair();
+    defer el.io.closeSocket(fds[1]);
+    const slot: u16 = 0;
+    testAddRawPeer(&el, slot, fds[0], tid);
+
+    const handshake = "UNTRACKED-HANDSHAKE";
+    const tracked_a = "TRACKED-A";
+    const tracked_b = "TRACKED-B";
+    const expected = handshake ++ tracked_a ++ tracked_b;
+    try peer_handler.submitUntrackedSend(&el, slot, handshake);
+    const peer = &el.peers[slot];
+    try std.testing.expect(peer.untracked_send_pending);
+    try std.testing.expect(peer.send_inflight == null);
+    const ps_a = try testQueueSend(&el, slot, tracked_a);
+    const ps_b = try testQueueSend(&el, slot, tracked_b);
+    try std.testing.expect(peer.send_inflight == null);
+    try std.testing.expect(peer.send_head == ps_a and peer.send_tail == ps_b);
+    try std.testing.expectEqual(@as(u32, 2), peer.unsent_messages);
+
+    var ticks: usize = 0;
+    while (peer.untracked_send_pending or el.pending_sends.items.len != 0) : (ticks += 1) {
+        try std.testing.expect(ticks < 1000);
+        try el.io.tick(1);
+        try testCheckActiveIndices(&el);
+        if (peer.untracked_send_pending) {
+            try std.testing.expect(peer.send_inflight == null);
+        }
+    }
+    try std.testing.expect(ticks > 1);
+    try std.testing.expect(peer.send_head == null and peer.send_tail == null and peer.send_inflight == null);
+    try std.testing.expectEqual(@as(u32, 0), peer.unsent_messages);
+    try std.testing.expectEqual(@as(usize, 0), peer.unsent_owned_bytes);
+    try std.testing.expect(!peer.send_pending);
+    try std.testing.expectEqual(@as(u32, 0), el.pending_send_pool.in_use);
+
+    el.io.config.hostility.short_stream = 0;
+    var received: [expected.len]u8 = undefined;
+    try testRecvExact(&el, fds[1], &received);
+    try std.testing.expectEqualStrings(expected, &received);
+
+    el.removePeer(slot);
+}
+
+test "a failed partial-send continuation removes the peer and releases its FIFO" {
+    const SimIO = @import("sim_io.zig").SimIO;
+    const EL = EventLoopOf(SimIO);
+    const allocator = std.testing.allocator;
+    var el = try EL.initBareWithIOCapacity(allocator, try SimIO.init(allocator, .{
+        .socket_capacity = 4,
+        .recv_queue_capacity_bytes = 1024,
+        .max_ops_per_tick = 1,
+        .hostility = .{ .short_stream = 1 },
+    }), 0, 4);
+    defer el.deinit();
+    const tid = try el.addTorrentContext(.{ .shared_fds = &.{}, .info_hash = @splat(0xBB), .peer_id = @splat(0xCC) });
+    const fds = try el.io.createSocketpair();
+    defer el.io.closeSocket(fds[1]);
+    const slot: u16 = 0;
+    testAddRawPeer(&el, slot, fds[0], tid);
+
+    const ps_a = try testQueueSend(&el, slot, "ABCDEF");
+    const ps_b = try testQueueSend(&el, slot, "GHIJKL");
+    try std.testing.expect(ps_a != ps_b);
+    try std.testing.expect(el.peers[slot].send_inflight == ps_a);
+    try std.testing.expectEqual(@as(u32, 2), el.peers[slot].unsent_messages);
+
+    const FailContinue = struct {
+        fn arm(io: *SimIO, _: ?*anyopaque) void {
+            io.config.hostility.submit_failure = 1;
+        }
+    };
+    el.io.pre_tick_hook = FailContinue.arm;
+    try el.io.tick(1);
+    el.io.pre_tick_hook = null;
+    el.io.config.hostility.submit_failure = 0;
+
+    try std.testing.expectEqual(.free, el.peers[slot].state);
+    try std.testing.expectEqual(@as(usize, 0), el.pending_sends.items.len);
+    try std.testing.expectEqual(@as(u32, 0), el.pending_send_pool.in_use);
+    try std.testing.expectEqual(@as(u32, 0), el.small_send_pool.in_use);
+    try std.testing.expect(el.peers[slot].send_head == null and el.peers[slot].send_tail == null and el.peers[slot].send_inflight == null);
+    try std.testing.expectEqual(@as(u32, 0), el.peers[slot].unsent_messages);
+    try std.testing.expectEqual(@as(usize, 0), el.peers[slot].unsent_owned_bytes);
+}
+
+test "a second failed submission during retryStalledSends removes the peer" {
+    const SimIO = @import("sim_io.zig").SimIO;
+    const EL = EventLoopOf(SimIO);
+    const allocator = std.testing.allocator;
+    var el = try EL.initBareWithIOCapacity(allocator, try SimIO.init(allocator, .{
+        .socket_capacity = 4,
+        .recv_queue_capacity_bytes = 1024,
+        .hostility = .{ .submit_failure = 1 },
+    }), 0, 4);
+    defer el.deinit();
+    const tid = try el.addTorrentContext(.{ .shared_fds = &.{}, .info_hash = @splat(0xDD), .peer_id = @splat(0xEE) });
+    const fds = try el.io.createSocketpair();
+    defer el.io.closeSocket(fds[1]);
+    const slot: u16 = 0;
+    testAddRawPeer(&el, slot, fds[0], tid);
+
+    const ps_a = try testQueueSend(&el, slot, "AB");
+    _ = try testQueueSend(&el, slot, "CDE");
+    const peer = &el.peers[slot];
+    try std.testing.expect(peer.send_stalled and el.has_stalled_sends);
+    try std.testing.expect(peer.send_inflight == null);
+    try std.testing.expectEqual(@as(u32, 2), peer.unsent_messages);
+
+    el.retryStalledSends();
+    try std.testing.expect(!el.has_stalled_sends);
+    try std.testing.expectEqual(.free, peer.state);
+    try std.testing.expectEqual(@as(usize, 0), el.pending_sends.items.len);
+    try std.testing.expectEqual(@as(u32, 0), el.pending_send_pool.in_use);
+    try std.testing.expectEqual(@as(u32, 0), el.small_send_pool.in_use);
+    try std.testing.expect(peer.send_head == null and peer.send_tail == null and peer.send_inflight == null);
+    try std.testing.expectEqual(@as(u32, 0), peer.unsent_messages);
+    try std.testing.expectEqual(@as(usize, 0), peer.unsent_owned_bytes);
+    _ = ps_a;
+}
+
+test "interleaved peer removals keep active indices and release vectored piece buffers" {
+    const SimIO = @import("sim_io.zig").SimIO;
+    const EL = EventLoopOf(SimIO);
+    const allocator = std.testing.allocator;
+    var el = try EL.initBareWithIOCapacity(allocator, try SimIO.init(allocator, .{
+        .socket_capacity = 8,
+        .recv_queue_capacity_bytes = 1024,
+        .max_ops_per_tick = 1,
+        .hostility = .none,
+        .faults = .{ .send_latency_ns = 10_000 },
+    }), 0, 8);
+    defer el.deinit();
+    const tid = try el.addTorrentContext(.{ .shared_fds = &.{}, .info_hash = @splat(0xF1), .peer_id = @splat(0xF2) });
+    const fds0 = try el.io.createSocketpair();
+    defer el.io.closeSocket(fds0[1]);
+    const fds1 = try el.io.createSocketpair();
+    defer el.io.closeSocket(fds1[1]);
+    const fds2 = try el.io.createSocketpair();
+    defer el.io.closeSocket(fds2[1]);
+    testAddRawPeer(&el, 0, fds0[0], tid);
+    testAddRawPeer(&el, 1, fds1[0], tid);
+    testAddRawPeer(&el, 2, fds2[0], tid);
+
+    const p0a = try el.createPieceBuffer(16);
+    const p0b = try el.createPieceBuffer(16);
+    const p1a = try el.createPieceBuffer(16);
+    const p2a = try el.createPieceBuffer(16);
+
+    const v0 = try testQueueVectoredSend(&el, 0, &.{ p0a, p0b });
+    const a0 = try testQueueSend(&el, 0, "A0");
+    const v1 = try testQueueVectoredSend(&el, 1, &.{p1a});
+    const b1 = try testQueueSend(&el, 1, "B1");
+    const c2 = try testQueueSend(&el, 2, "C2");
+    const v2 = try testQueueVectoredSend(&el, 2, &.{p2a});
+    const d2 = try testQueueSend(&el, 2, "D2");
+    try std.testing.expect(el.peers[0].send_head == v0 and el.peers[0].send_tail == a0);
+    try std.testing.expect(el.peers[0].send_inflight == v0);
+    try std.testing.expect(el.peers[1].send_head == v1 and el.peers[1].send_tail == b1);
+    try std.testing.expect(el.peers[1].send_inflight == v1);
+    try std.testing.expect(el.peers[2].send_head == c2 and el.peers[2].send_tail == d2);
+    try std.testing.expect(el.peers[2].send_inflight == c2);
+    try std.testing.expect(v2.prev_for_peer == c2 and v2.next_for_peer == d2);
+    try std.testing.expectEqual(@as(usize, 7), el.pending_sends.items.len);
+    try testCheckActiveIndices(&el);
+
+    el.removePeer(0);
+    try std.testing.expect(v0.abandoned and v0.in_flight);
+    try std.testing.expectEqual(@as(usize, 6), el.pending_sends.items.len);
+    try std.testing.expectEqual(@as(u32, 1), p0a.ref_count);
+    try std.testing.expectEqual(@as(u32, 1), p0b.ref_count);
+    try testCheckActiveIndices(&el);
+
+    try el.io.tick(1);
+    try std.testing.expectEqual(@as(u32, 0), p0a.ref_count);
+    try std.testing.expectEqual(@as(u32, 0), p0b.ref_count);
+    try std.testing.expectEqual(@as(usize, 5), el.pending_sends.items.len);
+    try testCheckActiveIndices(&el);
+
+    el.removePeer(2);
+    try std.testing.expect(c2.abandoned and c2.in_flight);
+    try std.testing.expectEqual(@as(u32, 0), p2a.ref_count);
+    try std.testing.expectEqual(@as(usize, 3), el.pending_sends.items.len);
+    try testCheckActiveIndices(&el);
+
+    el.removePeer(1);
+    try std.testing.expect(v1.abandoned and v1.in_flight);
+    try std.testing.expectEqual(@as(u32, 1), p1a.ref_count);
+    try std.testing.expectEqual(@as(usize, 2), el.pending_sends.items.len);
+    try testCheckActiveIndices(&el);
+
+    var ticks: usize = 0;
+    while (el.pending_sends.items.len != 0) : (ticks += 1) {
+        try std.testing.expect(ticks < 10);
+        try el.io.tick(1);
+        try testCheckActiveIndices(&el);
+    }
+    try std.testing.expectEqual(@as(u32, 0), p1a.ref_count);
+    try std.testing.expectEqual(@as(u32, 0), el.pending_send_pool.in_use);
+    try std.testing.expectEqual(@as(u32, 0), el.small_send_pool.in_use);
+    try std.testing.expectEqual(@as(usize, 0), el.piece_buffer_pool.live_bytes);
 }

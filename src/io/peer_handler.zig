@@ -626,12 +626,14 @@ fn handleSendResult(self: anytype, slot: u16, pending_send: ?*PendingSend, send_
         // Guard: if the peer is reconnecting (connecting state), this is a stale
         // send CQE from the previous connection's fd. Ignore it.
         if (peer.state == .connecting) {
+            peer.send_pending = peer.send_head != null or peer.untracked_send_pending;
             log.debug("ignoring stale send error during reconnect", .{ .slot = slot });
             return;
         }
         // MSE fallback: if send failed during MSE handshake and mode is "preferred",
         // try reconnecting without MSE
         if (peer.state == .mse_handshake_send and self.encryption_mode == .preferred and !peer.mse_fallback) {
+            peer.send_pending = peer.send_head != null or peer.untracked_send_pending;
             log.debug("MSE send failed, attempting plaintext fallback", .{ .slot = slot, .result = send_res });
             attemptMseFallback(self, slot);
             return;
@@ -943,6 +945,7 @@ pub fn redial(self: anytype, slot: u16) void {
     peer.state = .connecting;
     peer.crypto = mse.PeerCrypto.plaintext;
     peer.handshake_offset = 0;
+    peer.send_pending = peer.send_head != null or peer.untracked_send_pending;
 
     // Submit async socket creation — peerSocketComplete will configure
     // the fd and chain the connect.
