@@ -692,6 +692,7 @@ pub const UtpSocket = struct {
     }
 
     const Outstanding = struct { in_flight: u32 = 0, waits_for_resend: bool = false };
+    const OutstandingScan = struct { in_flight: u32 = 0, resend_pending: u16 = 0 };
 
     fn packetWireSize(pkt: *const OutPacket) u32 {
         return @as(u32, pkt.payload_len) + @as(u32, Header.size);
@@ -722,12 +723,12 @@ pub const UtpSocket = struct {
         pkt.needs_resend = false;
     }
 
-    fn outstandingScan(self: *const UtpSocket) Outstanding {
-        var result: Outstanding = .{};
+    fn outstandingScan(self: *const UtpSocket) OutstandingScan {
+        var result: OutstandingScan = .{};
         for (self.out_buf.items[self.out_buf_head..]) |*pkt| {
             if (pkt.acked) continue;
             if (pkt.needs_resend) {
-                result.waits_for_resend = true;
+                result.resend_pending += 1;
             } else {
                 result.in_flight += packetWireSize(pkt);
             }
@@ -739,7 +740,7 @@ pub const UtpSocket = struct {
         if (comptime @import("builtin").mode == .debug or @import("builtin").mode == .safe) {
             const expected = self.outstandingScan();
             std.debug.assert(self.bytes_in_flight == expected.in_flight);
-            std.debug.assert((self.resend_pending_count > 0) == expected.waits_for_resend);
+            std.debug.assert(self.resend_pending_count == expected.resend_pending);
         }
     }
 
@@ -865,11 +866,8 @@ pub const UtpSocket = struct {
     /// again as fast as the window allows.
     fn markAllLost(self: *UtpSocket) void {
         for (self.out_buf.items[self.out_buf_head..]) |*pkt| {
-            self.markPacketNeedsResend(pkt);
-            // Keep the direct assignment that tests/mutants.zon seeds; it is
-            // redundant after markPacketNeedsResend.
             if (!pkt.acked) {
-                pkt.needs_resend = true;
+                self.markPacketNeedsResend(pkt);
             }
         }
         self.assertOutstandingCounters();
@@ -3257,7 +3255,7 @@ const CounterDifferentialHarness = struct {
     fn assertCounters(self: *CounterDifferentialHarness) !void {
         const expected = self.sock.outstandingScan();
         try std.testing.expectEqual(expected.in_flight, self.sock.bytes_in_flight);
-        try std.testing.expectEqual(expected.waits_for_resend, self.sock.resend_pending_count > 0);
+        try std.testing.expectEqual(expected.resend_pending, self.sock.resend_pending_count);
         var pending: u16 = 0;
         for (self.sock.out_buf.items[self.sock.out_buf_head..]) |*pkt| {
             if (!pkt.acked and pkt.needs_resend) pending += 1;

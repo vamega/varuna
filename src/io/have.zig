@@ -254,6 +254,7 @@ test "HAVE batches over uTP need no heap allocation and queue exact frames" {
         .utp_slot = utp_slot,
     };
     el.peer_count = 1;
+    el.attachUtpPeerOwner(utp_slot, slot);
     el.markActivePeer(slot);
 
     var pieces28: [28]u32 = undefined;
@@ -264,11 +265,15 @@ test "HAVE batches over uTP need no heap allocation and queue exact frames" {
     for (sock.out_buf.items) |*pkt| pkt.deinit(sock.packet_pool);
     sock.out_buf.clearRetainingCapacity();
     sock.out_buf_head = 0;
+    sock.bytes_in_flight = 0;
+    sock.resend_pending_count = 0;
     sock.seq_nr = 1;
     try sendHaves(&el, slot, &pieces28);
     for (sock.out_buf.items) |*pkt| pkt.deinit(sock.packet_pool);
     sock.out_buf.clearRetainingCapacity();
     sock.out_buf_head = 0;
+    sock.bytes_in_flight = 0;
+    sock.resend_pending_count = 0;
     sock.seq_nr = 1;
     sock.pending_send.clearRetainingCapacity();
     sock.pending_send_offset = 0;
@@ -292,6 +297,8 @@ test "HAVE batches over uTP need no heap allocation and queue exact frames" {
     for (sock.out_buf.items) |*pkt| pkt.deinit(sock.packet_pool);
     sock.out_buf.clearRetainingCapacity();
     sock.out_buf_head = 0;
+    sock.bytes_in_flight = 0;
+    sock.resend_pending_count = 0;
     sock.seq_nr = 1;
     sock.pending_send.clearRetainingCapacity();
     sock.pending_send_offset = 0;

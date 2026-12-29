@@ -1399,7 +1399,7 @@ pub fn sendKeepAlives(self: anytype) void {
         }
         times.last_activity = now;
     }
-    if (!deferred) self.peer_keepalives_at = now;
+    self.peer_keepalives_at = if (deferred) null else now;
 }
 
 // ── Choking algorithm (tit-for-tat) ─────────────────

@@ -39,9 +39,6 @@ pub const Rc4 = struct {
     /// This is required by BEP 6 to avoid known-plaintext attacks.
     pub fn initDiscardBep6(key: []const u8) Rc4 {
         var rc4 = Rc4.init(key);
-        // Step the state directly instead of running 1024 bytes through a
-        // stack buffer. The previous implementation allocated
-        // `var discard: [1024]u8 = undefined;` and passed it to process().
         discard(&rc4, 1024);
         return rc4;
     }

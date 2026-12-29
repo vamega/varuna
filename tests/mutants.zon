@@ -936,14 +936,14 @@
     .{
         .name = "utp-sack-off1",
         .file = "src/net/utp.zig",
-        .old = "const bit_index = seqDiff(pkt.seq_nr, ack_nr +% 2);",
-        .new = "const bit_index = seqDiff(pkt.seq_nr, ack_nr +% 1);",
+        .old = "else if (sack) |*s| is_acked: {\n                const bit_index = seqDiff(pkt.seq_nr, ack_nr +% 2);",
+        .new = "else if (sack) |*s| is_acked: {\n                const bit_index = seqDiff(pkt.seq_nr, ack_nr +% 1);",
     },
     .{
         .name = "utp-timeout-no-resend",
         .file = "src/net/utp.zig",
-        .old = "if (!pkt.acked) {\n                pkt.needs_resend = true;",
-        .new = "if (!pkt.acked) {\n                pkt.needs_resend = false;",
+        .old = "if (!pkt.acked) {\n                self.markPacketNeedsResend(pkt);",
+        .new = "if (!pkt.acked) {\n                _ = pkt;",
     },
     .{
         .name = "resume-before-fsync",
@@ -1098,8 +1098,8 @@
     .{
         .name = "mse-rc4-discard-768",
         .file = "src/crypto/rc4.zig",
-        .old = "var discard: [1024]u8 = undefined;",
-        .new = "var discard: [768]u8 = undefined;",
+        .old = "discard(&rc4, 1024);",
+        .new = "discard(&rc4, 768);",
     },
     .{
         .name = "mse-rc4-discard-768",
@@ -2724,8 +2724,8 @@
     .{
         .name = "sequential-skips-for-good",
         .file = "src/torrent/piece_tracker.zig",
-        .old = "if (skipped == null) skipped = index;",
-        .new = "if (skipped == null and index > 99999) skipped = index;",
+        .old = "if (skipped == null) skipped = index;\n                    continue;",
+        .new = "if (skipped == null and index > 99999) skipped = index;\n                    continue;",
     },
     .{
         .name = "super-seed-forgotten-over-utp",
@@ -4602,8 +4602,8 @@
     .{
         .name = "rarest-mask-ignores-hash",
         .file = "src/torrent/piece_tracker.zig",
-        .old = "if (self.checkable) |checkable| mask &= maskByte(checkable, byte);",
-        .new = "",
+        .old = "            if (self.checkable) |checkable| mask &= maskByte(checkable, byte);\n            while (mask != 0) {",
+        .new = "            while (mask != 0) {",
     },
     .{
         .name = "peer-timers-survive-slot-reuse",

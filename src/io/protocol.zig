@@ -668,15 +668,8 @@ fn maybeSendInterested(self: anytype, slot: u16, tc: *const TorrentContext) void
             // Any bit set in peer.availability that is not set in cp.
             break :blk avail.hasDifference(cp.*);
         }
-        // No local bitfield context: assume any availability is useful.
-        var i: usize = 0;
-        while (i + 8 <= avail.bits.len) : (i += 8) {
-            if (std.mem.readInt(u64, avail.bits[i..][0..8], .little) != 0) break :blk true;
-        }
-        while (i < avail.bits.len) : (i += 1) {
-            if (avail.bits[i] != 0) break :blk true;
-        }
-        break :blk false;
+        // No local bitfield context: assume any logical availability is useful.
+        break :blk avail.hasAny(0, avail.piece_count);
     };
     if (!has_useful) return;
     submitMessage(self, slot, 2, &.{}) catch return;
