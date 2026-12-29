@@ -368,8 +368,11 @@ fn hasUploadRoom(self: anytype, slot: u16, request: BlockRequest) bool {
         .piece_index = request.piece_index,
     };
     if (self.seed_cache.has(key)) return true;
-    for (self.pending_reads.items) |pending| {
-        if (pending.torrent_id == peer.torrent_id and pending.piece_index == request.piece_index) return true;
+    if (self.getTorrentContext(peer.torrent_id)) |tc| {
+        for (self.pending_reads.items) |pending| {
+            if (pending.torrent_id != peer.torrent_id or pending.piece_index != request.piece_index) continue;
+            if (pending.cache_generation == tc.seed_cache_generation) return true;
+        }
     }
     const pool = &self.piece_buffer_pool;
     if (self.verificationRoom() == 0) return false;
@@ -382,14 +385,18 @@ fn hasUploadRoom(self: anytype, slot: u16, request: BlockRequest) bool {
     return false;
 }
 
-/// Answer a REQUEST now, or when the upload limit permits it.
-pub fn servePieceRequest(self: anytype, slot: u16, payload: []const u8) void {
+/// Answer an already-parsed REQUEST now, or when the upload limit permits it.
+fn serveParsedRequest(self: anytype, slot: u16, request: BlockRequest) void {
     const peer = &self.peers[slot];
-    const request = parseRequest(payload);
     if (peer.waiting_requests.items.len == 0 and self.allowance(peer.torrent_id, .upload) > 0 and hasUploadRoom(self, slot, request)) return serveBlock(self, slot, request);
     if (peer.waiting_requests.items.len >= max_waiting_requests) return;
     peer.waiting_requests.append(self.allocator, request) catch return;
     self.requests_wait = true;
+}
+
+/// Answer a REQUEST now, or when the upload limit permits it.
+pub fn servePieceRequest(self: anytype, slot: u16, payload: []const u8) void {
+    serveParsedRequest(self, slot, parseRequest(payload));
 }
 
 /// Answer what the upload limit held back: one block of each peer in turn.
@@ -450,6 +457,7 @@ fn serveBlock(self: anytype, slot: u16, request: BlockRequest) void {
     // A peer asks for all blocks of a piece at once, and one read has them all.
     for (self.pending_reads.items) |pending| {
         if (pending.torrent_id != peer.torrent_id or pending.piece_index != piece_index) continue;
+        if (pending.cache_generation != tc.seed_cache_generation) continue;
         self.read_followers.append(self.allocator, .{
             .read_id = pending.read_id,
             .slot = slot,
@@ -627,6 +635,14 @@ fn dropRead(self: anytype, read_id: u32) void {
     removeReadFollowers(self, read_id);
 }
 
+fn retryStaleReadRequest(self: anytype, slot: u16, slot_generation: u16, torrent_id: TorrentId, request: BlockRequest) void {
+    if (self.slot_generations[slot] != slot_generation) return;
+    const peer = &self.peers[slot];
+    if (peer.state == .free or peer.state == .disconnecting) return;
+    if (peer.torrent_id != torrent_id) return;
+    serveParsedRequest(self, slot, request);
+}
+
 fn answerRead(self: anytype, read_id: u32) void {
     const idx = findPendingSeedReadIndex(self.pending_reads.items, read_id) orelse return;
     const pending = self.pending_reads.swapRemove(idx);
@@ -639,11 +655,42 @@ fn answerRead(self: anytype, read_id: u32) void {
         removeReadFollowers(self, read_id);
         return;
     }
-    const cache_ok = tc.?.seed_cache_generation == pending.cache_generation;
-    if (cache_ok) {
-        // Update cache
-        self.seed_cache.put(self, .{ .torrent_id = pending.torrent_id, .piece_index = pending.piece_index }, pending.piece_buffer);
+    if (tc.?.seed_cache_generation != pending.cache_generation) {
+        // The cache was invalidated while this read was in flight. Never cache
+        // or send its stale bytes; drain its followers and retry every waiter
+        // against current storage instead.
+        self.releasePieceBuffer(pending.piece_buffer);
+        const Follower = @TypeOf(self.read_followers.items[0]);
+        var retry_followers: std.ArrayList(Follower) = .empty;
+        defer retry_followers.deinit(self.allocator);
+        var kept: usize = 0;
+        for (self.read_followers.items) |f| {
+            if (f.read_id == read_id) {
+                retry_followers.append(self.allocator, f) catch {};
+            } else {
+                self.read_followers.items[kept] = f;
+                kept += 1;
+            }
+        }
+        self.read_followers.items.len = kept;
+
+        retryStaleReadRequest(self, pending.slot, pending.slot_generation, pending.torrent_id, .{
+            .piece_index = pending.piece_index,
+            .block_offset = pending.block_offset,
+            .block_length = pending.block_length,
+        });
+        for (retry_followers.items) |f| {
+            retryStaleReadRequest(self, f.slot, f.slot_generation, pending.torrent_id, .{
+                .piece_index = pending.piece_index,
+                .block_offset = f.block_offset,
+                .block_length = f.block_length,
+            });
+        }
+        return;
     }
+
+    // Update cache
+    self.seed_cache.put(self, .{ .torrent_id = pending.torrent_id, .piece_index = pending.piece_index }, pending.piece_buffer);
 
     // Queue for batched send (flushed after CQE dispatch)
     answerFromRead(self, pending, pending.slot, pending.slot_generation, pending.block_offset, pending.block_length);
@@ -657,12 +704,6 @@ fn answerRead(self: anytype, read_id: u32) void {
         }
     }
     self.read_followers.items.len = kept;
-
-    if (!cache_ok) {
-        // The cache did not take the read's initial reference; queued answers
-        // retain their own references, so release ours now.
-        self.releasePieceBuffer(pending.piece_buffer);
-    }
 }
 
 fn answerFromRead(self: anytype, read: anytype, slot: u16, slot_generation: u16, block_offset: u32, block_length: u32) void {
@@ -1516,5 +1557,98 @@ test "Phase 3 shutdown releases cached, queued and pending-read buffers" {
     try std.testing.expectEqual(@as(usize, 0), el.piece_buffer_pool.live_bytes);
     try std.testing.expectEqual(@as(usize, 0), el.queued_responses.items.len);
     try std.testing.expectEqual(@as(usize, 0), el.pending_reads.items.len);
+    try std.testing.expectEqual(@as(usize, 0), el.seed_cache.cached_bytes);
+}
+
+test "a stale in-flight read is not delivered or coalesced after invalidation" {
+    const seeds = try TestSeeds.create();
+    defer seeds.destroy();
+    const el = &seeds.el;
+    const torrent_id = seeds.ids[0];
+    const piece_len = TestSeeds.block_len;
+    const class_len = 16 * 1024;
+
+    // Peer 0 has a read of piece 0 already in flight with the old bytes.
+    el.peers[0] = .{ .state = .active_recv_header, .torrent_id = torrent_id };
+    const old_buf = try el.createPieceBuffer(piece_len);
+    @memset(old_buf.buf, 'a');
+    try el.pending_reads.append(std.testing.allocator, .{
+        .read_id = 100,
+        .torrent_id = torrent_id,
+        .slot = 0,
+        .piece_index = 0,
+        .block_offset = 0,
+        .block_length = piece_len,
+        .piece_buffer = old_buf,
+        .spans_remaining = 1,
+        .slot_generation = el.slot_generations[0],
+        .cache_generation = el.getTorrentContext(torrent_id).?.seed_cache_generation,
+    });
+
+    // The disk is repaired and the cache invalidated before that read ends.
+    const repaired: [piece_len]u8 = @splat('n');
+    try el.io.setFileBytes(50, &repaired);
+    el.invalidateSeedCacheForTorrent(torrent_id);
+    try std.testing.expectEqual(@as(u32, 1), el.getTorrentContext(torrent_id).?.seed_cache_generation);
+
+    // Peer 1 asks after invalidation: it must not coalesce onto the stale read.
+    el.peers[1] = .{ .state = .active_recv_header, .torrent_id = torrent_id };
+    var request: [12]u8 = @splat(0);
+    std.mem.writeInt(u32, request[8..12], piece_len, .big);
+    servePieceRequest(el, 1, &request);
+    try std.testing.expectEqual(@as(usize, 2), el.pending_reads.items.len);
+    try std.testing.expectEqual(@as(usize, 0), el.read_followers.items.len);
+    var fresh_id: u32 = 0;
+    for (el.pending_reads.items) |pending| {
+        if (pending.read_id != 100) {
+            fresh_id = pending.read_id;
+            try std.testing.expectEqual(@as(u32, 1), pending.cache_generation);
+        } else {
+            try std.testing.expectEqual(@as(u32, 0), pending.cache_generation);
+        }
+    }
+    try std.testing.expect(fresh_id != 0);
+    try std.testing.expectEqual(@as(usize, 2 * class_len), el.piece_buffer_pool.live_bytes);
+
+    // Complete the stale read first: its buffer is released, its requester is
+    // retried, and it attaches to the fresh generation-1 read instead.
+    finishReadSpan(el, 100, true);
+    try std.testing.expectEqual(@as(usize, 1), el.pending_reads.items.len);
+    try std.testing.expectEqual(fresh_id, el.pending_reads.items[0].read_id);
+    try std.testing.expectEqual(@as(usize, 1), el.read_followers.items.len);
+    try std.testing.expectEqual(fresh_id, el.read_followers.items[0].read_id);
+    try std.testing.expectEqual(@as(usize, class_len), el.piece_buffer_pool.live_bytes);
+    try std.testing.expectEqual(@as(u8, 0), el.seed_cache.count);
+
+    // Finish the fresh read from the repaired disk bytes.
+    while (el.pending_reads.items.len > 0) try el.io.tick(1);
+    try std.testing.expectEqual(@as(usize, 2), el.queued_responses.items.len);
+    var seen_slot0 = false;
+    var seen_slot1 = false;
+    for (el.queued_responses.items) |resp| {
+        try std.testing.expectEqual(@as(u32, 0), resp.piece_index);
+        try std.testing.expectEqual(@as(u32, 0), resp.block_offset);
+        try std.testing.expectEqual(@as(u32, piece_len), resp.block_length);
+        for (resp.piece_buffer.buf[0..piece_len]) |byte| {
+            try std.testing.expectEqual(@as(u8, 'n'), byte);
+        }
+        if (resp.slot == 0) seen_slot0 = true;
+        if (resp.slot == 1) seen_slot1 = true;
+    }
+    try std.testing.expect(seen_slot0);
+    try std.testing.expect(seen_slot1);
+
+    const cached = el.seed_cache.get(.{ .torrent_id = torrent_id, .piece_index = 0 }).?;
+    for (cached.buf[0..piece_len]) |byte| {
+        try std.testing.expectEqual(@as(u8, 'n'), byte);
+    }
+    try std.testing.expectEqual(@as(u32, 3), cached.ref_count);
+    try std.testing.expectEqual(@as(usize, class_len), el.piece_buffer_pool.live_bytes);
+
+    dropQueuedResponses(el);
+    try std.testing.expectEqual(@as(u32, 1), cached.ref_count);
+    try std.testing.expectEqual(@as(usize, class_len), el.piece_buffer_pool.live_bytes);
+    el.seed_cache.dropAll(el);
+    try std.testing.expectEqual(@as(usize, 0), el.piece_buffer_pool.live_bytes);
     try std.testing.expectEqual(@as(usize, 0), el.seed_cache.cached_bytes);
 }
