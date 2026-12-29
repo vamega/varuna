@@ -46,6 +46,11 @@ See [transfer allocator benchmarks](../progress-reports/2026-12-26-transfer-allo
 compares five release transfers against the exact main baseline. Peak RSS rose
 0.59–0.84 MiB; throughput did not regress in the sampled workload. Host load
 differed between runs, so repeat before claiming a CPU or throughput gain.
+
+[Performance audit Waves 1, 1B, and 2](../progress-reports/2026-12-29-performance-audit-waves-1-2.md)
+documents all 16 consensus optimizations (WT1–WT16), rejected architectures,
+ABBA microbenchmarks, and ReleaseFast end-to-end daemon transfer deltas
+(`a01b3a2d..0bdf9548`).
 ## Runtime metrics
 
 See [runtime metrics](../docs/metrics.md) for a local report, Prometheus
