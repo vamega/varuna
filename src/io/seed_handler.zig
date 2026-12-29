@@ -672,7 +672,16 @@ fn finishReadSpan(self: anytype, read_id: u32, ok: bool) void {
     const tc = self.getTorrentContext(entry.torrent_id) orelse return dropRead(self, read_id);
     if (entry.read_failed) return dropRead(self, read_id);
     if (!entry.stale and tc.seed_cache_generation == entry.cache_generation) {
-        if (tc.unchecked) |unchecked| if (unchecked.pieces.has(entry.piece_index)) return startCheck(self, tc, entry);
+        if (tc.unchecked) |unchecked| {
+            if (unchecked.pieces.has(entry.piece_index)) {
+                const piece_size = tc.session.?.layout.pieceSize(entry.piece_index) catch unreachable;
+                if (entry.piece_buffer.piece_base != 0 or entry.piece_buffer.buf.len < piece_size) {
+                    // A partial window read cannot verify an unchecked piece;
+                    // retry as a full-piece read instead of hashing partial data.
+                    entry.stale = true;
+                } else return startCheck(self, tc, entry);
+            }
+        }
     }
     answerRead(self, read_id);
 }
@@ -1776,9 +1785,17 @@ test "a stale in-flight read is not delivered or coalesced after invalidation" {
     try std.testing.expectEqual(@as(usize, 0), el.seed_cache.cached_bytes);
 }
 
+fn patternByte(index: usize, offset: usize) u8 {
+    var x: u64 = @as(u64, @intCast(index)) +% (@as(u64, @intCast(offset)) *% 0x9E3779B97F4A7C15);
+    x ^= x >> 33;
+    x *%= 0xFF51AFD7ED558CCD;
+    x ^= x >> 33;
+    return @truncate(x);
+}
+
 fn makePattern(allocator: std.mem.Allocator, len: usize, offset: usize) ![]u8 {
     const bytes = try allocator.alloc(u8, len);
-    for (bytes, 0..) |*byte, i| byte.* = @truncate(i + offset);
+    for (bytes, 0..) |*byte, i| byte.* = patternByte(i, offset);
     return bytes;
 }
 
@@ -2053,7 +2070,7 @@ test "plaintext and copied sends keep absolute offsets while slicing from piece_
     const piece = try el.createPieceBuffer(256 * 1024);
     defer el.releasePieceBuffer(piece);
     piece.piece_base = piece_base;
-    for (piece.buf, 0..) |*byte, i| byte.* = @truncate(i);
+    for (piece.buf, 0..) |*byte, i| byte.* = patternByte(i, piece_base);
 
     // Plaintext vectored send.
     el.peers[0] = .{ .state = .active_recv_header, .torrent_id = torrent_id, .send_stalled = true };
@@ -2128,7 +2145,7 @@ test "uTP send keeps absolute offsets while slicing from piece_base" {
     const piece = try el.createPieceBuffer(256 * 1024);
     defer el.releasePieceBuffer(piece);
     piece.piece_base = piece_base;
-    for (piece.buf, 0..) |*byte, i| byte.* = @truncate(i);
+    for (piece.buf, 0..) |*byte, i| byte.* = patternByte(i, piece_base);
 
     const QueuedBlockResponse = @TypeOf(el).QueuedBlockResponse;
     const batch = [_]QueuedBlockResponse{.{
@@ -2273,6 +2290,117 @@ test "a stale read or hash never marks repaired data right or wrong" {
         try std.testing.expectEqual(@as(u8, 0), el.seed_cache.count);
         try std.testing.expectEqual(@as(usize, 0), el.piece_buffer_pool.live_bytes);
     }
+}
+
+test "a stale in-flight read skips startCheck and retries against repaired data" {
+    const allocator = std.testing.allocator;
+    const Sha1 = @import("../crypto/root.zig").Sha1;
+    const piece_len: u32 = 16 * 1024;
+    const repaired_bytes = try makePattern(allocator, piece_len, 13);
+    defer allocator.free(repaired_bytes);
+    const corrupt_bytes = try allocator.dupe(u8, repaired_bytes);
+    defer allocator.free(corrupt_bytes);
+    corrupt_bytes[77] ^= 0xff;
+    var expected_hash: [20]u8 = undefined;
+    Sha1.hash(repaired_bytes, &expected_hash, .{});
+
+    const seed = try LargeSeed.create(allocator, piece_len, 1, &expected_hash, corrupt_bytes, 50);
+    defer seed.destroy();
+    const el = &seed.el;
+    el.io.config.max_ops_per_tick = 1;
+    el.hasher = try Hasher.simInit(allocator, 0);
+    el.peers[0] = .{ .state = .active_recv_header, .torrent_id = seed.torrent_id };
+
+    var unchecked: @import("unchecked_pieces.zig").UncheckedPieces = .{
+        .pieces = try @import("../bitfield.zig").Bitfield.init(allocator, 1),
+    };
+    defer unchecked.pieces.deinit(allocator);
+    try unchecked.pieces.set(0);
+    el.setUncheckedPieces(seed.torrent_id, &unchecked);
+
+    requestBlock(el, 0, 0, 0, 16 * 1024);
+    try std.testing.expectEqual(@as(usize, 1), el.pending_reads.items.len);
+    const old_read_id = el.pending_reads.items[0].read_id;
+    try std.testing.expect(!el.hasher.?.simInner().?.hasPendingWork());
+
+    try el.io.setFileBytes(50, repaired_bytes);
+    el.invalidateSeedCacheForPiece(seed.torrent_id, 0);
+    try std.testing.expect(el.pending_reads.items[0].stale);
+
+    try el.io.tick(1);
+    // The stale read was dropped and its request retried; no stale hash job ran.
+    try std.testing.expectEqual(@as(usize, 1), el.pending_reads.items.len);
+    try std.testing.expect(el.pending_reads.items[0].read_id != old_read_id);
+    try std.testing.expect(!el.pending_reads.items[0].stale);
+    try std.testing.expect(!el.pending_reads.items[0].is_checking);
+    try std.testing.expect(!el.hasher.?.simInner().?.hasPendingWork());
+
+    for (0..8) |_| {
+        if (el.pending_reads.items.len == 1 and el.pending_reads.items[0].is_checking) break;
+        try el.io.tick(1);
+    }
+    try std.testing.expectEqual(@as(usize, 1), el.pending_reads.items.len);
+    try std.testing.expect(el.pending_reads.items[0].is_checking);
+    const sim = el.hasher.?.simInner().?;
+    try std.testing.expectEqual(@as(usize, 1), sim.completed_results.items.len);
+    try std.testing.expectEqual(el.pending_reads.items[0].read_id, sim.completed_results.items[0].read_id);
+
+    @import("peer_policy.zig").processHashResults(el);
+    try std.testing.expectEqual(@as(usize, 0), el.pending_reads.items.len);
+    try std.testing.expectEqual(@as(usize, 1), el.queued_responses.items.len);
+    try std.testing.expect(!unchecked.pieces.has(0));
+    try std.testing.expectEqual(@as(?u32, null), unchecked.wrong_piece);
+    const resp = el.queued_responses.items[0];
+    const served = resp.piece_buffer.sliceFor(resp.block_offset, resp.block_length).?;
+    try std.testing.expectEqualSlices(u8, repaired_bytes[0 .. 16 * 1024], served);
+    dropQueuedResponses(el);
+}
+
+test "a partial window read that becomes unchecked retries as a full piece" {
+    const allocator = std.testing.allocator;
+    const Sha1 = @import("../crypto/root.zig").Sha1;
+    const piece_len: u32 = 4 * 1024 * 1024;
+    const file_bytes = try makePattern(allocator, piece_len, 29);
+    defer allocator.free(file_bytes);
+    var expected_hash: [20]u8 = undefined;
+    Sha1.hash(file_bytes, &expected_hash, .{});
+
+    const seed = try LargeSeed.create(allocator, piece_len, 1, &expected_hash, file_bytes, 50);
+    defer seed.destroy();
+    const el = &seed.el;
+    el.io.config.max_ops_per_tick = 1;
+    el.peers[0] = .{ .state = .active_recv_header, .torrent_id = seed.torrent_id };
+
+    const before_bytes = el.io.disk_read_bytes;
+    requestBlock(el, 0, 0, 0, 16 * 1024);
+    try std.testing.expectEqual(@as(usize, 1), el.pending_reads.items.len);
+    try std.testing.expectEqual(@as(u32, 256 * 1024), el.pending_reads.items[0].piece_buffer.buf.len);
+    const old_read_id = el.pending_reads.items[0].read_id;
+
+    var unchecked: @import("unchecked_pieces.zig").UncheckedPieces = .{
+        .pieces = try @import("../bitfield.zig").Bitfield.init(allocator, 1),
+    };
+    defer unchecked.pieces.deinit(allocator);
+    try unchecked.pieces.set(0);
+    el.setUncheckedPieces(seed.torrent_id, &unchecked);
+
+    try el.io.tick(1);
+    try std.testing.expectEqual(@as(usize, 1), el.pending_reads.items.len);
+    const retry = el.pending_reads.items[0];
+    try std.testing.expect(retry.read_id != old_read_id);
+    try std.testing.expect(!retry.stale);
+    try std.testing.expectEqual(@as(u32, 0), retry.piece_buffer.piece_base);
+    try std.testing.expectEqual(@as(u32, piece_len), retry.piece_buffer.buf.len);
+    try std.testing.expectEqual(@as(u64, 256 * 1024 + piece_len), el.io.disk_read_bytes - before_bytes);
+
+    try el.io.tick(1);
+    try std.testing.expectEqual(@as(usize, 0), el.pending_reads.items.len);
+    try std.testing.expectEqual(@as(usize, 1), el.queued_responses.items.len);
+    try std.testing.expect(!unchecked.pieces.has(0));
+    const resp = el.queued_responses.items[0];
+    const served = resp.piece_buffer.sliceFor(resp.block_offset, resp.block_length).?;
+    try std.testing.expectEqualSlices(u8, file_bytes[0 .. 16 * 1024], served);
+    dropQueuedResponses(el);
 }
 
 test "an oversized checked buffer serves leader and followers without evicting unrelated cache entries" {

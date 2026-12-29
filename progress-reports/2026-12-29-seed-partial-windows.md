@@ -17,11 +17,12 @@ reads only that window from disk, and stores the window base on `PieceBuffer`.
   when they cover the block (and require whole-piece reads for unchecked
   pieces), clips planned file spans to the window, and zeroes padding in the
   clipped buffer.
-- `src/io/seed_handler.zig:665-825` checks stale-generation state before
-  `startCheck` and before `markRight`/`markWrong` in `takeCheck`, asserts
-  whole-piece reads in `startCheck`, and queues responses before `tryPut` so an
-  uncached oversized buffer stays alive for leader and followers and is released
-  after fan-out.
+- `src/io/seed_handler.zig:665-835` checks stale-generation state before
+  `startCheck` and before `markRight`/`markWrong` in `takeCheck`, retries a
+  partial window read as a full piece if its piece became unchecked mid-read,
+  asserts whole-piece reads in `startCheck`, and queues responses before
+  `tryPut` so an uncached oversized buffer stays alive for leader and followers
+  and is released after fan-out.
 - `src/io/sim_io.zig` records `disk_read_ops`/`disk_read_bytes` for exact tests.
 - `formal/lean/Varuna/Instances/SeedCache.lean` models window identity as
   `PieceId = WindowKey (piece_index, base, len)` and uncached oversized
@@ -48,5 +49,6 @@ reads only that window from disk, and stores the window base on `PieceBuffer`.
   `:682` (`startCheck`), `:702` (`takeCheck`), `:759` (`answerRead`)
 - `src/io/buffer_pools.zig:16` (`sliceFor`)
 - `formal/lean/Varuna/Instances/SeedCache.lean`
-- Tests: `src/io/seed_handler.zig` (10 new SimIO tests), `tests/mutants.zon`
-  (3 new mutants + updated existing seed-handler mutants)
+- Tests: `src/io/seed_handler.zig` (12 new SimIO tests with deterministic
+  nonperiodic payloads), `tests/mutants.zon` (3 new mutants + updated existing
+  seed-handler mutants)

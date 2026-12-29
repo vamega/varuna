@@ -4044,8 +4044,8 @@
     .{
         .name = "unchecked-piece-sent-at-once",
         .file = "src/io/seed_handler.zig",
-        .old = "if (tc.unchecked) |unchecked| if (unchecked.pieces.has(entry.piece_index)) return startCheck(self, tc, entry);\n",
-        .new = "_ = tc;\n",
+        .old = "        if (tc.unchecked) |unchecked| {\n            if (unchecked.pieces.has(entry.piece_index)) {\n                const piece_size = tc.session.?.layout.pieceSize(entry.piece_index) catch unreachable;\n                if (entry.piece_buffer.piece_base != 0 or entry.piece_buffer.buf.len < piece_size) {\n                    // A partial window read cannot verify an unchecked piece;\n                    // retry as a full-piece read instead of hashing partial data.\n                    entry.stale = true;\n                } else return startCheck(self, tc, entry);\n            }\n        }",
+        .new = "",
     },
     .{
         .name = "wrong-unchecked-piece-sent",
